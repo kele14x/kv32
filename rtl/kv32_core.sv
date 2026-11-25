@@ -1,6 +1,3 @@
-// Checkpoint A bootstrap subset: LUI, AUIPC, ADDI, ADD, SUB, LW, SW,
-// BEQ, BNE, JAL, JALR, FENCE (all reserved fields legal), ECALL, EBREAK,
-// and WFI-as-NOP. Not full RV32IA; CSR, MRET and A instructions are illegal.
 // No misa or other ISA advertisement is implemented.
 module kv32_core (
   input  logic clk,
@@ -24,9 +21,15 @@ module kv32_core (
     ST_MEMORY_REQ, ST_MEMORY_WAIT, ST_COMMIT, ST_TRAP
   } state_t;
 
-  typedef enum logic [3:0] {
-    OP_ILLEGAL, OP_LUI, OP_AUIPC, OP_ADDI, OP_ADD, OP_SUB, OP_LW, OP_SW,
-    OP_BEQ, OP_BNE, OP_JAL, OP_JALR, OP_FENCE, OP_ECALL, OP_EBREAK, OP_WFI
+  typedef enum logic [5:0] {
+    OP_ILLEGAL, OP_LUI, OP_AUIPC,
+    OP_ADDI, OP_SLTI, OP_SLTIU, OP_XORI, OP_ORI, OP_ANDI,
+    OP_SLLI, OP_SRLI, OP_SRAI,
+    OP_ADD, OP_SUB, OP_SLL, OP_SLT, OP_SLTU,
+    OP_XOR, OP_SRL, OP_SRA, OP_OR, OP_AND,
+    OP_LB, OP_LH, OP_LW, OP_LBU, OP_LHU, OP_SB, OP_SH, OP_SW,
+    OP_BEQ, OP_BNE, OP_BLT, OP_BGE, OP_BLTU, OP_BGEU,
+    OP_JAL, OP_JALR, OP_FENCE, OP_ECALL, OP_EBREAK, OP_WFI
   } op_t;
 
   state_t state_q;
@@ -38,7 +41,7 @@ module kv32_core (
   logic [31:0] rs1_data_q, rs2_data_q;
   logic [31:0] immediate_q, decoded_immediate;
   logic decoded_rs1, decoded_rs2, decoded_rd;
-  logic [31:0] result_q, next_pc_q, mem_addr_q;
+  logic [31:0] result_q, next_pc_q, mem_addr_q, mem_rdata_q;
   logic [31:0] trap_cause_q, trap_tval_q;
   logic [31:0] mstatus_q, mepc_q, mcause_q, mtval_q;
   logic [31:0] trap_mstatus;
@@ -48,7 +51,10 @@ module kv32_core (
   trace_t trace_q, event_trace;
   logic req_fire, rsp_fire;
   logic [31:0] effective_addr, control_target, alu_result;
-  logic branch_taken;
+  logic [31:0] shifted_rdata, load_result;
+  logic branch_taken, is_load, is_store, mem_aligned;
+  logic [1:0] mem_size;
+  logic [3:0] mem_mask;
 
   assign req_fire = req_valid && req_ready;
   assign rsp_fire = rsp_valid && rsp_ready;
@@ -59,8 +65,43 @@ module kv32_core (
                         ? (effective_addr & 32'hfffffffe)
                         : (inst_pc_q + immediate_q);
   assign branch_taken = ((op_q == OP_BEQ) && (rs1_data_q == rs2_data_q))
-                     || ((op_q == OP_BNE) && (rs1_data_q != rs2_data_q));
+                     || ((op_q == OP_BNE) && (rs1_data_q != rs2_data_q))
+                     || ((op_q == OP_BLT) && ($signed(rs1_data_q) < $signed(rs2_data_q)))
+                     || ((op_q == OP_BGE) && ($signed(rs1_data_q) >= $signed(rs2_data_q)))
+                     || ((op_q == OP_BLTU) && (rs1_data_q < rs2_data_q))
+                     || ((op_q == OP_BGEU) && (rs1_data_q >= rs2_data_q));
+  assign is_load = (op_q == OP_LB) || (op_q == OP_LH) || (op_q == OP_LW)
+                || (op_q == OP_LBU) || (op_q == OP_LHU);
+  assign is_store = (op_q == OP_SB) || (op_q == OP_SH) || (op_q == OP_SW);
+  assign shifted_rdata = rsp.rdata >> {mem_addr_q[1:0], 3'b000};
   assign trap_mstatus = 32'h00001800 | ((mstatus_q & 32'h00000008) << 4);
+
+  always_comb begin
+    mem_size = 2'd2;
+    mem_mask = 4'hf;
+    mem_aligned = (effective_addr[1:0] == 2'b00);
+    case (op_q)
+      OP_LB, OP_LBU, OP_SB: begin
+        mem_size = 2'd0;
+        mem_mask = 4'h1 << effective_addr[1:0];
+        mem_aligned = 1'b1;
+      end
+      OP_LH, OP_LHU, OP_SH: begin
+        mem_size = 2'd1;
+        mem_mask = 4'h3 << effective_addr[1:0];
+        mem_aligned = (effective_addr[0] == 1'b0);
+      end
+      default: begin end
+    endcase
+
+    case (op_q)
+      OP_LB: load_result = {{24{shifted_rdata[7]}}, shifted_rdata[7:0]};
+      OP_LH: load_result = {{16{shifted_rdata[15]}}, shifted_rdata[15:0]};
+      OP_LBU: load_result = {24'b0, shifted_rdata[7:0]};
+      OP_LHU: load_result = {16'b0, shifted_rdata[15:0]};
+      default: load_result = shifted_rdata;
+    endcase
+  end
 
   always_comb begin
     decoded_op = OP_ILLEGAL;
@@ -68,27 +109,75 @@ module kv32_core (
       7'h37: decoded_op = OP_LUI;
       7'h17: decoded_op = OP_AUIPC;
       7'h13: begin
-        if (inst_word_q[14:12] == 3'b000) decoded_op = OP_ADDI;
+        case (inst_word_q[14:12])
+          3'b000: decoded_op = OP_ADDI;
+          3'b010: decoded_op = OP_SLTI;
+          3'b011: decoded_op = OP_SLTIU;
+          3'b100: decoded_op = OP_XORI;
+          3'b110: decoded_op = OP_ORI;
+          3'b111: decoded_op = OP_ANDI;
+          3'b001: begin
+            if (inst_word_q[31:25] == 7'h00) decoded_op = OP_SLLI;
+          end
+          3'b101: begin
+            case (inst_word_q[31:25])
+              7'h00: decoded_op = OP_SRLI;
+              7'h20: decoded_op = OP_SRAI;
+              default: begin end
+            endcase
+          end
+        endcase
       end
       7'h33: begin
-        if (inst_word_q[14:12] == 3'b000) begin
-          case (inst_word_q[31:25])
-            7'h00: decoded_op = OP_ADD;
-            7'h20: decoded_op = OP_SUB;
-            default: begin end
-          endcase
-        end
+        case (inst_word_q[31:25])
+          7'h00: begin
+            case (inst_word_q[14:12])
+              3'b000: decoded_op = OP_ADD;
+              3'b001: decoded_op = OP_SLL;
+              3'b010: decoded_op = OP_SLT;
+              3'b011: decoded_op = OP_SLTU;
+              3'b100: decoded_op = OP_XOR;
+              3'b101: decoded_op = OP_SRL;
+              3'b110: decoded_op = OP_OR;
+              3'b111: decoded_op = OP_AND;
+            endcase
+          end
+          7'h20: begin
+            case (inst_word_q[14:12])
+              3'b000: decoded_op = OP_SUB;
+              3'b101: decoded_op = OP_SRA;
+              default: begin end
+            endcase
+          end
+          default: begin end
+        endcase
       end
       7'h03: begin
-        if (inst_word_q[14:12] == 3'b010) decoded_op = OP_LW;
+        case (inst_word_q[14:12])
+          3'b000: decoded_op = OP_LB;
+          3'b001: decoded_op = OP_LH;
+          3'b010: decoded_op = OP_LW;
+          3'b100: decoded_op = OP_LBU;
+          3'b101: decoded_op = OP_LHU;
+          default: begin end
+        endcase
       end
       7'h23: begin
-        if (inst_word_q[14:12] == 3'b010) decoded_op = OP_SW;
+        case (inst_word_q[14:12])
+          3'b000: decoded_op = OP_SB;
+          3'b001: decoded_op = OP_SH;
+          3'b010: decoded_op = OP_SW;
+          default: begin end
+        endcase
       end
       7'h63: begin
         case (inst_word_q[14:12])
           3'b000: decoded_op = OP_BEQ;
           3'b001: decoded_op = OP_BNE;
+          3'b100: decoded_op = OP_BLT;
+          3'b101: decoded_op = OP_BGE;
+          3'b110: decoded_op = OP_BLTU;
+          3'b111: decoded_op = OP_BGEU;
           default: begin end
         endcase
       end
@@ -119,23 +208,26 @@ module kv32_core (
         decoded_immediate = {inst_word_q[31:12], 12'b0};
         decoded_rd = 1'b1;
       end
-      OP_ADDI, OP_LW, OP_JALR: begin
+      OP_ADDI, OP_SLTI, OP_SLTIU, OP_XORI, OP_ORI, OP_ANDI,
+      OP_SLLI, OP_SRLI, OP_SRAI,
+      OP_LB, OP_LH, OP_LW, OP_LBU, OP_LHU, OP_JALR: begin
         decoded_immediate = {{20{inst_word_q[31]}}, inst_word_q[31:20]};
         decoded_rs1 = 1'b1;
         decoded_rd = 1'b1;
       end
-      OP_ADD, OP_SUB: begin
+      OP_ADD, OP_SUB, OP_SLL, OP_SLT, OP_SLTU,
+      OP_XOR, OP_SRL, OP_SRA, OP_OR, OP_AND: begin
         decoded_rs1 = 1'b1;
         decoded_rs2 = 1'b1;
         decoded_rd = 1'b1;
       end
-      OP_SW: begin
+      OP_SB, OP_SH, OP_SW: begin
         decoded_immediate = {{20{inst_word_q[31]}}, inst_word_q[31:25],
                              inst_word_q[11:7]};
         decoded_rs1 = 1'b1;
         decoded_rs2 = 1'b1;
       end
-      OP_BEQ, OP_BNE: begin
+      OP_BEQ, OP_BNE, OP_BLT, OP_BGE, OP_BLTU, OP_BGEU: begin
         decoded_immediate = {{19{inst_word_q[31]}}, inst_word_q[31],
                              inst_word_q[7], inst_word_q[30:25],
                              inst_word_q[11:8], 1'b0};
@@ -148,7 +240,7 @@ module kv32_core (
                              inst_word_q[30:21], 1'b0};
         decoded_rd = 1'b1;
       end
-      OP_ILLEGAL, OP_FENCE, OP_ECALL, OP_EBREAK, OP_WFI: begin end
+      default: begin end
     endcase
   end
 
@@ -158,11 +250,26 @@ module kv32_core (
       OP_LUI: alu_result = immediate_q;
       OP_AUIPC: alu_result = inst_pc_q + immediate_q;
       OP_ADDI: alu_result = rs1_data_q + immediate_q;
+      OP_SLTI: alu_result = {31'b0, ($signed(rs1_data_q) < $signed(immediate_q))};
+      OP_SLTIU: alu_result = {31'b0, (rs1_data_q < immediate_q)};
+      OP_XORI: alu_result = rs1_data_q ^ immediate_q;
+      OP_ORI: alu_result = rs1_data_q | immediate_q;
+      OP_ANDI: alu_result = rs1_data_q & immediate_q;
+      OP_SLLI: alu_result = rs1_data_q << immediate_q[4:0];
+      OP_SRLI: alu_result = rs1_data_q >> immediate_q[4:0];
+      OP_SRAI: alu_result = $signed(rs1_data_q) >>> immediate_q[4:0];
       OP_ADD: alu_result = rs1_data_q + rs2_data_q;
       OP_SUB: alu_result = rs1_data_q - rs2_data_q;
+      OP_SLL: alu_result = rs1_data_q << rs2_data_q[4:0];
+      OP_SLT: alu_result = {31'b0, ($signed(rs1_data_q) < $signed(rs2_data_q))};
+      OP_SLTU: alu_result = {31'b0, (rs1_data_q < rs2_data_q)};
+      OP_XOR: alu_result = rs1_data_q ^ rs2_data_q;
+      OP_SRL: alu_result = rs1_data_q >> rs2_data_q[4:0];
+      OP_SRA: alu_result = $signed(rs1_data_q) >>> rs2_data_q[4:0];
+      OP_OR: alu_result = rs1_data_q | rs2_data_q;
+      OP_AND: alu_result = rs1_data_q & rs2_data_q;
       OP_JAL, OP_JALR: alu_result = inst_pc_q + 32'd4;
-      OP_ILLEGAL, OP_LW, OP_SW, OP_BEQ, OP_BNE,
-      OP_FENCE, OP_ECALL, OP_EBREAK, OP_WFI: begin end
+      default: begin end
     endcase
   end
 
@@ -184,11 +291,11 @@ module kv32_core (
         ST_FETCH_REQ, ST_MEMORY_REQ: req_valid = 1'b1;
         ST_FETCH_WAIT, ST_MEMORY_WAIT: rsp_ready = 1'b1;
         ST_EXECUTE: begin
-          if ((op_q == OP_LW) || (op_q == OP_SW)) begin
-            pma_valid = (effective_addr[1:0] == 2'b00);
+          if (is_load || is_store) begin
+            pma_valid = mem_aligned;
             pma.addr = effective_addr;
-            pma.size = 2'd2;
-            pma.kind = (op_q == OP_LW) ? PMA_LOAD : PMA_STORE;
+            pma.size = mem_size;
+            pma.kind = is_load ? PMA_LOAD : PMA_STORE;
           end
         end
         ST_DECODE, ST_COMMIT, ST_TRAP: begin end
@@ -207,9 +314,9 @@ module kv32_core (
       event_trace.rs2_addr = rs2_addr_q;
       event_trace.rs1_data = rs1_data_q;
       event_trace.rs2_data = rs2_data_q;
-      if ((op_q == OP_LW) || (op_q == OP_SW)) begin
+      if (is_load || is_store) begin
         event_trace.mem_valid = 1'b1;
-        event_trace.mem_kind = (op_q == OP_LW) ? PMA_LOAD : PMA_STORE;
+        event_trace.mem_kind = is_load ? PMA_LOAD : PMA_STORE;
         event_trace.mem_addr = mem_addr_q;
       end
       if (state_q == ST_COMMIT) begin
@@ -224,13 +331,13 @@ module kv32_core (
           event_trace.rd_addr = rd_addr_q;
           event_trace.rd_data = result_q;
         end
-        if (op_q == OP_LW) begin
-          event_trace.mem_rmask = 4'hf;
-          event_trace.mem_rdata = result_q;
+        if (is_load) begin
+          event_trace.mem_rmask = mem_mask;
+          event_trace.mem_rdata = mem_rdata_q;
         end
-        if (op_q == OP_SW) begin
-          event_trace.mem_wmask = 4'hf;
-          event_trace.mem_wdata = rs2_data_q;
+        if (is_store) begin
+          event_trace.mem_wmask = req_q.wstrb;
+          event_trace.mem_wdata = req_q.wdata;
         end
       end else begin
         event_trace.kind = EVENT_EXCEPTION;
@@ -265,6 +372,7 @@ module kv32_core (
       result_q <= '0;
       next_pc_q <= '0;
       mem_addr_q <= '0;
+      mem_rdata_q <= '0;
       trap_cause_q <= '0;
       trap_tval_q <= '0;
       mstatus_q <= 32'h00001800;
@@ -293,6 +401,7 @@ module kv32_core (
           result_q <= '0;
           next_pc_q <= pc_q;
           mem_addr_q <= '0;
+          mem_rdata_q <= '0;
           trap_cause_q <= '0;
           trap_tval_q <= '0;
           if (pc_q[1:0] != 2'b00) begin
@@ -345,9 +454,11 @@ module kv32_core (
           next_pc_q <= inst_pc_q + 32'd4;
           result_q <= alu_result;
           case (op_q)
-            OP_LUI, OP_AUIPC, OP_ADDI, OP_ADD, OP_SUB,
+            OP_LUI, OP_AUIPC, OP_ADDI, OP_SLTI, OP_SLTIU, OP_XORI, OP_ORI, OP_ANDI,
+            OP_SLLI, OP_SRLI, OP_SRAI, OP_ADD, OP_SUB, OP_SLL, OP_SLT, OP_SLTU,
+            OP_XOR, OP_SRL, OP_SRA, OP_OR, OP_AND,
             OP_FENCE, OP_WFI: state_q <= ST_COMMIT;
-            OP_BEQ, OP_BNE: begin
+            OP_BEQ, OP_BNE, OP_BLT, OP_BGE, OP_BLTU, OP_BGEU: begin
               if (branch_taken && (control_target[1:0] != 2'b00)) begin
                 trap_cause_q <= 32'd0;
                 trap_tval_q <= control_target;
@@ -367,21 +478,22 @@ module kv32_core (
                 state_q <= ST_COMMIT;
               end
             end
-            OP_LW, OP_SW: begin
+            OP_LB, OP_LH, OP_LW, OP_LBU, OP_LHU, OP_SB, OP_SH, OP_SW: begin
               mem_addr_q <= effective_addr;
-              if (effective_addr[1:0] != 2'b00) begin
-                trap_cause_q <= (op_q == OP_LW) ? 32'd4 : 32'd6;
+              if (!mem_aligned) begin
+                trap_cause_q <= is_load ? 32'd4 : 32'd6;
                 trap_tval_q <= effective_addr;
                 state_q <= ST_TRAP;
               end else if (!pma_allow) begin
-                trap_cause_q <= (op_q == OP_LW) ? 32'd5 : 32'd7;
+                trap_cause_q <= is_load ? 32'd5 : 32'd7;
                 trap_tval_q <= effective_addr;
                 state_q <= ST_TRAP;
               end else begin
                 req_q <= '{addr: effective_addr,
-                           wdata: ((op_q == OP_SW) ? rs2_data_q : 32'b0),
-                           wstrb: ((op_q == OP_SW) ? 4'hf : 4'h0),
-                           size: 2'd2, write: (op_q == OP_SW), instr: 1'b0};
+                           wdata: (is_store
+                                   ? (rs2_data_q << {effective_addr[1:0], 3'b000}) : 32'b0),
+                           wstrb: (is_store ? mem_mask : 4'h0),
+                           size: mem_size, write: is_store, instr: 1'b0};
                 state_q <= ST_MEMORY_REQ;
               end
             end
@@ -395,7 +507,7 @@ module kv32_core (
               trap_tval_q <= '0;
               state_q <= ST_TRAP;
             end
-            OP_ILLEGAL: begin
+            default: begin
               trap_cause_q <= 32'd2;
               trap_tval_q <= '0;
               state_q <= ST_TRAP;
@@ -408,11 +520,14 @@ module kv32_core (
         ST_MEMORY_WAIT: begin
           if (rsp_fire) begin
             if (rsp.error) begin
-              trap_cause_q <= (op_q == OP_LW) ? 32'd5 : 32'd7;
+              trap_cause_q <= is_load ? 32'd5 : 32'd7;
               trap_tval_q <= mem_addr_q;
               state_q <= ST_TRAP;
             end else begin
-              if (op_q == OP_LW) result_q <= rsp.rdata;
+              if (is_load) begin
+                result_q <= load_result;
+                mem_rdata_q <= rsp.rdata;
+              end
               state_q <= ST_COMMIT;
             end
           end
@@ -477,7 +592,7 @@ module kv32_core (
     end else begin
       sim_stalled_q <= req_valid && !req_ready;
       sim_store_completed_q <= (state_q == ST_MEMORY_WAIT)
-                            && rsp_fire && !rsp.error && (op_q == OP_SW);
+                            && rsp_fire && !rsp.error && is_store;
       sim_previous_req_q <= req;
       sim_previous_state_q <= state_q;
       if (sim_stalled_q) begin
@@ -514,11 +629,16 @@ module kv32_core (
         else $fatal(1, "Request and response accepted on the same edge");
       assert (!(req_valid && req.instr && sim_instruction_pending_q))
         else $fatal(1, "Fetch while an instruction is pending");
-      assert (!req_valid || (req.addr[1:0] == 2'b00))
-        else $fatal(1, "Misaligned bus request");
+      assert (!req_valid || (req.size == 2'd0)
+              || ((req.size == 2'd1) && (req.addr[0] == 1'b0))
+              || ((req.size == 2'd2) && (req.addr[1:0] == 2'b00)))
+        else $fatal(1, "Invalid size or misaligned bus request");
+      if (req_valid && req.instr) begin
+        assert ((req.size == 2'd2) && !req.write && (req.wstrb == 4'b0))
+          else $fatal(1, "Instruction fetch is not a word read");
+      end
       if (req_valid && !req.instr) begin
-        assert (sim_instruction_pending_q && inst_valid_q
-                && ((op_q == OP_LW) || (op_q == OP_SW)))
+        assert (sim_instruction_pending_q && inst_valid_q && (is_load || is_store))
           else $fatal(1, "Data request without a legal pending memory instruction");
       end
       if (req_fire) begin

@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import random
 import struct
 import subprocess
 import sys
@@ -21,6 +22,34 @@ EVENT_FIELDS = (
     "csr_write csr_rdata csr_wdata trap_cause trap_tval mstatus mepc mcause mtval"
 ).split()
 EVENT_KEYS = {"event_" + name for name in EVENT_FIELDS}
+TEXT_BYTES = 0x800
+RANDOM_SEEDS = (0, 0x32, 0xC0FFEE)
+OP_REG = {
+    "ADD": (0, 0), "SUB": (0, 0x20), "SLL": (1, 0), "SLT": (2, 0),
+    "SLTU": (3, 0), "XOR": (4, 0), "SRL": (5, 0), "SRA": (5, 0x20),
+    "OR": (6, 0), "AND": (7, 0),
+}
+OP_IMM = {
+    "ADDI": (0, None), "SLTI": (2, None), "SLTIU": (3, None), "XORI": (4, None),
+    "ORI": (6, None), "ANDI": (7, None), "SLLI": (1, 0), "SRLI": (5, 0), "SRAI": (5, 0x20),
+}
+BRANCHES = {"BEQ": 0, "BNE": 1, "BLT": 4, "BGE": 5, "BLTU": 6, "BGEU": 7}
+LOADS = {"LB": (0, 1, True), "LH": (1, 2, True), "LW": (2, 4, False),
+         "LBU": (4, 1, False), "LHU": (5, 2, False)}
+STORES = {"SB": (0, 1), "SH": (1, 2), "SW": (2, 4)}
+# Keep the architectural requirement independent of tables used by the encoder
+# and oracle, so deleting an operation cannot silently shrink the coverage gate.
+REQUIRED_RV32I = tuple(sorted("""
+    LUI AUIPC JAL JALR BEQ BNE BLT BGE BLTU BGEU
+    LB LH LW LBU LHU SB SH SW
+    ADDI SLTI SLTIU XORI ORI ANDI SLLI SRLI SRAI
+    ADD SUB SLL SLT SLTU XOR SRL SRA OR AND FENCE ECALL EBREAK
+""".split()))
+if len(REQUIRED_RV32I) != 40 or set(REQUIRED_RV32I) != (
+        {"LUI", "AUIPC", "JAL", "JALR", "FENCE", "ECALL", "EBREAK"} |
+        OP_REG.keys() | OP_IMM.keys() | BRANCHES.keys() | LOADS.keys() | STORES.keys()):
+    raise AssertionError("encoding tables must match the independent 40-instruction RV32I requirement")
+BOUNDARIES = (0, 1, 0x7FFFFFFF, 0x80000000, MASK)
 
 
 def check(condition, message):
@@ -94,17 +123,39 @@ def reg_op(rd, rs1, rs2, subtract=False):
     return (int(subtract) << 30) | (rs2 << 20) | (rs1 << 15) | (rd << 7) | 0x33
 
 
-def sw(rs2, rs1, immediate=0):
+def alu_register(name, rd, rs1, rs2):
+    funct3, funct7 = OP_REG[name]
+    return (funct7 << 25) | (rs2 << 20) | (rs1 << 15) | (funct3 << 12) | (rd << 7) | 0x33
+
+
+def alu_immediate(name, rd, rs1, immediate):
+    funct3, funct7 = OP_IMM[name]
+    if funct7 is not None:
+        check(0 <= immediate < 32, "RV32 shift amount out of range")
+        immediate |= funct7 << 5
+    return i_type(0x13, rd, funct3, rs1, immediate)
+
+
+def load(name, rd, rs1, immediate=0):
+    return i_type(0x03, rd, LOADS[name][0], rs1, immediate)
+
+
+def store(name, rs2, rs1, immediate=0):
     check(-2048 <= immediate <= 2047, "S immediate out of range")
     imm = immediate & 0xFFF
-    return ((imm >> 5) << 25) | (rs2 << 20) | (rs1 << 15) | (2 << 12) | ((imm & 31) << 7) | 0x23
+    return ((imm >> 5) << 25) | (rs2 << 20) | (rs1 << 15) | (STORES[name][0] << 12) | ((imm & 31) << 7) | 0x23
 
 
-def branch(rs1, rs2, offset, not_equal=False):
+def sw(rs2, rs1, immediate=0):
+    return store("SW", rs2, rs1, immediate)
+
+
+def branch(rs1, rs2, offset, not_equal=False, name=None):
     check(offset % 2 == 0 and -4096 <= offset <= 4094, "B immediate out of range")
     imm = offset & 0x1FFF
+    funct3 = BRANCHES[name] if name is not None else int(not_equal)
     return (((imm >> 12) << 31) | (((imm >> 5) & 63) << 25) | (rs2 << 20) |
-            (rs1 << 15) | (int(not_equal) << 12) | (((imm >> 1) & 15) << 8) |
+            (rs1 << 15) | (funct3 << 12) | (((imm >> 1) & 15) << 8) |
             (((imm >> 11) & 1) << 7) | 0x63)
 
 
@@ -113,6 +164,64 @@ def jal(rd, offset):
     imm = offset & 0x1FFFFF
     return (((imm >> 20) << 31) | (((imm >> 1) & 1023) << 21) |
             (((imm >> 11) & 1) << 20) | (((imm >> 12) & 255) << 12) | (rd << 7) | 0x6F)
+
+
+def mnemonic(insn):
+    opcode, funct3, funct7 = insn & 127, (insn >> 12) & 7, insn >> 25
+    fixed = {0x00000073: "ECALL", 0x00100073: "EBREAK", 0x10500073: "WFI"}
+    if opcode == 0x73:
+        return fixed.get(insn)
+    if opcode in (0x37, 0x17, 0x6F):
+        return {0x37: "LUI", 0x17: "AUIPC", 0x6F: "JAL"}[opcode]
+    if opcode == 0x67 and funct3 == 0:
+        return "JALR"
+    if opcode == 0x0F and funct3 == 0:
+        return "FENCE"
+    if opcode == 0x33:
+        return next((name for name, selectors in OP_REG.items() if selectors == (funct3, funct7)), None)
+    if opcode == 0x13:
+        return next((name for name, (f3, f7) in OP_IMM.items()
+                     if f3 == funct3 and (f7 is None or f7 == funct7)), None)
+    if opcode == 0x63:
+        return next((name for name, f3 in BRANCHES.items() if f3 == funct3), None)
+    if opcode in (0x03, 0x23):
+        table = LOADS if opcode == 0x03 else STORES
+        return next((name for name, selectors in table.items() if selectors[0] == funct3), None)
+    return None
+
+
+def alu_value(name, left, right):
+    left, right = left & MASK, right & MASK
+    if name in ("ADD", "ADDI"):
+        value = left + right
+    elif name == "SUB":
+        value = left - right
+    elif name in ("SLT", "SLTI"):
+        value = int(signed(left, 32) < signed(right, 32))
+    elif name in ("SLTU", "SLTIU"):
+        value = int(left < right)
+    elif name in ("XOR", "XORI"):
+        value = left ^ right
+    elif name in ("OR", "ORI"):
+        value = left | right
+    elif name in ("AND", "ANDI"):
+        value = left & right
+    elif name in ("SLL", "SLLI"):
+        value = left << (right & 31)
+    elif name in ("SRL", "SRLI"):
+        value = left >> (right & 31)
+    elif name in ("SRA", "SRAI"):
+        value = signed(left, 32) >> (right & 31)
+    else:
+        raise AssertionError("unknown ALU operation " + name)
+    return value & MASK
+
+
+def branch_taken(name, left, right):
+    if name in ("BLT", "BGE"):
+        left, right = signed(left, 32), signed(right, 32)
+    return {"BEQ": left == right, "BNE": left != right, "BLT": left < right,
+            "BGE": left >= right, "BLTU": left < right, "BGEU": left >= right}[name]
 
 
 class Code:
@@ -152,7 +261,7 @@ class Fixture:
 
 
 def fixture(cfg, code, probe=None, initial=None, observe_regs=()):
-    text = bytearray(0x800)
+    text = bytearray(TEXT_BYTES)
     struct.pack_into("<I", text, cfg.reset_pc - cfg.ram_base, jal(0, cfg.text - cfg.reset_pc))
     handler = Code(cfg.mtvec_reset)
     for register in observe_regs:
@@ -163,6 +272,8 @@ def fixture(cfg, code, probe=None, initial=None, observe_regs=()):
         handler.li(28, probe)
         handler.emit(lw(27, 28))
     handler.finish(cfg, 2)
+    check(handler.pc <= cfg.text and code.address == cfg.text, "fixture trap/text overlap")
+    check(cfg.ram_base + len(text) <= cfg.test_tohost, "fixture text/tohost overlap")
     for block in (handler, code):
         offset = block.address - cfg.ram_base
         check(offset >= 0 and offset + 4 * len(block.words) <= len(text), "fixture text overflow")
@@ -248,15 +359,11 @@ def reference(cfg, image, fault=None, fault_addr=None, reset_after=None, event_l
                 raise Trap(1, pc)
             insn = read(pc)
             event.update(event_insn_valid=1, event_insn=insn)
-            op, rd, f3 = insn & 127, (insn >> 7) & 31, (insn >> 12) & 7
-            rs1, rs2, f7 = (insn >> 15) & 31, (insn >> 20) & 31, insn >> 25
+            op, rd = insn & 127, (insn >> 7) & 31
+            rs1, rs2 = (insn >> 15) & 31, (insn >> 20) & 31
             imm_i = signed(insn >> 20, 12)
-            legal = (op in (0x37, 0x17, 0x6F) or
-                     (op == 0x67 and f3 == 0) or (op == 0x63 and f3 in (0, 1)) or
-                     (op == 0x13 and f3 == 0) or (op == 0x33 and f3 == 0 and f7 in (0, 32)) or
-                     (op in (0x03, 0x23) and f3 == 2) or (op == 0x0F and f3 == 0) or
-                     insn in (0x00000073, 0x00100073, 0x10500073))
-            if not legal:
+            name = mnemonic(insn)
+            if name is None:
                 raise Trap(2, 0)
             if op in (0x67, 0x63, 0x13, 0x33, 0x03, 0x23):
                 event.update(event_rs1_addr=rs1, event_rs1_data=registers[rs1])
@@ -266,17 +373,16 @@ def reference(cfg, image, fault=None, fault_addr=None, reset_after=None, event_l
                 rd_value = insn & 0xFFFFF000
             elif op == 0x17:
                 rd_value = pc + (insn & 0xFFFFF000)
-            elif op == 0x13:
-                rd_value = registers[rs1] + imm_i
-            elif op == 0x33:
-                rd_value = registers[rs1] - registers[rs2] if f7 == 32 else registers[rs1] + registers[rs2]
+            elif op in (0x13, 0x33):
+                operand = imm_i if op == 0x13 else registers[rs2]
+                rd_value = alu_value(name, registers[rs1], operand)
             elif op in (0x63, 0x6F, 0x67):
                 taken = True
                 if op == 0x63:
                     immediate = (((insn >> 31) << 12) | (((insn >> 7) & 1) << 11) |
                                  (((insn >> 25) & 63) << 5) | (((insn >> 8) & 15) << 1))
                     target = (pc + signed(immediate, 13)) & MASK
-                    taken = (registers[rs1] != registers[rs2]) if f3 else (registers[rs1] == registers[rs2])
+                    taken = branch_taken(name, registers[rs1], registers[rs2])
                 elif op == 0x6F:
                     immediate = (((insn >> 31) << 20) | (((insn >> 12) & 255) << 12) |
                                  (((insn >> 20) & 1) << 11) | (((insn >> 21) & 1023) << 1))
@@ -293,21 +399,27 @@ def reference(cfg, image, fault=None, fault_addr=None, reset_after=None, event_l
                 store = op == 0x23
                 immediate = signed(((insn >> 25) << 5) | ((insn >> 7) & 31), 12) if store else imm_i
                 address = (registers[rs1] + immediate) & MASK
+                width = STORES[name][1] if store else LOADS[name][1]
+                lane = address & 3
+                lane_mask = ((1 << width) - 1) << lane
+                write_data = (registers[rs2] << (8 * lane)) & MASK if store else 0
                 event.update(event_mem_valid=1, event_mem_kind=2 if store else 1, event_mem_addr=address)
-                if address & 3:
+                if address % width:
                     raise Trap(6 if store else 4, address)
-                if not cfg.contains(address):
+                if not cfg.contains(address, width):
                     raise Trap(7 if store else 5, address)
-                if bus("store" if store else "load", address, pc, registers[rs2] if store else 0):
+                if bus("store" if store else "load", address, pc, write_data):
                     raise Trap(7 if store else 5, address)
+                offset = address - cfg.ram_base
                 if store:
-                    struct.pack_into("<I", ram, address - cfg.ram_base, registers[rs2])
+                    ram[offset:offset + width] = registers[rs2].to_bytes(4, "little")[:width]
                     counts["successful_stores"] += 1
-                    event.update(event_mem_wmask=15, event_mem_wdata=registers[rs2])
-                    tohost_store = address == cfg.test_tohost and read(address) != 0
+                    event.update(event_mem_wmask=lane_mask, event_mem_wdata=write_data)
+                    tohost_store = address & ~3 == cfg.test_tohost and read(cfg.test_tohost) != 0
                 else:
-                    rd_value = read(address)
-                    event.update(event_mem_rmask=15, event_mem_rdata=rd_value)
+                    raw = int.from_bytes(ram[offset:offset + width], "little")
+                    rd_value = signed(raw, 8 * width) if LOADS[name][2] else raw
+                    event.update(event_mem_rmask=lane_mask, event_mem_rdata=raw << (8 * lane))
             elif insn == 0x00000073:
                 raise Trap(11, 0)
             elif insn == 0x00100073:
@@ -455,7 +567,7 @@ class Runner:
         self.sim = sim
         self.cfg = cfg
         self.timeout = timeout
-        self.run_dir = Path(tempfile.mkdtemp(prefix="checkpoint-a-", dir=build_dir))
+        self.run_dir = Path(tempfile.mkdtemp(prefix="rv32i-", dir=build_dir))
         self.results = []
         self.traces = {}
         self.summaries = {}
@@ -498,7 +610,7 @@ class Runner:
             events = read_trace(trace, report["cycles"])
             check(report["retirements"] == sum(e["event_kind"] == 0 for e in events), "retirement accounting")
             check(report["exceptions"] == sum(e["event_kind"] == 1 for e in events), "exception accounting")
-            check(report["interrupts"] == 0, "unexpected checkpoint-A interrupt")
+            check(report["interrupts"] == 0, "unexpected interrupt in RAM-only RV32I suite")
             self.traces[name], self.summaries[name] = events, report
             result["architectural_trace_sha256"] = hashlib.sha256(
                 json.dumps(events, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
@@ -561,6 +673,36 @@ class Runner:
             result["status"] = "pass"
         except (AssertionError, KeyError, ValueError) as error:
             result["error"] = str(error)
+
+    def coverage(self):
+        retired = {name: 0 for name in REQUIRED_RV32I}
+        exceptions = {name: 0 for name in REQUIRED_RV32I}
+        wfi_retired = 0
+        validated = {result["name"] for result in self.results if result["status"] == "pass"}
+        for case_name, events in self.traces.items():
+            if case_name not in validated:
+                continue
+            for event in events:
+                if not event["event_insn_valid"]:
+                    continue
+                name = mnemonic(event["event_insn"])
+                if event["event_kind"] == 0:
+                    if name == "WFI":
+                        wfi_retired += 1
+                    elif name in retired:
+                        retired[name] += 1
+                elif (event["event_kind"] == 1 and name in ("ECALL", "EBREAK") and
+                      event["event_trap_cause"] == (11 if name == "ECALL" else 3)):
+                    exceptions[name] += 1
+        observed = sorted(name for name in REQUIRED_RV32I if retired[name] or exceptions[name])
+        missing = sorted(set(REQUIRED_RV32I) - set(observed))
+        return {
+            "scope": "Test-observed mnemonic coverage from oracle-validated simulator traces, not exhaustive ISA coverage",
+            "required_count": len(REQUIRED_RV32I), "required": list(REQUIRED_RV32I),
+            "observed_count": len(observed), "observed": observed, "missing": missing,
+            "retired_counts": retired, "retired_mnemonic_count": sum(value > 0 for value in retired.values()),
+            "executed_exception_counts": exceptions, "wfi_retired": wfi_retired,
+        }
 
     def reject(self, name, data):
         result, report, events = self.invoke("elf_" + name, data, ["--max-cycles", "1000"])
@@ -665,6 +807,314 @@ def malformed_images(valid, cfg):
     return cases
 
 
+def vector_fixtures(cfg, vectors, emit):
+    code = Code(cfg.text)
+    capacity = (TEXT_BYTES - (cfg.text - cfg.ram_base)) // 4
+    for vector in vectors:
+        block = Code(code.pc)
+        emit(block, cfg, vector)
+        if len(code.words) + len(block.words) + 5 > capacity:
+            check(bool(code.words), "single vector exceeds fixture capacity")
+            code.finish(cfg)
+            yield fixture(cfg, code)
+            code = Code(cfg.text)
+            block = Code(code.pc)
+            emit(block, cfg, vector)
+        check(len(block.words) + 5 <= capacity, "single vector exceeds fixture capacity")
+        code.words.extend(block.words)
+    if code.words:
+        code.finish(cfg)
+        yield fixture(cfg, code)
+
+
+def run_vectors(runner, cfg, name, vectors, emit):
+    for index, image in enumerate(vector_fixtures(cfg, vectors, emit)):
+        baseline = f"rv32i_{name}_{index}_zero"
+        runner.case(baseline, image)
+        runner.case(f"rv32i_{name}_{index}_stalled", image, seed=37 + index, req=7, rsp=13, same_as=baseline)
+
+
+def emit_alu_vector(code, cfg, vector):
+    name, left, right, rd, rs1, rs2 = vector
+    code.li(rs1, left)
+    left = left if rs1 else 0
+    if name in OP_REG:
+        if rs2 != rs1:
+            code.li(rs2, right)
+        right = left if rs2 == rs1 else right if rs2 else 0
+        instruction = alu_register(name, rd, rs1, rs2)
+    else:
+        instruction = alu_immediate(name, rd, rs1, right)
+    code.emit(instruction)
+    code.expect(cfg, rd, alu_value(name, left, right) if rd else 0)
+
+
+def emit_branch_vector(code, cfg, vector):
+    name, left, right = vector
+    code.li(1, left)
+    code.li(2, right)
+    code.emit(addi(3, 0, 0))
+    code.emit(branch(1, 2, 8, name=name))
+    code.emit(addi(3, 0, 1))
+    code.expect(cfg, 3, int(not branch_taken(name, left, right)))
+
+
+def emit_load_vector(code, cfg, vector):
+    name, lane, value, rd = vector
+    _, width, extend = LOADS[name]
+    bits = (1 << (width * 8)) - 1
+    word = (0xA55A3CC3 & ~(bits << (lane * 8))) | ((value & bits) << (lane * 8))
+    code.li(1, cfg.data + 16)
+    code.li(2, word)
+    code.emit(sw(2, 1, -16))
+    code.emit(load(name, rd, 1, lane - 16))
+    expected = signed(value, width * 8) if extend else value & bits
+    code.expect(cfg, rd, expected if rd else 0)
+    code.li(4, cfg.data)
+    code.emit(lw(5, 4))
+    code.expect(cfg, 5, word)
+
+
+def emit_store_vector(code, cfg, vector):
+    name, lane, value, alias = vector
+    width = STORES[name][1]
+    code.li(1, cfg.data + 16)
+    code.li(2, 0x13579BDF)
+    code.emit(sw(2, 1, -16))
+    code.li(2, value)
+    source = 1 if alias else 2
+    value = cfg.data + 16 if alias else value
+    code.emit(store(name, source, 1, lane - 16))
+    bits = (1 << (width * 8)) - 1
+    expected = (0x13579BDF & ~(bits << (8 * lane))) | ((value & bits) << (8 * lane))
+    code.emit(lw(3, 1, -16))
+    code.expect(cfg, 3, expected)
+    code.expect(cfg, source, value)
+
+
+def rv32i_directed(runner, cfg):
+    vectors = [(name, left, right, 3, 1, 2)
+               for name in OP_REG for left in BOUNDARIES for right in BOUNDARIES]
+    vectors += [(name, left, immediate, 3, 1, 0)
+                for name, (_, f7) in OP_IMM.items() if f7 is None
+                for left in BOUNDARIES for immediate in (-2048, -1, 0, 1, 2047)]
+    run_vectors(runner, cfg, "alu_boundaries", vectors, emit_alu_vector)
+    vectors = []
+    for name in ("SLL", "SRL", "SRA", "SLLI", "SRLI", "SRAI"):
+        for amount in range(32):
+            for value in (0x87654321, BOUNDARIES[amount % len(BOUNDARIES)]):
+                vectors.append((name, value, amount, 1, 1, 2))
+                if name in OP_REG:
+                    vectors.append((name, value, 0xFFFFFFE0 | amount, 2, 1, 2))
+        for value in BOUNDARIES:
+            for amount in (0, 1, 31):
+                vectors.append((name, value, amount, 3, 1, 2))
+    run_vectors(runner, cfg, "shifts", vectors, emit_alu_vector)
+    vectors = [(name, 0x80000000, MASK, rd, rs1, rs2) for name in OP_REG
+               for rd, rs1, rs2 in ((1, 1, 2), (2, 1, 2), (1, 1, 1), (3, 1, 1),
+                                    (0, 1, 2), (3, 0, 2), (3, 1, 0))]
+    vectors += [(name, MASK, 31 if f7 is not None else -1, rd, rs1, 0)
+                for name, (_, f7) in OP_IMM.items() for rd, rs1 in ((1, 1), (0, 1), (3, 0))]
+    run_vectors(runner, cfg, "alu_aliases", vectors, emit_alu_vector)
+    vectors = [(name, left, right) for name in BRANCHES for left in BOUNDARIES for right in BOUNDARIES]
+    run_vectors(runner, cfg, "branches", vectors, emit_branch_vector)
+    code = Code(cfg.text)
+    for name, start, limit, step, final in (("BEQ", 0, 1, 1, 2), ("BNE", 0, 3, 1, 3),
+                                          ("BLT", 0, 3, 1, 3), ("BLTU", 0, 3, 1, 3),
+                                          ("BGE", 2, 1, -1, 0), ("BGEU", 2, 1, -1, 0)):
+        code.li(1, start)
+        code.li(2, limit)
+        loop = code.pc
+        code.emit(addi(1, 1, step))
+        code.emit(branch(1, 2, loop - code.pc, name=name))
+        code.expect(cfg, 1, final)
+    code.finish(cfg)
+    image = fixture(cfg, code)
+    runner.case("rv32i_backward_branches_zero", image)
+    runner.case("rv32i_backward_branches_stalled", image, seed=24, req=9, rsp=15,
+                same_as="rv32i_backward_branches_zero")
+    for name in ("BLT", "BGE", "BLTU", "BGEU"):
+        for taken in (False, True):
+            left, right = next((left, right) for left, right in ((0x80000000, 1), (1, 0x80000000))
+                               if branch_taken(name, left, right) == taken)
+            code = Code(cfg.text)
+            code.li(1, left)
+            code.li(2, right)
+            pc = code.emit(branch(1, 2, 2, name=name))
+            code.finish(cfg)
+            runner.case(f"rv32i_{name.lower()}_{'taken' if taken else 'untaken'}_pc_plus_2",
+                        fixture(cfg, code, observe_regs=(1, 2)), req=5, rsp=11,
+                        expected_outcome="fail" if taken else "pass", trap=(pc, 0, pc + 2) if taken else None)
+    vectors = []
+    values = {1: (0, 1, 0x7F, 0x80, 0xFF), 2: (0, 1, 0x7FFF, 0x8000, 0xFFFF), 4: BOUNDARIES}
+    for name, (_, width, _) in LOADS.items():
+        vectors += [(name, lane, value, 3) for lane in range(0, 4, width) for value in values[width]]
+        vectors += [(name, 4 - width, values[width][-1], rd) for rd in (0, 1)]
+    run_vectors(runner, cfg, "load_lanes", vectors, emit_load_vector)
+    vectors = [(name, lane, value, False) for name, (_, width) in STORES.items()
+               for lane in range(0, 4, width) for value in (0, 1, 0x80, 0xFF, 0x8000, 0xFFFF, 0x89ABCDEF)]
+    vectors += [(name, lane, 0, True) for name, (_, width) in STORES.items() for lane in range(0, 4, width)]
+    run_vectors(runner, cfg, "store_lanes", vectors, emit_store_vector)
+    code = Code(cfg.text)
+    code.li(1, cfg.ram_base + cfg.ram_bytes)
+    word = 0x80FF8000
+    code.li(2, word)
+    code.emit(sw(2, 1, -4))
+    for name, (_, width, extend) in LOADS.items():
+        code.emit(load(name, 3, 1, -width))
+        raw = word >> ((4 - width) * 8)
+        code.expect(cfg, 3, signed(raw, 8 * width) if extend else raw)
+        code.emit(load(name, 0, 1, -width))
+    for name, value, expected in (("SB", 0xAABBCCFF, 0xFFFF8000), ("SH", 0x12348000, 0x80008000)):
+        code.li(2, value)
+        code.emit(store(name, 2, 1, -STORES[name][1]))
+        code.emit(lw(3, 1, -4))
+        code.expect(cfg, 3, expected)
+    code.finish(cfg)
+    image = fixture(cfg, code)
+    runner.case("rv32i_last_byte_halfword_zero", image)
+    runner.case("rv32i_last_byte_halfword_stalled", image, seed=90, req=9, rsp=17,
+                same_as="rv32i_last_byte_halfword_zero")
+
+
+def rv32i_faults(runner, cfg):
+    outside = (cfg.ram_base + cfg.ram_bytes) & MASK
+    for name in (*LOADS, *STORES):
+        is_store = name in STORES
+        width = STORES[name][1] if is_store else LOADS[name][1]
+        instruction = store(name, 2, 1) if is_store else load(name, 2, 1)
+        addresses = [("ram_end", outside, 7 if is_store else 5),
+                     ("below_ram", (cfg.ram_base - width) & MASK, 7 if is_store else 5)]
+        if width > 1:
+            addresses += [("misaligned_ram", cfg.data + 1, 6 if is_store else 4),
+                          ("misaligned_ram_end", outside + 1, 6 if is_store else 4),
+                          ("misaligned_unmapped", MASK, 6 if is_store else 4)]
+        for label, address, cause in addresses:
+            def setup(code, address=address):
+                code.li(1, address)
+                code.li(2, 0xAABBCCDD)
+            image, pc = single_fixture(cfg, instruction, setup, cfg.data if is_store else None,
+                                       {cfg.data: 0x13579BDF}, observe_regs=(1, 2))
+            runner.case(f"rv32i_{name.lower()}_{label}", image, req=4, rsp=9,
+                        fault="store" if is_store else "load", fault_addr=address,
+                        expected_outcome="fail", trap=(pc, cause, address))
+        if not is_store:
+            image, pc = single_fixture(cfg, load(name, 0, 1), lambda code: code.li(1, outside), observe_regs=(0, 1))
+            runner.case(f"rv32i_{name.lower()}_x0_access_fault", image, req=3, rsp=8,
+                        expected_outcome="fail", trap=(pc, 5, outside))
+        variants = [(lane, 2) for lane in range(0, 4, width)] if is_store else [(4 - width, rd) for rd in (0, 1, 2)]
+        for lane, rd in variants:
+            address = cfg.data + lane
+            def setup(code, address=address):
+                code.li(1, address)
+                code.li(2, 0xAABBCCDD)
+            instruction = store(name, 2, 1) if is_store else load(name, rd, 1)
+            image, pc = single_fixture(cfg, instruction, setup, cfg.data if is_store else None,
+                                       {cfg.data: 0x13579BDF}, observe_regs=(0, 1, 2))
+            baseline = f"rv32i_error_{name.lower()}_lane_{lane}_rd_{rd}_zero"
+            for stalled in (False, True):
+                runner.case(baseline.replace("_zero", "_stalled") if stalled else baseline, image,
+                            seed=91, req=9 if stalled else 0, rsp=17 if stalled else 0,
+                            fault="store" if is_store else "load", fault_addr=address,
+                            expected_outcome="fail", trap=(pc, 7 if is_store else 5, address),
+                            same_as=baseline if stalled else None)
+    for is_store in (False, True):
+        instruction = store("SW", 2, 1) if is_store else load("LW", 2, 1)
+        instruction = (instruction & ~(7 << 12)) | (3 << 12)
+        def setup(code):
+            code.li(1, outside + 1)
+            code.li(2, 0xAABBCCDD)
+        image, pc = single_fixture(cfg, instruction, setup, cfg.data, {cfg.data: 0x13579BDF}, observe_regs=(1, 2))
+        runner.case(f"rv32i_illegal_{'store' if is_store else 'load'}_before_address", image, req=4, rsp=9,
+                    expected_outcome="fail", trap=(pc, 2, 0))
+
+
+def random_fixture(cfg, seed, batch):
+    rng = random.Random((seed << 8) | batch)
+    code = Code(cfg.text)
+    values = [0] + [rng.getrandbits(32) for _ in range(8)]
+    for register in range(1, 9):
+        code.li(register, values[register])
+    base = cfg.data + 32
+    code.li(20, base)
+    initial = {cfg.data + 4 * index: rng.getrandbits(32) for index in range(16)}
+    memory = bytearray().join(value.to_bytes(4, "little") for value in initial.values())
+    operations = list(OP_REG) + list(OP_IMM) + list(LOADS) + list(STORES) + list(BRANCHES)
+    rng.shuffle(operations)
+    for name in operations:
+        rs1, rs2, rd = (rng.randrange(9) for _ in range(3))
+        if name in OP_REG or name in OP_IMM:
+            if name in OP_REG:
+                instruction = alu_register(name, rd, rs1, rs2)
+                right = values[rs2]
+            else:
+                right = rng.randrange(32) if OP_IMM[name][1] is not None else rng.randint(-2048, 2047)
+                instruction = alu_immediate(name, rd, rs1, right)
+            result = alu_value(name, values[rs1], right)
+            code.emit(instruction)
+            if rd:
+                values[rd] = result
+            code.expect(cfg, rd, values[rd])
+        elif name in BRANCHES:
+            code.emit(addi(24, 0, 0))
+            code.emit(branch(rs1, rs2, 8, name=name))
+            code.emit(addi(24, 0, 1))
+            code.expect(cfg, 24, int(not branch_taken(name, values[rs1], values[rs2])))
+        else:
+            is_store = name in STORES
+            width = STORES[name][1] if is_store else LOADS[name][1]
+            offset = rng.randrange(len(memory) // width) * width
+            address = cfg.data + offset
+            check(cfg.contains(address, width) and address >= cfg.data and address + width <= cfg.data + 64,
+                  "random memory access escaped scratch RAM")
+            immediate = address - base
+            if is_store:
+                word_offset = offset & ~3
+                word_immediate = cfg.data + word_offset - base
+                before = bytes(memory[word_offset:word_offset + 4])
+                code.emit(lw(22, 20, word_immediate))
+                code.emit(store(name, rs2, 20, immediate))
+                memory[offset:offset + width] = values[rs2].to_bytes(4, "little")[:width]
+                code.emit(lw(23, 20, word_immediate))
+                code.expect(cfg, 23, int.from_bytes(memory[word_offset:word_offset + 4], "little"))
+                code.emit(sw(22, 20, word_immediate))
+                memory[word_offset:word_offset + 4] = before
+                code.emit(lw(23, 20, word_immediate))
+                code.expect(cfg, 23, int.from_bytes(before, "little"))
+            else:
+                raw = int.from_bytes(memory[offset:offset + width], "little")
+                result = signed(raw, width * 8) & MASK if LOADS[name][2] else raw
+                code.emit(load(name, rd, 20, immediate))
+                if rd:
+                    values[rd] = result
+                code.expect(cfg, rd, values[rd])
+    anchor, key = rng.getrandbits(32), rng.getrandbits(32)
+    code.li(6, anchor)
+    code.li(7, key)
+    value = anchor
+    for name in ("XOR", "ADD", "SUB", "XOR"):
+        code.emit(alu_register(name, 6, 6, 7))
+        value = alu_value(name, value, key)
+        code.expect(cfg, 6, value)
+    check(value == anchor, "random ALU inverse sequence failed")
+    code.expect(cfg, 6, anchor)
+    for address, value in initial.items():
+        code.emit(lw(23, 20, address - base))
+        code.expect(cfg, 23, value)
+    code.finish(cfg)
+    return fixture(cfg, code, initial=initial)
+
+
+def rv32i_randomized(runner, cfg):
+    for seed in RANDOM_SEEDS:
+        for batch in range(2):
+            image = random_fixture(cfg, seed, batch)
+            check(image.elf == random_fixture(cfg, seed, batch).elf, "random fixture is not reproducible")
+            baseline = f"rv32i_random_seed_{seed}_batch_{batch}_zero"
+            runner.case(baseline, image, seed=seed)
+            runner.case(baseline.replace("_zero", "_stalled"), image, seed=seed, req=11, rsp=23, same_as=baseline)
+
+
 def run_suite(runner, cfg):
     boot = boot_fixture(cfg)
     runner.case("boot_zero_stalls", boot, seed=0)
@@ -699,12 +1149,14 @@ def run_suite(runner, cfg):
     runner.case("explicit_tohost_failure", fixture(cfg, code), expected_outcome="fail")
     illegal = {
         "fence_i": 0x0000100F, "mret": 0x30200073, "mul": 0x020000B3,
-        "op_near_funct7": 0x420000B3, "op_near_funct3": 0x000010B3,
-        "addi_near_funct3": 0x00001093, "shift_bit25": 0x02001013,
+        "op_near_funct7": 0x420000B3, "op_near_funct3": 0x400010B3,
+        "slli_near_funct7": 0x40001093, "shift_bit25": 0x02001013,
         "jalr_near_funct3": 0x000010E7, "ecall_nonzero_rd": 0x000000F3,
         "ecall_nonzero_rs1": 0x00008073, "ebreak_nonzero_rs1": 0x00108073,
-        "wfi_nonzero_rd": 0x105000F3, "unsupported_branch": 0x00004063,
-        "unsupported_lb_x0": 0x00000003, "unsupported_sb": 0x00000023,
+        "wfi_nonzero_rd": 0x105000F3, "reserved_branch_2": 0x00002063,
+        "reserved_load_x0": 0x00003003, "reserved_store": 0x00003023,
+        "reserved_branch_3": 0x00003063, "reserved_load_6": 0x00006003,
+        "reserved_load_7": 0x00007003,
         "lr": 0x100020AF, "malformed_lr": 0x101020AF, "sc": 0x180020AF,
         "amoadd": 0x000020AF, "compressed_word": 0x00000001,
         "long_encoding": 0x0000001F, "zero_word": 0, "all_ones": MASK,
@@ -712,8 +1164,29 @@ def run_suite(runner, cfg):
     for funct3 in (1, 2, 3, 5, 6, 7):
         illegal["csr_funct3_" + str(funct3)] = 0x30000073 | (funct3 << 12) | (1 << 7)
     illegal["csr_discard_read"] = 0x30001073
+    for funct3 in (4, 5, 6, 7):
+        illegal[f"reserved_store_{funct3}"] = (funct3 << 12) | 0x23
+    for funct3 in range(2, 8):
+        illegal[f"reserved_misc_mem_{funct3}"] = (funct3 << 12) | 0x0F
+    for name, (funct3, funct7) in OP_REG.items():
+        for bit in range(7):
+            reserved = funct7 ^ (1 << bit)
+            if (funct3, reserved) not in OP_REG.values():
+                illegal[f"{name.lower()}_funct7_bit_{bit}_x0"] = (
+                    (reserved << 25) | (2 << 20) | (1 << 15) | (funct3 << 12) | 0x33)
+    for name in ("SLLI", "SRLI", "SRAI"):
+        funct3, funct7 = OP_IMM[name]
+        for bit in range(7):
+            reserved = funct7 ^ (1 << bit)
+            if (funct3, reserved) not in OP_IMM.values():
+                illegal[f"{name.lower()}_funct7_bit_{bit}_x0"] = (
+                    (reserved << 25) | (31 << 20) | (1 << 15) | (funct3 << 12) | 0x13)
     for name, instruction in illegal.items():
-        image, pc = single_fixture(cfg, instruction)
+        check(mnemonic(instruction) is None, "obsolete illegal test: " + name)
+        def setup(code):
+            code.li(1, cfg.data + 1)
+            code.li(2, 0xAABBCCDD)
+        image, pc = single_fixture(cfg, instruction, setup, cfg.data, {cfg.data: 0x13579BDF}, observe_regs=(0, 1, 2))
         runner.case("illegal_" + name, image, req=2, rsp=3, seed=5, expected_outcome="fail", trap=(pc, 2, 0))
     for name, instruction, cause in (("ecall", 0x00000073, 11), ("ebreak", 0x00100073, 3)):
         image, pc = single_fixture(cfg, instruction)
@@ -791,10 +1264,13 @@ def run_suite(runner, cfg):
     for name, data in malformed_images(boot.elf, cfg).items():
         runner.reject(name, data)
     runner.invalid_cli(boot)
+    rv32i_directed(runner, cfg)
+    rv32i_faults(runner, cfg)
+    rv32i_randomized(runner, cfg)
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Checkpoint-A directed instruction-encoder fixtures; no compiler or assembler is invoked")
+    parser = argparse.ArgumentParser(description="KV32 RV32I directed and seeded-random fixtures with observed 40-mnemonic coverage; no build, compiler or assembler is invoked")
     parser.add_argument("--sim", required=True, type=Path)
     parser.add_argument("--build-dir", required=True, type=Path)
     parser.add_argument("--timeout", type=float, default=30.0, help="external process timeout in seconds per case")
@@ -816,15 +1292,25 @@ def main():
     except Exception as error:
         fatal = f"{type(error).__name__}: {error}"
         runner.results.append({"name": "fixture_runner", "status": "fail", "error": fatal})
+    coverage = runner.coverage()
+    runner.results.append({"name": "required_rv32i_coverage", "status": "fail" if coverage["missing"] else "pass",
+                           "missing": coverage["missing"],
+                           **({"error": "missing observed instructions: " + ", ".join(coverage["missing"])}
+                              if coverage["missing"] else {})})
     failed = sum(item["status"] != "pass" for item in runner.results)
     status = int(failed != 0 or fatal is not None)
     results = {
-        "schema_version": 1, "suite": "kv32-checkpoint-a", "fixture_version": 1,
-        "generator": "small RV32 instruction encoder, not compiled firmware or a full assembler",
+        "schema_version": 1, "suite": "kv32-rv32i", "fixture_version": 2,
+        "generator": "stdlib RV32I encoder and independent instruction-level Python semantic oracle, not compiled firmware",
         "config": cfg.__dict__, "sim": str(sim), "sim_sha256": hashlib.sha256(sim.read_bytes()).hexdigest(),
         "python": sys.version, "host": platform.platform(), "run_directory": str(runner.run_dir),
-        "limitations": ["Only the checkpoint-A instruction whitelist; CSR/MRET/atomics are negative cases",
-                        "RAM only; no peripherals, interrupts, differential ISA model, or full architectural suite",
+        "coverage": coverage, "random_seeds": list(RANDOM_SEEDS), "random_batches_per_seed": 2,
+        "fixture_limits": {"text_bytes": TEXT_BYTES, "code_words": (TEXT_BYTES - 0x200) // 4,
+                           "reference_event_limit": 2000, "sim_max_cycles_per_case": 100000,
+                           "random_scratch_bytes": 64},
+        "limitations": ["RV32I plus WFI-as-NOP; CSR/MRET/A (including SC) remain illegal negative cases",
+                        "Coverage measures observed mnemonics, not exhaustive operands, paths, or architectural compliance",
+                        "RAM only; no peripherals, interrupts, external differential ISA model, or full architectural suite",
                         "Simulator/compiler versions and assertion-enabled build must be supplied by the external build",
                         "Fetch faults permit either no memory descriptor or a FETCH descriptor at the fault PC"],
         "cases": runner.results, "passed": len(runner.results) - failed, "failed": failed, "exit_status": status,
@@ -838,7 +1324,8 @@ def main():
     print(json.dumps({"results": str(report_path), "run_directory": str(runner.run_dir),
                       "cases": [{"name": item["name"], "status": item["status"], "error": item.get("error")}
                                 for item in runner.results],
-                      "passed": results["passed"], "failed": failed, "exit_status": status}, sort_keys=True))
+                       "coverage": coverage, "suite": results["suite"], "fixture_version": results["fixture_version"],
+                       "passed": results["passed"], "failed": failed, "exit_status": status}, sort_keys=True))
     return status
 
 

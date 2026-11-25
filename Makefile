@@ -1,4 +1,4 @@
-# Checkpoint A bootstrap. Build products stay outside the source tree.
+# RV32I execution milestone. Build products stay outside the source tree.
 PYTHON ?= python3
 VERILATOR ?= verilator
 CXX := clang++
@@ -16,7 +16,7 @@ VFLAGS := --assert -Wall --top-module kv32_sim_top -I$(GEN_DIR)
 all: test
 
 help:
-	@printf '%s\n' 'make lint: strict RTL lint with assertions' 'make build: build the Verilator simulator' 'make test: build and run checkpoint-A directed regressions' 'Optional: BUILD_DIR=/absolute/external/path (default: fresh temporary directory)' 'CSR, MRET, interrupts, atomics, MMIO, full RV32I, Sail/ACT4 and FPGA integration are not implemented yet.'
+	@printf '%s\n' 'make lint: strict RTL lint with assertions' 'make build: build the Verilator simulator' 'make test: build and run RV32I directed and seeded regressions' 'Optional: BUILD_DIR=/absolute/external/path (default: fresh temporary directory)' 'RV32I execution is implemented; CSR, MRET, interrupts, atomics, MMIO, Sail/ACT4 and FPGA integration remain pending.'
 
 configure:
 	$(PYTHON) "$(ROOT)/tools/configure.py" --build-dir "$(BUILD_DIR)" --verilator "$(VERILATOR)" --cxx "$(CXX)"
