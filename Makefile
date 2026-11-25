@@ -1,4 +1,4 @@
-# RV32I execution milestone. Build products stay outside the source tree.
+# RV32I + Zicsr / 机器模式 CSR 阶段；构建产物保存在源码目录之外。
 PYTHON ?= python3
 VERILATOR ?= verilator
 CXX := clang++
@@ -9,14 +9,14 @@ endif
 BUILD_DIR := $(abspath $(BUILD_DIR))
 GEN_DIR := $(BUILD_DIR)/generated
 OBJ_DIR := $(BUILD_DIR)/obj
-RTL := $(ROOT)/rtl/kv32_pkg.sv $(ROOT)/rtl/kv32_core.sv $(ROOT)/rtl/kv32_pma.sv $(ROOT)/sim/kv32_sim_top.sv
+RTL := $(ROOT)/rtl/kv32_pkg.sv $(ROOT)/rtl/kv32_csr.sv $(ROOT)/rtl/kv32_core.sv $(ROOT)/rtl/kv32_pma.sv $(ROOT)/sim/kv32_sim_top.sv
 VFLAGS := --assert -Wall --top-module kv32_sim_top -I$(GEN_DIR)
 
 .PHONY: all help configure lint build test
 all: test
 
 help:
-	@printf '%s\n' 'make lint: strict RTL lint with assertions' 'make build: build the Verilator simulator' 'make test: build and run RV32I directed and seeded regressions' 'Optional: BUILD_DIR=/absolute/external/path (default: fresh temporary directory)' 'RV32I execution is implemented; CSR, MRET, interrupts, atomics, MMIO, Sail/ACT4 and FPGA integration remain pending.'
+	@printf '%s\n' 'make lint：严格 RTL lint，启用断言' 'make build：构建 Verilator 仿真器' 'make test：运行 RV32I、Zicsr、CSR、计数器和 MRET 回归' '可选 BUILD_DIR=/absolute/external/path，默认新建临时目录' '已实现 RV32I/Zicsr/CSR/MRET；中断、A、MMIO、Sail/ACT4 和 FPGA 集成仍待完成。misa 暂只声明 I。'
 
 configure:
 	$(PYTHON) "$(ROOT)/tools/configure.py" --build-dir "$(BUILD_DIR)" --verilator "$(VERILATOR)" --cxx "$(CXX)"

@@ -286,7 +286,7 @@ class Simulator {
     std::optional<Request> held_;
     std::optional<Pending> pending_;
     std::optional<Effect> effect_;
-    uint64_t request_delay_ = 0, order_ = 0;
+    uint64_t request_delay_ = 0, order_ = 0, epoch_start_cycle_ = 0;
     bool reset_pending_ = false, fetched_ = false;
     uint32_t fetched_pc_ = 0, fetched_insn_ = 0;
 
@@ -371,7 +371,8 @@ class Simulator {
     void save_event() {
         if (!trace_) return;
         std::ostringstream out;
-        out << "{\"cycle\":" << c_.cycles << ",\"epoch\":" << c_.resets;
+        out << "{\"cycle\":" << c_.cycles << ",\"epoch\":" << c_.resets
+            << ",\"epoch_start_cycle\":" << epoch_start_cycle_;
 #define KV32_FIELD(name) out << ",\"" #name "\":" << uint64_t(top_.name)
         KV32_FIELD(event_valid);
         KV32_FIELD(event_kind);
@@ -477,6 +478,8 @@ class Simulator {
             rising();
             require(!top_.req_valid && !top_.event_valid, "request/event asserted during reset");
         }
+        // 仿真时钟元数据，供软件模型独立推导计数器；不读取 RTL 计数器。
+        epoch_start_cycle_ = c_.cycles;
         return true;
     }
 

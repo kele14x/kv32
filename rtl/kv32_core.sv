@@ -1,4 +1,4 @@
-// No misa or other ISA advertisement is implemented.
+// 当前核心实现 RV32I、Zicsr 和 MRET；中断与 A 扩展尚未实现。
 module kv32_core (
   input  logic clk,
   input  logic rst,
@@ -29,7 +29,8 @@ module kv32_core (
     OP_XOR, OP_SRL, OP_SRA, OP_OR, OP_AND,
     OP_LB, OP_LH, OP_LW, OP_LBU, OP_LHU, OP_SB, OP_SH, OP_SW,
     OP_BEQ, OP_BNE, OP_BLT, OP_BGE, OP_BLTU, OP_BGEU,
-    OP_JAL, OP_JALR, OP_FENCE, OP_ECALL, OP_EBREAK, OP_WFI
+    OP_JAL, OP_JALR, OP_FENCE, OP_ECALL, OP_EBREAK, OP_WFI, OP_MRET,
+    OP_CSRRW, OP_CSRRS, OP_CSRRC, OP_CSRRWI, OP_CSRRSI, OP_CSRRCI
   } op_t;
 
   state_t state_q;
@@ -43,8 +44,14 @@ module kv32_core (
   logic decoded_rs1, decoded_rs2, decoded_rd;
   logic [31:0] result_q, next_pc_q, mem_addr_q, mem_rdata_q;
   logic [31:0] trap_cause_q, trap_tval_q;
-  logic [31:0] mstatus_q, mepc_q, mcause_q, mtval_q;
-  logic [31:0] trap_mstatus;
+  logic is_csr, is_csr_imm;
+  logic csr_valid, csr_read, csr_write, csr_legal;
+  logic retire, trap_enter, mret;
+  logic [11:0] csr_addr;
+  logic [31:0] csr_source, csr_wdata, csr_rdata, csr_wvalue;
+  logic [31:0] csr_mtvec, csr_mepc;
+  logic [31:0] post_mstatus, post_mepc, post_mcause, post_mtval;
+  logic [31:0] commit_wb;
   logic [63:0] order_q;
   logic event_valid_q;
   mem_req_t req_q;
@@ -74,7 +81,70 @@ module kv32_core (
                 || (op_q == OP_LBU) || (op_q == OP_LHU);
   assign is_store = (op_q == OP_SB) || (op_q == OP_SH) || (op_q == OP_SW);
   assign shifted_rdata = rsp.rdata >> {mem_addr_q[1:0], 3'b000};
-  assign trap_mstatus = 32'h00001800 | ((mstatus_q & 32'h00000008) << 4);
+  assign is_csr_imm = (op_q == OP_CSRRWI) || (op_q == OP_CSRRSI) || (op_q == OP_CSRRCI);
+  assign is_csr = (op_q == OP_CSRRW) || (op_q == OP_CSRRS) || (op_q == OP_CSRRC)
+               || is_csr_imm;
+  assign csr_valid = !rst && is_csr
+                  && ((state_q == ST_EXECUTE) || (state_q == ST_COMMIT));
+  assign csr_addr = csr_valid ? inst_word_q[31:20] : 12'b0;
+  assign csr_source = is_csr_imm ? immediate_q : rs1_data_q;
+  assign retire = !rst && (state_q == ST_COMMIT);
+  assign trap_enter = !rst && (state_q == ST_TRAP);
+  assign mret = retire && (op_q == OP_MRET);
+
+  // CSR 旧值不经过执行结果寄存器，写回与 trace 在 COMMIT 边沿采样同一旧值。
+  assign commit_wb = is_csr ? csr_rdata : result_q;
+
+  always_comb begin
+    csr_read = 1'b0;
+    csr_write = 1'b0;
+    csr_wdata = '0;
+    if (csr_valid) begin
+      case (op_q)
+        OP_CSRRW, OP_CSRRWI: begin
+          csr_read = (rd_addr_q != 5'd0);
+          csr_write = 1'b1;
+          csr_wdata = csr_source;
+        end
+        OP_CSRRS, OP_CSRRSI: begin
+          csr_read = 1'b1;
+          csr_write = (inst_word_q[19:15] != 5'd0);
+          csr_wdata = csr_rdata | csr_source;
+        end
+        OP_CSRRC, OP_CSRRCI: begin
+          csr_read = 1'b1;
+          csr_write = (inst_word_q[19:15] != 5'd0);
+          csr_wdata = csr_rdata & ~csr_source;
+        end
+        default: begin end
+      endcase
+    end
+  end
+
+  // write 是访问意图；bank 仅在合法退休时写入，并独占 CSR 与计数器状态。
+  kv32_csr u_csr (
+    .clk,
+    .rst,
+    .csr_valid,
+    .csr_addr,
+    .csr_write,
+    .csr_wdata,
+    .retire,
+    .trap_enter,
+    .mret,
+    .trap_pc(inst_pc_q),
+    .trap_cause(trap_cause_q),
+    .trap_tval(trap_tval_q),
+    .csr_legal,
+    .csr_rdata,
+    .csr_wvalue,
+    .mtvec(csr_mtvec),
+    .mepc(csr_mepc),
+    .post_mstatus,
+    .post_mepc,
+    .post_mcause,
+    .post_mtval
+  );
 
   always_comb begin
     mem_size = 2'd2;
@@ -189,10 +259,22 @@ module kv32_core (
         if (inst_word_q[14:12] == 3'b000) decoded_op = OP_FENCE;
       end
       7'h73: begin
-        case (inst_word_q)
-          32'h00000073: decoded_op = OP_ECALL;
-          32'h00100073: decoded_op = OP_EBREAK;
-          32'h10500073: decoded_op = OP_WFI;
+        case (inst_word_q[14:12])
+          3'b000: begin
+            case (inst_word_q)
+              32'h00000073: decoded_op = OP_ECALL;
+              32'h00100073: decoded_op = OP_EBREAK;
+              32'h10500073: decoded_op = OP_WFI;
+              32'h30200073: decoded_op = OP_MRET;
+              default: begin end
+            endcase
+          end
+          3'b001: decoded_op = OP_CSRRW;
+          3'b010: decoded_op = OP_CSRRS;
+          3'b011: decoded_op = OP_CSRRC;
+          3'b101: decoded_op = OP_CSRRWI;
+          3'b110: decoded_op = OP_CSRRSI;
+          3'b111: decoded_op = OP_CSRRCI;
           default: begin end
         endcase
       end
@@ -238,6 +320,14 @@ module kv32_core (
         decoded_immediate = {{11{inst_word_q[31]}}, inst_word_q[31],
                              inst_word_q[19:12], inst_word_q[20],
                              inst_word_q[30:21], 1'b0};
+        decoded_rd = 1'b1;
+      end
+      OP_CSRRW, OP_CSRRS, OP_CSRRC: begin
+        decoded_rs1 = 1'b1;
+        decoded_rd = 1'b1;
+      end
+      OP_CSRRWI, OP_CSRRSI, OP_CSRRCI: begin
+        decoded_immediate = {27'b0, inst_word_q[19:15]};
         decoded_rd = 1'b1;
       end
       default: begin end
@@ -314,6 +404,11 @@ module kv32_core (
       event_trace.rs2_addr = rs2_addr_q;
       event_trace.rs1_data = rs1_data_q;
       event_trace.rs2_data = rs2_data_q;
+      // 同边沿的 CSR 写入、MRET 与异常入口快照统一取自 bank 的组合下一状态。
+      event_trace.mstatus = post_mstatus;
+      event_trace.mepc = post_mepc;
+      event_trace.mcause = post_mcause;
+      event_trace.mtval = post_mtval;
       if (is_load || is_store) begin
         event_trace.mem_valid = 1'b1;
         event_trace.mem_kind = is_load ? PMA_LOAD : PMA_STORE;
@@ -322,14 +417,18 @@ module kv32_core (
       if (state_q == ST_COMMIT) begin
         event_trace.kind = EVENT_RETIRE;
         event_trace.pc_after = next_pc_q;
-        event_trace.mstatus = mstatus_q;
-        event_trace.mepc = mepc_q;
-        event_trace.mcause = mcause_q;
-        event_trace.mtval = mtval_q;
         if (rd_addr_q != 5'd0) begin
           event_trace.rd_write = 1'b1;
           event_trace.rd_addr = rd_addr_q;
-          event_trace.rd_data = result_q;
+          event_trace.rd_data = commit_wb;
+        end
+        if (is_csr) begin
+          event_trace.csr_valid = 1'b1;
+          event_trace.csr_addr = csr_addr;
+          event_trace.csr_read = csr_read;
+          event_trace.csr_write = csr_write;
+          event_trace.csr_rdata = csr_read ? csr_rdata : 32'b0;
+          event_trace.csr_wdata = csr_write ? csr_wvalue : 32'b0;
         end
         if (is_load) begin
           event_trace.mem_rmask = mem_mask;
@@ -341,13 +440,9 @@ module kv32_core (
         end
       end else begin
         event_trace.kind = EVENT_EXCEPTION;
-        event_trace.pc_after = MTVEC_RESET;
+        event_trace.pc_after = csr_mtvec;
         event_trace.trap_cause = trap_cause_q;
         event_trace.trap_tval = trap_tval_q;
-        event_trace.mstatus = trap_mstatus;
-        event_trace.mepc = inst_pc_q;
-        event_trace.mcause = trap_cause_q;
-        event_trace.mtval = trap_tval_q;
       end
     end
   end
@@ -375,10 +470,6 @@ module kv32_core (
       mem_rdata_q <= '0;
       trap_cause_q <= '0;
       trap_tval_q <= '0;
-      mstatus_q <= 32'h00001800;
-      mepc_q <= '0;
-      mcause_q <= '0;
-      mtval_q <= '0;
       order_q <= '0;
       event_valid_q <= 1'b0;
       trace_q <= '0;
@@ -458,6 +549,19 @@ module kv32_core (
             OP_SLLI, OP_SRLI, OP_SRAI, OP_ADD, OP_SUB, OP_SLL, OP_SLT, OP_SLTU,
             OP_XOR, OP_SRL, OP_SRA, OP_OR, OP_AND,
             OP_FENCE, OP_WFI: state_q <= ST_COMMIT;
+            OP_CSRRW, OP_CSRRS, OP_CSRRC, OP_CSRRWI, OP_CSRRSI, OP_CSRRCI: begin
+              if (!csr_legal) begin
+                trap_cause_q <= 32'd2;
+                trap_tval_q <= '0;
+                state_q <= ST_TRAP;
+              end else begin
+                state_q <= ST_COMMIT;
+              end
+            end
+            OP_MRET: begin
+              next_pc_q <= csr_mepc;
+              state_q <= ST_COMMIT;
+            end
             OP_BEQ, OP_BNE, OP_BLT, OP_BGE, OP_BLTU, OP_BGEU: begin
               if (branch_taken && (control_target[1:0] != 2'b00)) begin
                 trap_cause_q <= 32'd0;
@@ -533,7 +637,7 @@ module kv32_core (
           end
         end
         ST_COMMIT: begin
-          if (rd_addr_q != 5'd0) gpr_q[rd_addr_q] <= result_q;
+          if (rd_addr_q != 5'd0) gpr_q[rd_addr_q] <= commit_wb;
           pc_q <= next_pc_q;
           trace_q <= event_trace;
           event_valid_q <= 1'b1;
@@ -541,11 +645,7 @@ module kv32_core (
           state_q <= ST_BOUNDARY;
         end
         ST_TRAP: begin
-          mstatus_q <= trap_mstatus;
-          mepc_q <= inst_pc_q;
-          mcause_q <= trap_cause_q;
-          mtval_q <= trap_tval_q;
-          pc_q <= MTVEC_RESET;
+          pc_q <= csr_mtvec;
           trace_q <= event_trace;
           event_valid_q <= 1'b1;
           order_q <= order_q + 64'd1;
@@ -561,6 +661,7 @@ module kv32_core (
   logic sim_instruction_pending_q;
   logic sim_stalled_q;
   logic sim_store_completed_q;
+  logic sim_illegal_csr_q;
   mem_req_t sim_previous_req_q;
   state_t sim_previous_state_q;
 
@@ -585,14 +686,17 @@ module kv32_core (
       sim_instruction_pending_q <= 1'b0;
       sim_stalled_q <= 1'b0;
       sim_store_completed_q <= 1'b0;
+      sim_illegal_csr_q <= 1'b0;
       sim_previous_req_q <= '0;
       sim_previous_state_q <= ST_BOUNDARY;
-      assert (!req_valid && !rsp_ready && !pma_valid && !event_valid)
+      assert (!req_valid && !rsp_ready && !pma_valid && !event_valid
+              && !csr_valid && !csr_write && !retire && !trap_enter && !mret)
         else $fatal(1, "Core activity during reset");
     end else begin
       sim_stalled_q <= req_valid && !req_ready;
       sim_store_completed_q <= (state_q == ST_MEMORY_WAIT)
                             && rsp_fire && !rsp.error && is_store;
+      sim_illegal_csr_q <= (state_q == ST_EXECUTE) && csr_valid && !csr_legal;
       sim_previous_req_q <= req;
       sim_previous_state_q <= state_q;
       if (sim_stalled_q) begin
@@ -603,21 +707,38 @@ module kv32_core (
         assert (state_q == ST_COMMIT)
           else $fatal(1, "Successful store did not proceed directly to COMMIT");
       end
+      if (sim_illegal_csr_q) begin
+        assert (trap_enter && !retire && !mret && !csr_valid && !csr_write
+                && (trap_cause_q == 32'd2) && (trap_tval_q == 32'b0))
+          else $fatal(1, "非法 CSR 访问必须无显式写入地进入异常");
+      end
       if (sim_previous_state_q == ST_COMMIT) begin
         assert (event_valid && (trace.kind == EVENT_RETIRE))
           else $fatal(1, "COMMIT did not emit a retirement event");
+        if (trace.rd_write) begin
+          assert (gpr_q[trace.rd_addr] == trace.rd_data)
+            else $fatal(1, "退休 trace 与实际 GPR 写回值不一致");
+        end
       end
       if (sim_previous_state_q == ST_TRAP) begin
         assert (event_valid && (trace.kind == EVENT_EXCEPTION) && !trace.rd_write
                 && (trace.rd_addr == 5'b0) && (trace.rd_data == 32'b0)
                 && (trace.mem_rmask == 4'b0) && (trace.mem_wmask == 4'b0)
-                && !trace.csr_valid)
+                && !trace.csr_valid && (trace.csr_addr == 12'b0)
+                && !trace.csr_read && !trace.csr_write
+                && (trace.csr_rdata == 32'b0) && (trace.csr_wdata == 32'b0))
           else $fatal(1, "TRAP emitted an invalid exception event");
+      end
+      if ((sim_previous_state_q == ST_COMMIT) || (sim_previous_state_q == ST_TRAP)) begin
+        assert ((trace.mstatus == post_mstatus) && (trace.mepc == post_mepc)
+                && (trace.mcause == post_mcause) && (trace.mtval == post_mtval))
+          else $fatal(1, "事件快照与 bank 边沿后状态不一致");
       end
       assert (gpr_q[0] == 32'b0)
         else $fatal(1, "x0 changed");
-      assert ((pc_q[1:0] == 2'b00) && (mepc_q[1:0] == 2'b00))
-        else $fatal(1, "Architectural PC or mepc is misaligned");
+      assert ((pc_q[1:0] == 2'b00) && (csr_mepc[1:0] == 2'b00)
+              && (csr_mtvec[1:0] == 2'b00))
+        else $fatal(1, "架构 PC、bank mepc 或 mtvec 未按字对齐");
       assert (!rsp_valid || sim_outstanding_q)
         else $fatal(1, "Response without an outstanding request");
       assert (!req_valid || !sim_outstanding_q)
@@ -651,10 +772,39 @@ module kv32_core (
           else $fatal(1, "Architectural event with an outstanding transaction");
         sim_instruction_pending_q <= 1'b0;
       end
+      if (csr_valid) begin
+        assert (inst_valid_q && !req_valid && !rsp_ready && !pma_valid && !trap_enter)
+          else $fatal(1, "CSR 访问伴随非法总线或异常活动");
+        if (is_csr_imm) begin
+          assert ((rs1_addr_q == 5'b0) && (rs2_addr_q == 5'b0)
+                  && (rs1_data_q == 32'b0) && (rs2_data_q == 32'b0))
+            else $fatal(1, "立即数 CSR 不得报告 GPR 源操作数");
+        end
+        if ((op_q == OP_CSRRW) || (op_q == OP_CSRRWI)) begin
+          assert (csr_write && (csr_read == (rd_addr_q != 5'd0)))
+            else $fatal(1, "CSRRW 读写意图不符合编码");
+        end else begin
+          assert (csr_read && (csr_write == (inst_word_q[19:15] != 5'd0)))
+            else $fatal(1, "CSRRS/CSRRC 写抑制必须只取决于源编码");
+        end
+      end
       if (state_q == ST_COMMIT) begin
         assert (inst_valid_q && (op_q != OP_ILLEGAL)
                 && (op_q != OP_ECALL) && (op_q != OP_EBREAK))
           else $fatal(1, "Faulting or absent instruction reached COMMIT");
+        if (is_csr) begin
+          assert (csr_valid && csr_legal && event_trace.csr_valid
+                  && !event_trace.mem_valid
+                  && (!event_trace.rd_write || (event_trace.rd_data == csr_rdata))
+                  && (csr_read || (event_trace.csr_rdata == 32'b0))
+                  && (csr_write || (event_trace.csr_wdata == 32'b0)))
+            else $fatal(1, "非法 CSR 退休或 CSR trace 副作用不一致");
+        end
+        if (op_q == OP_MRET) begin
+          assert (mret && !csr_valid && !event_trace.csr_valid && !event_trace.rd_write
+                  && (next_pc_q == csr_mepc))
+            else $fatal(1, "MRET 目标或退休副作用不正确");
+        end
       end
     end
   end

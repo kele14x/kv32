@@ -1,0 +1,63 @@
+{
+  "stage": "checkpoint-c-zicsr-csr-counters-mret",
+  "git": {
+    "branch": "main",
+    "baseline_commit": "bf325b3",
+    "baseline_subject": "feat: 完成 RV32I 执行与回归测试",
+    "sequence": "先提交已验证的 RV32I 改动，再进行本阶段实现",
+    "continuation_status": "本阶段 CSR 相关改动尚未提交，保留供审查"
+  },
+  "implementation_status": "Zicsr、机器模式 CSR 寄存器组、64 位计数器和 MRET 已实现，并通过本地回归；完整 RV32IA 里程碑尚未完成",
+  "implemented": [
+    "六条 Zicsr 指令，以及按编码寄存器索引/立即数判断的读写抑制",
+    "CSR 合法性检查、只读地址保护、WARL 掩码、mcause 规范化和零值 HPM 寄存器",
+    "独立 kv32_csr 模块统一持有 CSR 和计数器状态",
+    "64 位 mcycle/minstret 与高低半访问、mcountinhibit.CY/IR",
+    "COMMIT 时刻读取 CSR，显式计数器半写覆盖整个计数器当边沿的隐式递增",
+    "可写 mtvec/mepc、精确异常入口及提交后的 CSR 状态快照",
+    "MRET 返回 mepc，恢复 MIE、设置 MPIE、保持 MPP=3，并正常退休",
+    "依据仿真时钟和 reset epoch 独立预测计数器的 Python 参考模型"
+  ],
+  "stage_specific_behavior": {
+    "misa": "0x40000100，只声明已实现的 I；Zicsr 没有独立 misa 位，A 完成后才声明 A 位",
+    "mip": "当前固定为零，中断源和中断处理尚未接入",
+    "atomic_reservation": "A 扩展尚未实现，因此当前没有 LR/SC 保留状态"
+  },
+  "verification": {
+    "rtl_lint": "通过：Verilator --lint-only --assert -Wall",
+    "simulator_build": "通过",
+    "regression_checks_passed": 970,
+    "regression_checks_failed": 0,
+    "rv32i_mnemonics_required": 40,
+    "rv32i_mnemonics_observed": 40,
+    "zicsr_mret_required": 7,
+    "zicsr_mret_observed": 7,
+    "missing_csr_addresses": [],
+    "counter_read_checks": {
+      "mcycle": 1108,
+      "minstret": 811
+    },
+    "counter_write_checks": 1281,
+    "assertions_enabled": true,
+    "review_fixes": [
+      "修正非法 CSR 访问的参考 trace：保留已锁存的 GPR 源，仍禁止 CSR/GPR 写入副作用",
+      "补充 mcycle 低半显式写入恰逢自动进位边沿的测试，验证高半保持不变"
+    ],
+    "counter_oracle": "只使用 bench 的 cycle/epoch/epoch_start_cycle 元数据推导时序，不读取 RTL 内部计数器，不忽略动态 CSR 返回值",
+    "coverage_limit": "指令/地址覆盖和定向、随机延迟回归，不等于穷尽路径证明或架构合规认证",
+    "external_isa_reference": "Sail/Spike 尚未集成",
+    "architectural_suite": "ACT4/riscv-arch-test 尚未集成和固定版本",
+    "synthesis": "此前 Yosys 原生前端不支持 SystemVerilog import、且 Slang 插件缺失的阻塞尚未处理；本轮未再次执行综合",
+    "fpga": "未执行"
+  },
+  "commands": ["make lint", "make test"],
+  "remaining": [
+    "兼容 SystemVerilog 的综合前端及实际综合报告",
+    "固定并接入外部 ISA 参考模型和架构测试套件",
+    "机器软件、定时器及外部中断的采样、优先级和返回后重评估",
+    "mtime/mtimecmp、软件中断寄存器和 UART",
+    "LR/SC、全部 AMO、保留失效与原子性验证",
+    "可综合 RAM/平台封装、编译器固件启动及 FPGA 集成"
+  ],
+  "acceptance_status": "本阶段功能实现与本地验证通过；因外部验证及综合仍未完成，不宣称完整验收通过"
+}
