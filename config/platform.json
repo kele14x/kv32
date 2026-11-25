@@ -1,0 +1,8 @@
+{
+  "ram_base": "0x80000000",
+  "ram_bytes": "0x00020000",
+  "reset_pc": "0x80000000",
+  "mtvec_reset": "0x80000100",
+  "test_tohost": "0x80001000",
+  "clock_hz": 10000000
+}

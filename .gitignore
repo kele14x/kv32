@@ -1,0 +1,5 @@
+/backups/
+/kv32-checkpoint-*.zip
+/*.pre-review-backup.md
+__pycache__/
+*.pyc
