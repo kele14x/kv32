@@ -1,4 +1,3 @@
-// 当前核心实现 RV32I、Zicsr、MRET 与机器级中断；A 扩展尚未实现。
 module kv32_core (
   input  logic clk,
   input  logic rst,
@@ -21,7 +20,8 @@ module kv32_core (
 
   typedef enum logic [3:0] {
     ST_BOUNDARY, ST_FETCH_REQ, ST_FETCH_WAIT, ST_DECODE, ST_EXECUTE,
-    ST_MEMORY_REQ, ST_MEMORY_WAIT, ST_COMMIT, ST_TRAP
+    ST_MEMORY_REQ, ST_MEMORY_WAIT, ST_AMO_EXECUTE, ST_AMO_WRITE_REQ,
+    ST_AMO_WRITE_WAIT, ST_COMMIT, ST_TRAP
   } state_t;
 
   typedef enum logic [5:0] {
@@ -33,7 +33,9 @@ module kv32_core (
     OP_LB, OP_LH, OP_LW, OP_LBU, OP_LHU, OP_SB, OP_SH, OP_SW,
     OP_BEQ, OP_BNE, OP_BLT, OP_BGE, OP_BLTU, OP_BGEU,
     OP_JAL, OP_JALR, OP_FENCE, OP_ECALL, OP_EBREAK, OP_WFI, OP_MRET,
-    OP_CSRRW, OP_CSRRS, OP_CSRRC, OP_CSRRWI, OP_CSRRSI, OP_CSRRCI
+    OP_CSRRW, OP_CSRRS, OP_CSRRC, OP_CSRRWI, OP_CSRRSI, OP_CSRRCI,
+    OP_LR, OP_SC, OP_AMOADD, OP_AMOSWAP, OP_AMOXOR, OP_AMOAND, OP_AMOOR,
+    OP_AMOMIN, OP_AMOMAX, OP_AMOMINU, OP_AMOMAXU
   } op_t;
 
   state_t state_q;
@@ -65,14 +67,19 @@ module kv32_core (
   logic [31:0] effective_addr, control_target, alu_result;
   logic [31:0] shifted_rdata, load_result;
   logic branch_taken, is_load, is_store, mem_aligned;
+  logic is_lr, is_sc, is_amo, is_atomic;
+  logic reservation_valid_q;
+  logic [29:0] reservation_addr_q;
+  logic [31:0] amo_result;
   logic [1:0] mem_size;
   logic [3:0] mem_mask;
+  pma_kind_t mem_kind;
 
   assign req_fire = req_valid && req_ready;
   assign rsp_fire = rsp_valid && rsp_ready;
   assign event_valid = !rst && event_valid_q;
   assign trace = trace_q;
-  assign effective_addr = rs1_data_q + immediate_q;
+  assign effective_addr = is_atomic ? rs1_data_q : (rs1_data_q + immediate_q);
   assign control_target = (op_q == OP_JALR)
                         ? (effective_addr & 32'hfffffffe)
                         : (inst_pc_q + immediate_q);
@@ -85,6 +92,15 @@ module kv32_core (
   assign is_load = (op_q == OP_LB) || (op_q == OP_LH) || (op_q == OP_LW)
                 || (op_q == OP_LBU) || (op_q == OP_LHU);
   assign is_store = (op_q == OP_SB) || (op_q == OP_SH) || (op_q == OP_SW);
+  assign is_lr = (op_q == OP_LR);
+  assign is_sc = (op_q == OP_SC);
+  assign is_amo = (op_q == OP_AMOADD) || (op_q == OP_AMOSWAP)
+               || (op_q == OP_AMOXOR) || (op_q == OP_AMOAND) || (op_q == OP_AMOOR)
+               || (op_q == OP_AMOMIN) || (op_q == OP_AMOMAX)
+               || (op_q == OP_AMOMINU) || (op_q == OP_AMOMAXU);
+  assign is_atomic = is_lr || is_sc || is_amo;
+  assign mem_kind = is_lr ? PMA_LR : is_sc ? PMA_SC : is_amo ? PMA_AMO
+                 : is_load ? PMA_LOAD : PMA_STORE;
   assign shifted_rdata = rsp.rdata >> {mem_addr_q[1:0], 3'b000};
   assign is_csr_imm = (op_q == OP_CSRRWI) || (op_q == OP_CSRRSI) || (op_q == OP_CSRRCI);
   assign is_csr = (op_q == OP_CSRRW) || (op_q == OP_CSRRS) || (op_q == OP_CSRRC)
@@ -250,6 +266,26 @@ module kv32_core (
           default: begin end
         endcase
       end
+      7'h2f: begin
+        if (inst_word_q[14:12] == 3'b010) begin
+          case (inst_word_q[31:27])
+            5'b00010: begin
+              if (inst_word_q[24:20] == 5'b0) decoded_op = OP_LR;
+            end
+            5'b00011: decoded_op = OP_SC;
+            5'b00000: decoded_op = OP_AMOADD;
+            5'b00001: decoded_op = OP_AMOSWAP;
+            5'b00100: decoded_op = OP_AMOXOR;
+            5'b01100: decoded_op = OP_AMOAND;
+            5'b01000: decoded_op = OP_AMOOR;
+            5'b10000: decoded_op = OP_AMOMIN;
+            5'b10100: decoded_op = OP_AMOMAX;
+            5'b11000: decoded_op = OP_AMOMINU;
+            5'b11100: decoded_op = OP_AMOMAXU;
+            default: begin end
+          endcase
+        end
+      end
       7'h63: begin
         case (inst_word_q[14:12])
           3'b000: decoded_op = OP_BEQ;
@@ -308,9 +344,15 @@ module kv32_core (
         decoded_rd = 1'b1;
       end
       OP_ADD, OP_SUB, OP_SLL, OP_SLT, OP_SLTU,
-      OP_XOR, OP_SRL, OP_SRA, OP_OR, OP_AND: begin
+      OP_XOR, OP_SRL, OP_SRA, OP_OR, OP_AND,
+      OP_SC, OP_AMOADD, OP_AMOSWAP, OP_AMOXOR, OP_AMOAND, OP_AMOOR,
+      OP_AMOMIN, OP_AMOMAX, OP_AMOMINU, OP_AMOMAXU: begin
         decoded_rs1 = 1'b1;
         decoded_rs2 = 1'b1;
+        decoded_rd = 1'b1;
+      end
+      OP_LR: begin
+        decoded_rs1 = 1'b1;
         decoded_rd = 1'b1;
       end
       OP_SB, OP_SH, OP_SW: begin
@@ -374,6 +416,24 @@ module kv32_core (
   end
 
   always_comb begin
+    amo_result = '0;
+    case (op_q)
+      OP_AMOADD: amo_result = mem_rdata_q + rs2_data_q;
+      OP_AMOSWAP: amo_result = rs2_data_q;
+      OP_AMOXOR: amo_result = mem_rdata_q ^ rs2_data_q;
+      OP_AMOAND: amo_result = mem_rdata_q & rs2_data_q;
+      OP_AMOOR: amo_result = mem_rdata_q | rs2_data_q;
+      OP_AMOMIN: amo_result = ($signed(mem_rdata_q) < $signed(rs2_data_q))
+                            ? mem_rdata_q : rs2_data_q;
+      OP_AMOMAX: amo_result = ($signed(mem_rdata_q) > $signed(rs2_data_q))
+                            ? mem_rdata_q : rs2_data_q;
+      OP_AMOMINU: amo_result = (mem_rdata_q < rs2_data_q) ? mem_rdata_q : rs2_data_q;
+      OP_AMOMAXU: amo_result = (mem_rdata_q > rs2_data_q) ? mem_rdata_q : rs2_data_q;
+      default: begin end
+    endcase
+  end
+
+  always_comb begin
     req_valid = 1'b0;
     req = '0;
     rsp_ready = 1'b0;
@@ -390,17 +450,17 @@ module kv32_core (
             pma.kind = PMA_FETCH;
           end
         end
-        ST_FETCH_REQ, ST_MEMORY_REQ: req_valid = 1'b1;
-        ST_FETCH_WAIT, ST_MEMORY_WAIT: rsp_ready = 1'b1;
+        ST_FETCH_REQ, ST_MEMORY_REQ, ST_AMO_WRITE_REQ: req_valid = 1'b1;
+        ST_FETCH_WAIT, ST_MEMORY_WAIT, ST_AMO_WRITE_WAIT: rsp_ready = 1'b1;
         ST_EXECUTE: begin
-          if (is_load || is_store) begin
+          if (is_load || is_store || is_atomic) begin
             pma_valid = mem_aligned;
             pma.addr = effective_addr;
             pma.size = mem_size;
-            pma.kind = is_load ? PMA_LOAD : PMA_STORE;
+            pma.kind = mem_kind;
           end
         end
-        ST_DECODE, ST_COMMIT, ST_TRAP: begin end
+        ST_DECODE, ST_AMO_EXECUTE, ST_COMMIT, ST_TRAP: begin end
       endcase
     end
   end
@@ -421,9 +481,9 @@ module kv32_core (
       event_trace.mepc = post_mepc;
       event_trace.mcause = post_mcause;
       event_trace.mtval = post_mtval;
-      if (is_load || is_store) begin
+      if (is_load || is_store || is_atomic) begin
         event_trace.mem_valid = 1'b1;
-        event_trace.mem_kind = is_load ? PMA_LOAD : PMA_STORE;
+        event_trace.mem_kind = mem_kind;
         event_trace.mem_addr = mem_addr_q;
       end
       if (state_q == ST_COMMIT) begin
@@ -442,11 +502,11 @@ module kv32_core (
           event_trace.csr_rdata = csr_read ? csr_rdata : 32'b0;
           event_trace.csr_wdata = csr_write ? csr_wvalue : 32'b0;
         end
-        if (is_load) begin
+        if (is_load || is_lr || is_amo) begin
           event_trace.mem_rmask = mem_mask;
           event_trace.mem_rdata = mem_rdata_q;
         end
-        if (is_store) begin
+        if (is_store || is_amo || (is_sc && (result_q == 32'b0))) begin
           event_trace.mem_wmask = req_q.wstrb;
           event_trace.mem_wdata = req_q.wdata;
         end
@@ -480,6 +540,8 @@ module kv32_core (
       next_pc_q <= '0;
       mem_addr_q <= '0;
       mem_rdata_q <= '0;
+      reservation_valid_q <= 1'b0;
+      reservation_addr_q <= '0;
       trap_cause_q <= '0;
       trap_tval_q <= '0;
       trap_interrupt_q <= 1'b0;
@@ -601,23 +663,32 @@ module kv32_core (
                 state_q <= ST_COMMIT;
               end
             end
-            OP_LB, OP_LH, OP_LW, OP_LBU, OP_LHU, OP_SB, OP_SH, OP_SW: begin
+            OP_LB, OP_LH, OP_LW, OP_LBU, OP_LHU, OP_SB, OP_SH, OP_SW,
+            OP_LR, OP_SC, OP_AMOADD, OP_AMOSWAP, OP_AMOXOR, OP_AMOAND, OP_AMOOR,
+            OP_AMOMIN, OP_AMOMAX, OP_AMOMINU, OP_AMOMAXU: begin
               mem_addr_q <= effective_addr;
               if (!mem_aligned) begin
-                trap_cause_q <= is_load ? 32'd4 : 32'd6;
+                trap_cause_q <= (is_load || is_lr) ? 32'd4 : 32'd6;
                 trap_tval_q <= effective_addr;
                 state_q <= ST_TRAP;
               end else if (!pma_allow) begin
-                trap_cause_q <= is_load ? 32'd5 : 32'd7;
+                trap_cause_q <= (is_load || is_lr) ? 32'd5 : 32'd7;
                 trap_tval_q <= effective_addr;
                 state_q <= ST_TRAP;
               end else begin
-                req_q <= '{addr: effective_addr,
-                           wdata: (is_store
-                                   ? (rs2_data_q << {effective_addr[1:0], 3'b000}) : 32'b0),
-                           wstrb: (is_store ? mem_mask : 4'h0),
-                           size: mem_size, write: is_store, instr: 1'b0};
-                state_q <= ST_MEMORY_REQ;
+                if (is_sc) reservation_valid_q <= 1'b0;
+                if (is_sc && (!reservation_valid_q
+                              || (reservation_addr_q != effective_addr[31:2]))) begin
+                  result_q <= 32'd1;
+                  state_q <= ST_COMMIT;
+                end else begin
+                  req_q <= '{addr: effective_addr,
+                             wdata: ((is_store || is_sc)
+                                     ? (rs2_data_q << {effective_addr[1:0], 3'b000}) : 32'b0),
+                             wstrb: ((is_store || is_sc) ? mem_mask : 4'h0),
+                             size: mem_size, write: (is_store || is_sc), instr: 1'b0};
+                  state_q <= ST_MEMORY_REQ;
+                end
               end
             end
             OP_ECALL: begin
@@ -643,19 +714,57 @@ module kv32_core (
         ST_MEMORY_WAIT: begin
           if (rsp_fire) begin
             if (rsp.error) begin
-              trap_cause_q <= is_load ? 32'd5 : 32'd7;
+              trap_cause_q <= (is_load || is_lr) ? 32'd5 : 32'd7;
               trap_tval_q <= mem_addr_q;
               state_q <= ST_TRAP;
+            end else if (is_amo) begin
+              mem_rdata_q <= rsp.rdata;
+              state_q <= ST_AMO_EXECUTE;
             end else begin
-              if (is_load) begin
+              if (is_load || is_lr) begin
                 result_q <= load_result;
                 mem_rdata_q <= rsp.rdata;
               end
+              if (is_store && reservation_valid_q
+                  && (reservation_addr_q == mem_addr_q[31:2])) begin
+                reservation_valid_q <= 1'b0;
+              end
+              if (is_sc) result_q <= 32'b0;
+              state_q <= ST_COMMIT;
+            end
+          end
+        end
+        ST_AMO_EXECUTE: begin
+          req_q <= '{addr: mem_addr_q, wdata: amo_result, wstrb: 4'hf,
+                     size: 2'd2, write: 1'b1, instr: 1'b0};
+          state_q <= ST_AMO_WRITE_REQ;
+        end
+        ST_AMO_WRITE_REQ: begin
+          if (req_fire) state_q <= ST_AMO_WRITE_WAIT;
+        end
+        ST_AMO_WRITE_WAIT: begin
+          if (rsp_fire) begin
+            if (rsp.error) begin
+              trap_cause_q <= 32'd7;
+              trap_tval_q <= mem_addr_q;
+              state_q <= ST_TRAP;
+            end else begin
+              if (is_amo && reservation_valid_q
+                  && (reservation_addr_q == mem_addr_q[31:2])) begin
+                reservation_valid_q <= 1'b0;
+              end
+              result_q <= mem_rdata_q;
               state_q <= ST_COMMIT;
             end
           end
         end
         ST_COMMIT: begin
+          if (is_lr) begin
+            reservation_valid_q <= 1'b1;
+            reservation_addr_q <= mem_addr_q[31:2];
+          end else if (mret) begin
+            reservation_valid_q <= 1'b0;
+          end
           if (rd_addr_q != 5'd0) gpr_q[rd_addr_q] <= commit_wb;
           pc_q <= next_pc_q;
           trace_q <= event_trace;
@@ -664,6 +773,7 @@ module kv32_core (
           state_q <= ST_BOUNDARY;
         end
         ST_TRAP: begin
+          reservation_valid_q <= 1'b0;
           pc_q <= csr_mtvec;
           trace_q <= event_trace;
           event_valid_q <= 1'b1;
@@ -680,8 +790,15 @@ module kv32_core (
   logic sim_instruction_pending_q;
   logic sim_stalled_q;
   logic sim_store_completed_q;
+  logic sim_reserved_write_completed_q;
   logic sim_illegal_csr_q;
   logic sim_response_error_q;
+  logic sim_memory_preflight_q;
+  logic sim_memory_read_completed_q;
+  logic sim_atomic_response_error_q;
+  logic [31:0] sim_atomic_error_cause_q;
+  logic sim_amo_active_q, sim_amo_read_completed_q, sim_amo_write_completed_q;
+  logic sim_sc_evaluated_q, sim_sc_match_q;
   mem_req_t sim_previous_req_q;
   state_t sim_previous_state_q;
 
@@ -706,8 +823,18 @@ module kv32_core (
       sim_instruction_pending_q <= 1'b0;
       sim_stalled_q <= 1'b0;
       sim_store_completed_q <= 1'b0;
+      sim_reserved_write_completed_q <= 1'b0;
       sim_illegal_csr_q <= 1'b0;
       sim_response_error_q <= 1'b0;
+      sim_memory_preflight_q <= 1'b0;
+      sim_memory_read_completed_q <= 1'b0;
+      sim_atomic_response_error_q <= 1'b0;
+      sim_atomic_error_cause_q <= '0;
+      sim_amo_active_q <= 1'b0;
+      sim_amo_read_completed_q <= 1'b0;
+      sim_amo_write_completed_q <= 1'b0;
+      sim_sc_evaluated_q <= 1'b0;
+      sim_sc_match_q <= 1'b0;
       sim_previous_req_q <= '0;
       sim_previous_state_q <= ST_BOUNDARY;
       assert (!req_valid && !rsp_ready && !pma_valid && !event_valid
@@ -715,12 +842,43 @@ module kv32_core (
         else $fatal(1, "Core activity during reset");
     end else begin
       sim_stalled_q <= req_valid && !req_ready;
-      sim_store_completed_q <= (state_q == ST_MEMORY_WAIT)
-                            && rsp_fire && !rsp.error && is_store;
+      sim_store_completed_q <= rsp_fire && !rsp.error
+                            && (((state_q == ST_MEMORY_WAIT) && (is_store || is_sc))
+                                || ((state_q == ST_AMO_WRITE_WAIT) && is_amo));
+      sim_reserved_write_completed_q <= rsp_fire && !rsp.error && reservation_valid_q
+                                     && (reservation_addr_q == mem_addr_q[31:2])
+                                     && (((state_q == ST_MEMORY_WAIT) && is_store)
+                                         || ((state_q == ST_AMO_WRITE_WAIT) && is_amo));
       sim_illegal_csr_q <= (state_q == ST_EXECUTE) && csr_valid && !csr_legal;
       sim_response_error_q <= rsp_fire && rsp.error;
+      sim_memory_read_completed_q <= (state_q == ST_MEMORY_WAIT)
+                                  && rsp_fire && !rsp.error && (is_load || is_lr || is_amo);
+      sim_atomic_response_error_q <= rsp_fire && rsp.error && is_atomic;
+      sim_atomic_error_cause_q <= is_lr ? 32'd5 : 32'd7;
+      sim_sc_evaluated_q <= (state_q == ST_EXECUTE) && is_sc && mem_aligned && pma_allow;
       sim_previous_req_q <= req;
       sim_previous_state_q <= state_q;
+      if (state_q == ST_BOUNDARY) begin
+        sim_memory_preflight_q <= 1'b0;
+        sim_amo_read_completed_q <= 1'b0;
+        sim_amo_write_completed_q <= 1'b0;
+        sim_sc_match_q <= 1'b0;
+      end
+      if ((state_q == ST_EXECUTE) && (is_load || is_store || is_atomic)) begin
+        sim_memory_preflight_q <= mem_aligned && pma_allow;
+        if (is_sc) begin
+          sim_sc_match_q <= reservation_valid_q
+                         && (reservation_addr_q == effective_addr[31:2]);
+        end
+        if (is_amo && mem_aligned && pma_allow) sim_amo_active_q <= 1'b1;
+      end
+      if ((state_q == ST_MEMORY_WAIT) && rsp_fire && !rsp.error && is_amo) begin
+        sim_amo_read_completed_q <= 1'b1;
+      end
+      if ((state_q == ST_AMO_WRITE_WAIT) && rsp_fire && !rsp.error) begin
+        sim_amo_write_completed_q <= 1'b1;
+      end
+      if ((state_q == ST_COMMIT) || (state_q == ST_TRAP)) sim_amo_active_q <= 1'b0;
       if (sim_stalled_q) begin
         assert (req_valid && (req == sim_previous_req_q))
           else $fatal(1, "Stalled request changed");
@@ -729,9 +887,60 @@ module kv32_core (
         assert (state_q == ST_COMMIT)
           else $fatal(1, "Successful store did not proceed directly to COMMIT");
       end
+      if (sim_reserved_write_completed_q) begin
+        assert (!reservation_valid_q)
+          else $fatal(1, "Overlapping write must clear the reservation at its successful response edge");
+      end
       if (sim_response_error_q) begin
         assert (trap_enter && !trap_interrupt_q && !retire)
           else $fatal(1, "总线响应错误必须进入同步异常，不得退休或被中断替代");
+      end
+      if (sim_atomic_response_error_q) begin
+        assert (trap_enter && !trap_interrupt_q && !retire
+                && (trap_cause_q == sim_atomic_error_cause_q)
+                && (trap_tval_q == mem_addr_q) && !req_valid
+                && !event_trace.rd_write && (event_trace.rd_addr == 5'b0)
+                && (event_trace.rd_data == 32'b0)
+                && (event_trace.mem_rmask == 4'b0) && (event_trace.mem_wmask == 4'b0)
+                && (event_trace.mem_rdata == 32'b0) && (event_trace.mem_wdata == 32'b0))
+          else $fatal(1, "Atomic response error must trap precisely without memory results");
+      end
+      if (sim_sc_evaluated_q) begin
+        assert (!reservation_valid_q
+                && (sim_sc_match_q
+                    ? ((state_q == ST_MEMORY_REQ) && req_valid && req.write
+                       && (req.wstrb == 4'hf) && (req.wdata == rs2_data_q))
+                    : ((state_q == ST_COMMIT) && !req_valid && (result_q == 32'd1))))
+          else $fatal(1, "SC must consume its reservation and use the pre-clear match");
+      end
+      if (sim_amo_active_q) begin
+        assert (is_amo && sim_instruction_pending_q && !trap_interrupt_q
+                && (!req_valid || !req.instr)
+                && ((state_q == ST_MEMORY_REQ) || (state_q == ST_MEMORY_WAIT)
+                    || (state_q == ST_AMO_EXECUTE) || (state_q == ST_AMO_WRITE_REQ)
+                    || (state_q == ST_AMO_WRITE_WAIT) || (state_q == ST_COMMIT)
+                    || (state_q == ST_TRAP)))
+          else $fatal(1, "AMO sequence must not interleave fetches, other instructions or IRQs");
+      end
+      if (is_amo && ((state_q == ST_MEMORY_REQ) || (state_q == ST_MEMORY_WAIT))) begin
+        assert (sim_amo_active_q && !sim_amo_read_completed_q
+                && !sim_amo_write_completed_q && !req_q.write && (req_q.wstrb == 4'b0))
+          else $fatal(1, "AMO must perform exactly one read before its write phase");
+      end
+      if ((state_q == ST_AMO_EXECUTE) || (state_q == ST_AMO_WRITE_REQ)
+          || (state_q == ST_AMO_WRITE_WAIT)) begin
+        assert (is_amo && sim_amo_active_q && sim_amo_read_completed_q
+                && !sim_amo_write_completed_q && !trap_interrupt_q)
+          else $fatal(1, "AMO compute/write requires a successful read and no interrupt entry");
+        if (state_q == ST_AMO_EXECUTE) begin
+          assert (sim_memory_read_completed_q && (sim_previous_state_q == ST_MEMORY_WAIT))
+            else $fatal(1, "AMO compute must immediately follow its successful read");
+        end else begin
+          assert (req_q.write && !req_q.instr && (req_q.addr == mem_addr_q)
+                  && (req_q.size == 2'd2) && (req_q.wstrb == 4'hf)
+                  && (req_q.wdata == amo_result))
+            else $fatal(1, "AMO write must use the saved address, old word and source operand");
+        end
       end
       if (sim_illegal_csr_q) begin
         assert (trap_enter && !trap_interrupt_q && !retire && !mret
@@ -752,6 +961,7 @@ module kv32_core (
                 && (trace.kind == (trap_interrupt_q ? EVENT_INTERRUPT : EVENT_EXCEPTION))
                 && !trace.rd_write && (trace.rd_addr == 5'b0) && (trace.rd_data == 32'b0)
                 && (trace.mem_rmask == 4'b0) && (trace.mem_wmask == 4'b0)
+                && (trace.mem_rdata == 32'b0) && (trace.mem_wdata == 32'b0)
                 && !trace.csr_valid && (trace.csr_addr == 12'b0)
                 && !trace.csr_read && !trace.csr_write
                 && (trace.csr_rdata == 32'b0) && (trace.csr_wdata == 32'b0))
@@ -794,7 +1004,8 @@ module kv32_core (
       assert (!req_valid || !sim_outstanding_q)
         else $fatal(1, "New request while a transaction is outstanding");
       assert (sim_outstanding_q == ((state_q == ST_FETCH_WAIT)
-                                   || (state_q == ST_MEMORY_WAIT)))
+                                   || (state_q == ST_MEMORY_WAIT)
+                                   || (state_q == ST_AMO_WRITE_WAIT)))
         else $fatal(1, "Outstanding transaction disagrees with wait state");
       assert (!(req_fire && rsp_fire))
         else $fatal(1, "Request and response accepted on the same edge");
@@ -809,8 +1020,15 @@ module kv32_core (
           else $fatal(1, "Instruction fetch is not a word read");
       end
       if (req_valid && !req.instr) begin
-        assert (sim_instruction_pending_q && inst_valid_q && (is_load || is_store))
-          else $fatal(1, "Data request without a legal pending memory instruction");
+        assert (sim_instruction_pending_q && inst_valid_q && sim_memory_preflight_q
+                && (is_load || is_store || is_atomic))
+          else $fatal(1, "Data request without a legal preflighted pending memory instruction");
+        if (is_atomic) begin
+          assert ((req.addr == mem_addr_q) && (req.size == 2'd2)
+                  && (req.write == (is_sc || (is_amo && (state_q == ST_AMO_WRITE_REQ))))
+                  && (req.wstrb == (req.write ? 4'hf : 4'b0)))
+            else $fatal(1, "Atomic request has an invalid address, width or phase");
+        end
       end
       if (req_fire) begin
         sim_outstanding_q <= 1'b1;
@@ -854,6 +1072,40 @@ module kv32_core (
         assert (inst_valid_q && (op_q != OP_ILLEGAL)
                 && (op_q != OP_ECALL) && (op_q != OP_EBREAK))
           else $fatal(1, "Faulting or absent instruction reached COMMIT");
+        if (is_atomic) begin
+          assert (sim_memory_preflight_q && event_trace.mem_valid
+                  && (event_trace.mem_kind == mem_kind) && (event_trace.mem_addr == mem_addr_q)
+                  && !trap_interrupt_q && !event_trace.csr_valid
+                  && (event_trace.rd_write == (rd_addr_q != 5'b0))
+                  && ((rd_addr_q != 5'b0)
+                      || ((event_trace.rd_addr == 5'b0) && (event_trace.rd_data == 32'b0))))
+            else $fatal(1, "Atomic retirement must be preflighted and report only committed results");
+          if (is_lr) begin
+            assert (sim_memory_read_completed_q && (result_q == mem_rdata_q)
+                    && (rs2_addr_q == 5'b0) && (rs2_data_q == 32'b0)
+                    && (event_trace.mem_rmask == 4'hf)
+                    && (event_trace.mem_rdata == mem_rdata_q)
+                    && (event_trace.mem_wmask == 4'b0) && (event_trace.mem_wdata == 32'b0))
+              else $fatal(1, "LR retirement requires one successful word read and no rs2");
+          end else if (is_sc) begin
+            assert (!reservation_valid_q
+                    && (event_trace.mem_rmask == 4'b0) && (event_trace.mem_rdata == 32'b0)
+                    && (sim_sc_match_q
+                        ? (sim_store_completed_q && (result_q == 32'b0)
+                           && (event_trace.mem_wmask == 4'hf)
+                           && (event_trace.mem_wdata == rs2_data_q))
+                        : ((result_q == 32'd1) && (event_trace.mem_wmask == 4'b0)
+                           && (event_trace.mem_wdata == 32'b0))))
+              else $fatal(1, "SC retirement must distinguish a successful write from reservation failure");
+          end else begin
+            assert (sim_amo_read_completed_q && sim_amo_write_completed_q
+                    && sim_store_completed_q && (result_q == mem_rdata_q)
+                    && (event_trace.mem_rmask == 4'hf) && (event_trace.mem_wmask == 4'hf)
+                    && (event_trace.mem_rdata == mem_rdata_q)
+                    && (event_trace.mem_wdata == amo_result))
+              else $fatal(1, "AMO retirement requires both successful phases and the original word result");
+          end
+        end
         if (is_csr) begin
           assert (csr_valid && csr_legal && event_trace.csr_valid
                   && !event_trace.mem_valid

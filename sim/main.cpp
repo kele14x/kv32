@@ -385,6 +385,21 @@ struct Effect {
     uint32_t data, pc, tohost;
 };
 
+enum class AtomicKind { None, Invalid, LR, SC, AMO };
+enum class DataPhase { None, FirstPending, AMOReadComplete, AMOWritePending, Complete };
+
+AtomicKind atomic_kind(uint32_t insn) {
+    if ((insn & 0x7f) != 0x2f) return AtomicKind::None;
+    if (((insn >> 12) & 7) != 2) return AtomicKind::Invalid;
+    switch (insn >> 27) {
+    case 0x02: return ((insn >> 20) & 31) == 0 ? AtomicKind::LR : AtomicKind::Invalid;
+    case 0x03: return AtomicKind::SC;
+    case 0x00: case 0x01: case 0x04: case 0x08: case 0x0c:
+    case 0x10: case 0x14: case 0x18: case 0x1c: return AtomicKind::AMO;
+    default: return AtomicKind::Invalid;
+    }
+}
+
 class Simulator {
     const Options& o_;
     Counters& c_;
@@ -397,9 +412,13 @@ class Simulator {
     std::optional<Response> ram_rsp_held_, mon_rsp_held_;
     std::optional<PendingRAM> pending_RAM_;
     std::optional<MonPending> mon_pending_;
-    std::optional<Effect> effect_;
+    std::optional<Effect> effect_, amo_read_;
+    std::optional<Request> data_request_;
+    AtomicKind atomic_ = AtomicKind::None;
+    DataPhase data_phase_ = DataPhase::None;
     uint64_t request_delay_ = 0, order_ = 0, epoch_start_cycle_ = 0;
     uint64_t fetch_accept_cycle_ = 0, mem_accept_cycle_ = 0, mem_complete_cycle_ = 0;
+    uint64_t mem_write_accept_cycle_ = 0, mem_write_complete_cycle_ = 0;
     bool reset_pending_ = false, fetched_ = false, response_error_ = false;
     uint32_t fetched_pc_ = 0, fetched_insn_ = 0;
 
@@ -456,16 +475,52 @@ class Simulator {
         return p;
     }
 
-    void monitor_accept(const Request& r) {
-        require(!mon_pending_ && !effect_ && !mem_complete_cycle_,
-                "new request before outstanding instruction completed");
+    void check_request(const Request& r) const {
+        require(!mon_pending_, "new request while globally outstanding");
+        require(!response_error_ && !effect_, "new request before completed data instruction event");
         require(permitted(r), "misaligned or PMA-denied request escaped core preflight");
         if (r.instr) {
-            require(!fetched_ && !fetch_accept_cycle_, "fetch before previous instruction event");
-            fetch_accept_cycle_ = c_.cycles;
+            require(!fetched_ && !fetch_accept_cycle_ && data_phase_ == DataPhase::None &&
+                    !data_request_ && !amo_read_ && !mem_accept_cycle_ && !mem_complete_cycle_ &&
+                    !mem_write_accept_cycle_ && !mem_write_complete_cycle_,
+                    "fetch before previous instruction event");
+            return;
+        }
+        require(fetched_, "data request without a fetched instruction");
+        require(atomic_ != AtomicKind::Invalid, "malformed atomic issued a data request");
+        if (atomic_ != AtomicKind::None)
+            require(r.size == 2 && (r.addr & 3) == 0 && ram_span(r.addr, 4) &&
+                    r.strobe == (r.write ? 15 : 0),
+                    "atomic request is not an aligned full RAM word");
+        if (data_phase_ == DataPhase::AMOReadComplete) {
+            require(atomic_ == AtomicKind::AMO && amo_read_ && data_request_ &&
+                    !amo_read_->request.write && amo_read_->pc == fetched_pc_ &&
+                    r.write && r.addr == amo_read_->request.addr &&
+                    mem_complete_cycle_ > mem_accept_cycle_ &&
+                    !mem_write_accept_cycle_ && !mem_write_complete_cycle_,
+                    "AMO read must be followed only by its same-word write");
         } else {
-            require(fetched_ && !mem_accept_cycle_, "data request without a unique fetched instruction");
+            require(data_phase_ == DataPhase::None && !data_request_ && !amo_read_ &&
+                    !mem_accept_cycle_ && !mem_complete_cycle_ &&
+                    !mem_write_accept_cycle_ && !mem_write_complete_cycle_,
+                    "extra data request before instruction event");
+            if (atomic_ != AtomicKind::None)
+                require(r.write == (atomic_ == AtomicKind::SC), "invalid first atomic bus phase");
+        }
+    }
+
+    void monitor_accept(const Request& r) {
+        check_request(r);
+        if (r.instr) {
+            fetch_accept_cycle_ = c_.cycles;
+        } else if (data_phase_ == DataPhase::AMOReadComplete) {
+            require(c_.cycles > mem_complete_cycle_, "AMO write accepted on or before read completion");
+            mem_write_accept_cycle_ = c_.cycles;
+            data_phase_ = DataPhase::AMOWritePending;
+        } else {
             mem_accept_cycle_ = c_.cycles;
+            data_request_ = r;
+            data_phase_ = DataPhase::FirstPending;
         }
         mon_pending_ = MonPending{r, c_.cycles, is_ram(r)};
         ++c_.accepted_requests;
@@ -489,9 +544,22 @@ class Simulator {
                 "write/error response has nonzero data");
         ++c_.completed_responses;
         if (!r.instr) {
-            require(fetched_ && !effect_ && mem_accept_cycle_ == p.accepted_cycle && !mem_complete_cycle_,
+            require(fetched_ && data_request_ && !effect_ && !response_error_,
                     "data completion without a unique fetched instruction");
-            mem_complete_cycle_ = c_.cycles;
+            if (data_phase_ == DataPhase::AMOWritePending) {
+                require(atomic_ == AtomicKind::AMO && amo_read_ && r.write &&
+                        r.addr == amo_read_->request.addr &&
+                        mem_write_accept_cycle_ == p.accepted_cycle && !mem_write_complete_cycle_,
+                        "AMO write completion without its successful read");
+                mem_write_complete_cycle_ = c_.cycles;
+            } else {
+                require(data_phase_ == DataPhase::FirstPending && !amo_read_ &&
+                        r == *data_request_ && mem_accept_cycle_ == p.accepted_cycle &&
+                        !mem_complete_cycle_ && !mem_write_accept_cycle_ && !mem_write_complete_cycle_,
+                        "data completion does not match the first request");
+                mem_complete_cycle_ = c_.cycles;
+            }
+            data_phase_ = DataPhase::Complete;
         }
         if (response.error) {
             response_error_ = true;
@@ -502,6 +570,7 @@ class Simulator {
             fetched_ = true;
             fetched_pc_ = r.addr;
             fetched_insn_ = response.data;
+            atomic_ = atomic_kind(fetched_insn_);
         } else {
             uint32_t tohost = 0;
             if (r.write) {
@@ -520,7 +589,13 @@ class Simulator {
                     c_.uart_writes.push_back({byte, c_.cycles});
                 }
             }
-            effect_ = Effect{r, response.data, fetched_pc_, tohost};
+            if (atomic_ == AtomicKind::AMO && !r.write) {
+                require(!amo_read_ && !mem_write_accept_cycle_, "duplicate AMO read effect");
+                amo_read_ = Effect{r, response.data, fetched_pc_, 0};
+                data_phase_ = DataPhase::AMOReadComplete;
+            } else {
+                effect_ = Effect{r, response.data, fetched_pc_, tohost};
+            }
         }
         pending_RAM_.reset();
         mon_pending_.reset();
@@ -534,7 +609,9 @@ class Simulator {
             << ",\"epoch_start_cycle\":" << epoch_start_cycle_
             << ",\"fetch_accept_cycle\":" << fetch_accept_cycle_
             << ",\"mem_accept_cycle\":" << mem_accept_cycle_
-            << ",\"mem_complete_cycle\":" << mem_complete_cycle_;
+            << ",\"mem_complete_cycle\":" << mem_complete_cycle_
+            << ",\"mem_write_accept_cycle\":" << mem_write_accept_cycle_
+            << ",\"mem_write_complete_cycle\":" << mem_write_complete_cycle_;
 #define KV32_FIELD(name) out << ",\"" #name "\":" << uint64_t(top_.name)
         KV32_FIELD(event_valid);
         KV32_FIELD(event_kind);
@@ -586,7 +663,10 @@ class Simulator {
         else if (top_.event_kind == 1) ++c_.exceptions;
         else {
             require(!top_.event_insn_valid && !top_.event_insn && !fetched_ && !effect_ &&
-                    !fetch_accept_cycle_ && !mem_accept_cycle_ && !mem_complete_cycle_,
+                    !amo_read_ && !data_request_ && data_phase_ == DataPhase::None &&
+                    atomic_ == AtomicKind::None && !fetch_accept_cycle_ &&
+                    !mem_accept_cycle_ && !mem_complete_cycle_ &&
+                    !mem_write_accept_cycle_ && !mem_write_complete_cycle_,
                     "interrupt consumed an unretired instruction or bus effect");
             require(!top_.event_mem_valid && !top_.event_mem_kind && !top_.event_mem_addr &&
                     !top_.event_mem_rmask && !top_.event_mem_wmask &&
@@ -594,8 +674,16 @@ class Simulator {
                     "interrupt contains memory fields");
             ++c_.interrupts;
         }
-        require(!mem_accept_cycle_ || (mem_complete_cycle_ > mem_accept_cycle_ &&
-                mem_complete_cycle_ < c_.cycles), "data event has invalid handshake timing");
+        require(data_request_.has_value() == (mem_accept_cycle_ != 0) &&
+                (mem_accept_cycle_ ? (mem_complete_cycle_ > mem_accept_cycle_ &&
+                 mem_complete_cycle_ < c_.cycles && data_phase_ == DataPhase::Complete) :
+                 (!mem_complete_cycle_ && data_phase_ == DataPhase::None)),
+                "data event has invalid first-request timing or incomplete phases");
+        require(mem_write_accept_cycle_ ? (atomic_ == AtomicKind::AMO && amo_read_ &&
+                mem_accept_cycle_ && mem_write_accept_cycle_ > mem_complete_cycle_ &&
+                mem_write_complete_cycle_ > mem_write_accept_cycle_ &&
+                mem_write_complete_cycle_ < c_.cycles) : !mem_write_complete_cycle_,
+                "data event has invalid AMO write handshake timing");
         if (top_.event_kind != 0)
             require(!top_.event_csr_valid && !top_.event_csr_addr && !top_.event_csr_read &&
                     !top_.event_csr_write && !top_.event_csr_rdata && !top_.event_csr_wdata,
@@ -607,29 +695,87 @@ class Simulator {
                        "invalid instruction validity in event");
         require(!top_.event_rd_write || (top_.event_kind == 0 && top_.event_rd_addr != 0),
                 "trap/x0 attempted architectural GPR write");
+        const unsigned atomic_mem_kind = atomic_ == AtomicKind::LR ? 3 :
+            atomic_ == AtomicKind::SC ? 4 : atomic_ == AtomicKind::AMO ? 5 : 0;
+        if (atomic_ == AtomicKind::Invalid)
+            require(top_.event_kind == 1 && top_.event_trap_cause == 2 && !data_request_,
+                    "malformed atomic did not trap without data requests");
+        if (atomic_mem_kind) {
+            require(top_.event_mem_valid && top_.event_mem_kind == atomic_mem_kind &&
+                    (!data_request_ || top_.event_mem_addr == data_request_->addr),
+                    "atomic event does not match its decoded operation or bus address");
+            require(top_.event_rd_write || (!top_.event_rd_addr && !top_.event_rd_data),
+                    "atomic trap/x0 contains destination fields");
+            if (response_error_)
+                require(data_request_ && top_.event_trap_cause == (atomic_ == AtomicKind::LR ? 5u : 7u) &&
+                        top_.event_trap_tval == data_request_->addr,
+                        "atomic bus error has incorrect trap cause or address");
+            if (top_.event_kind == 0) {
+                uint32_t result = 0;
+                if (atomic_ == AtomicKind::LR) {
+                    require(effect_ && !effect_->request.write && !amo_read_,
+                            "LR retired without exactly one successful word read");
+                    result = effect_->data;
+                } else if (atomic_ == AtomicKind::SC) {
+                    require(!amo_read_ && (effect_ ? effect_->request.write : !data_request_),
+                            "SC retired without a successful write or a request-free failure");
+                    require((top_.event_mem_addr & 3) == 0 && ram_span(top_.event_mem_addr, 4),
+                            "SC retired without valid aligned RAM permission");
+                    result = effect_ ? 0 : 1;
+                } else {
+                    require(amo_read_ && effect_ && effect_->request.write && mem_write_complete_cycle_,
+                            "AMO retired without both successful bus phases");
+                    result = amo_read_->data;
+                }
+                const uint32_t rd = (fetched_insn_ >> 7) & 31;
+                require(bool(top_.event_rd_write) == (rd != 0) &&
+                        top_.event_rd_addr == rd && top_.event_rd_data == (rd ? result : 0),
+                        "atomic destination differs from completed bus result");
+            }
+        }
+        if (amo_read_) {
+            require(atomic_ == AtomicKind::AMO && mem_write_complete_cycle_ &&
+                    amo_read_->pc == fetched_pc_ &&
+                    ((top_.event_kind == 0 && effect_ && effect_->request.write) ||
+                     (top_.event_kind == 1 && response_error_ && !effect_)),
+                    "internal AMO read was not consumed by its write retirement or write-error trap");
+        }
         std::string outcome;
         if (effect_) {
             const auto& e = *effect_;
             const auto& r = e.request;
+            const unsigned kind = atomic_mem_kind ? atomic_mem_kind : r.write ? 2 : 1;
             require(top_.event_kind == 0 && top_.event_pc_before == e.pc && top_.event_mem_valid &&
-                    top_.event_mem_addr == r.addr && top_.event_mem_kind == (r.write ? 2 : 1),
+                    top_.event_mem_addr == r.addr && top_.event_mem_kind == kind,
                     "successful data response did not retire its instruction");
-            if (r.write) {
+            if (atomic_ == AtomicKind::AMO) {
+                require(amo_read_ && r.write && r.addr == amo_read_->request.addr &&
+                        top_.event_mem_rmask == 15 && top_.event_mem_wmask == 15 &&
+                        top_.event_mem_rdata == amo_read_->data && top_.event_mem_wdata == r.data,
+                        "retired AMO differs from its completed read and committed write");
+            } else if (r.write) {
                 require(top_.event_mem_wmask == r.strobe && top_.event_mem_wdata == r.data &&
-                        top_.event_mem_rmask == 0, "retired store differs from committed bus effect");
+                        top_.event_mem_rmask == 0 && top_.event_mem_rdata == 0,
+                        "retired store differs from committed bus effect");
             } else {
                 const unsigned mask = ((1u << (1u << r.size)) - 1) << (r.addr & 3);
                 require(top_.event_mem_rmask == mask && top_.event_mem_rdata == e.data &&
-                        top_.event_mem_wmask == 0, "retired load differs from completed bus read");
+                        top_.event_mem_wmask == 0 && top_.event_mem_wdata == 0,
+                        "retired load differs from completed bus read");
             }
             if (e.tohost != 0) outcome = e.tohost == 1 ? "pass" : "fail";
-            effect_.reset();
         } else require(top_.event_mem_rmask == 0 && top_.event_mem_wmask == 0 &&
                        top_.event_mem_rdata == 0 && top_.event_mem_wdata == 0,
                        "trace reports memory effects without successful data response");
+        effect_.reset();
+        amo_read_.reset();
+        data_request_.reset();
+        atomic_ = AtomicKind::None;
+        data_phase_ = DataPhase::None;
         fetched_ = response_error_ = false;
         fetched_pc_ = fetched_insn_ = 0;
         fetch_accept_cycle_ = mem_accept_cycle_ = mem_complete_cycle_ = 0;
+        mem_write_accept_cycle_ = mem_write_complete_cycle_ = 0;
         if (!outcome.empty() && o_.reset_after_request)
             require(c_.resets == 1, "program ended before requested midflight reset");
         return outcome;
@@ -647,9 +793,14 @@ class Simulator {
         ram_rsp_held_.reset();
         mon_rsp_held_.reset();
         effect_.reset();
+        amo_read_.reset();
+        data_request_.reset();
+        atomic_ = AtomicKind::None;
+        data_phase_ = DataPhase::None;
         fetched_ = response_error_ = false;
         fetched_pc_ = fetched_insn_ = 0;
         fetch_accept_cycle_ = mem_accept_cycle_ = mem_complete_cycle_ = 0;
+        mem_write_accept_cycle_ = mem_write_complete_cycle_ = 0;
         request_delay_ = order_ = 0;
         c_.outstanding_requests = 0;
         reset_pending_ = false;
@@ -713,10 +864,7 @@ public:
                                    "core request depends on ready");
             require(!mon_pending_ || (!top_.mon_req_valid && !top_.req_valid),
                     "request replay/new request while globally outstanding");
-            require((!effect_ && !mem_complete_cycle_) || !top_.mon_req_valid,
-                    "new request before completed data instruction event");
-            if (top_.mon_req_valid)
-                require(permitted(mon_request()), "misaligned or PMA-denied request escaped preflight");
+            if (top_.mon_req_valid) check_request(mon_request());
             require(bool(top_.req_valid) == (top_.mon_req_valid && is_ram(mon_request())),
                     "RAM request is missing or unrelated to the core RAM request");
             if (top_.req_valid) require(ram_request() == mon_request(), "RAM/core request payload mismatch");
@@ -757,6 +905,7 @@ public:
                 std::optional<Response>(ram_response()) : std::nullopt;
             const Request accepted = mon_request();
             const Response response = mon_response();
+            const bool store_commit_due = effect_ && effect_->request.write;
             rising();
             if (mon_rsp_fire) complete(response);
             if (mon_req_fire) {
@@ -768,6 +917,8 @@ public:
                 pending_RAM_ = accept(accepted);
                 ram_held_.reset();
             }
+            require(!store_commit_due || (top_.event_valid && top_.event_kind == 0),
+                    "successful store/SC/AMO write did not retire at the next COMMIT edge");
             const auto outcome = event();
             require(c_.outstanding_requests == uint64_t(mon_pending_.has_value()) &&
                     c_.accepted_requests == c_.completed_responses + c_.cancelled_requests +

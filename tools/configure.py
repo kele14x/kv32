@@ -75,7 +75,7 @@ def main():
         "python": platform.python_version(),
         "make": version(["make", "--version"]),
         "assertions_enabled": True,
-        "fixture_generator": "tests/run_tests.py, fixture_version=4; no cross-compiler",
+        "fixture_generator": "tests/run_tests.py, fixture_version=5; no cross-compiler",
         "isa_spec_release": "20250508",
         "isa_spec_commit": "584390d9d872835b1bc45ab9ea946b56db3ad485",
         "sail": "not integrated or pinned yet",

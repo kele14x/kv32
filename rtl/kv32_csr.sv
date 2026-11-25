@@ -71,7 +71,7 @@ module kv32_csr (
     csr_rdata = 32'b0;
     case (csr_addr)
       12'h300: csr_rdata = mstatus_q;
-      12'h301: csr_rdata = 32'h40000100;
+      12'h301: csr_rdata = 32'h40000101;
       12'h304: csr_rdata = mie_q;
       12'h305: csr_rdata = mtvec_q;
       12'h310: csr_rdata = 32'b0;
@@ -98,7 +98,7 @@ module kv32_csr (
     csr_wvalue = 32'b0;
     case (csr_addr)
       12'h300: csr_wvalue = 32'h00001800 | (csr_wdata & 32'h00000088);
-      12'h301: csr_wvalue = 32'h40000100;
+      12'h301: csr_wvalue = 32'h40000101;
       12'h304: csr_wvalue = csr_wdata & 32'h00000888;
       12'h305, 12'h341: csr_wvalue = csr_wdata & 32'hfffffffc;
       12'h320: csr_wvalue = csr_wdata & 32'h00000005;

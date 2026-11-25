@@ -37,6 +37,62 @@ BRANCHES = {"BEQ": 0, "BNE": 1, "BLT": 4, "BGE": 5, "BLTU": 6, "BGEU": 7}
 LOADS = {"LB": (0, 1, True), "LH": (1, 2, True), "LW": (2, 4, False),
          "LBU": (4, 1, False), "LHU": (5, 2, False)}
 STORES = {"SB": (0, 1), "SH": (1, 2), "SW": (2, 4)}
+ATOMIC_OPS = {"LR.W": 2, "SC.W": 3, "AMOSWAP.W": 1, "AMOADD.W": 0,
+              "AMOXOR.W": 4, "AMOAND.W": 12, "AMOOR.W": 8, "AMOMIN.W": 16,
+              "AMOMAX.W": 20, "AMOMINU.W": 24, "AMOMAXU.W": 28}
+REQUIRED_ATOMIC = ("LR.W", "SC.W", "AMOSWAP.W", "AMOADD.W", "AMOXOR.W", "AMOAND.W",
+                   "AMOOR.W", "AMOMIN.W", "AMOMAX.W", "AMOMINU.W", "AMOMAXU.W")
+if len(REQUIRED_ATOMIC) != 11 or set(REQUIRED_ATOMIC) != ATOMIC_OPS.keys():
+    raise AssertionError("atomic encodings must match the independent eleven-mnemonic requirement")
+REQUIRED_ATOMIC_CASES = frozenset("""
+    atomic_success_zero atomic_success_stalled atomic_no_lr_zero atomic_no_lr_stalled
+    atomic_wrong_address_zero atomic_second_sc_zero atomic_two_lr_zero atomic_replacement_zero
+    atomic_sc_rd0_zero atomic_sc_fail_rd0_zero atomic_lr_rd0_zero atomic_same_value_zero
+    atomic_overlap_byte_zero atomic_overlap_half_zero atomic_overlap_word_zero
+    atomic_overlap_amo_zero atomic_nonoverlap_store_zero atomic_nonoverlap_amo_zero
+    atomic_fetch_load_preserve_zero atomic_fetch_load_preserve_stalled
+    atomic_trap_loss_zero atomic_illegal_loss_zero atomic_mret_loss_zero atomic_handler_lr_zero
+    atomic_retry_zero atomic_retry_stalled atomic_counters_zero atomic_counters_stalled
+    atomic_live_counters_zero atomic_live_counters_stalled atomic_last_word_zero
+    atomic_fault_lr_read_zero atomic_fault_lr_read_stalled atomic_fault_amo_read_zero
+    atomic_fault_amo_read_stalled atomic_fault_amo_write_zero atomic_fault_amo_write_stalled
+    atomic_fault_sc_write_zero atomic_fault_sc_write_stalled
+    atomic_reset_reservation_zero atomic_reset_reservation_stalled
+    atomic_reset_amo_write_zero atomic_reset_amo_write_stalled
+    atomic_irq_between atomic_irq_read_wait atomic_irq_gap atomic_irq_write_wait
+    atomic_irq_sync_read atomic_irq_sync_write
+    atomic_sc_misaligned_ram atomic_sc_misaligned_unmapped atomic_sc_unmapped
+    atomic_sc_below_ram atomic_sc_top atomic_lr_misaligned_ram atomic_amo_misaligned_ram
+    atomic_mmio_lr atomic_mmio_sc atomic_mmio_amo
+    atomic_illegal_width_0 atomic_illegal_width_1 atomic_illegal_width_3
+    atomic_illegal_width_4 atomic_illegal_width_5 atomic_illegal_width_6 atomic_illegal_width_7
+    atomic_illegal_funct5_5 atomic_illegal_lr_rs2_1 atomic_illegal_lr_rs2_31
+    atomic_random_0_zero atomic_random_0_stalled atomic_random_50_zero atomic_random_50_stalled
+    atomic_random_12648430_zero atomic_random_12648430_stalled
+    atomic_aliases_0_zero atomic_aliases_0_stalled atomic_two_lr_same_zero atomic_two_lr_same_stalled
+    atomic_wrong_address_stalled atomic_second_sc_stalled atomic_two_lr_stalled atomic_replacement_stalled
+    atomic_sc_rd0_stalled atomic_sc_fail_rd0_stalled atomic_lr_rd0_stalled atomic_same_value_stalled
+    atomic_overlap_byte_stalled atomic_overlap_half_stalled atomic_overlap_word_stalled
+    atomic_overlap_amo_stalled atomic_nonoverlap_store_stalled atomic_nonoverlap_amo_stalled
+    atomic_trap_loss_stalled atomic_illegal_loss_stalled atomic_mret_loss_stalled atomic_handler_lr_stalled
+    atomic_failed_sc_fault_armed_zero atomic_failed_sc_fault_armed_stalled
+    atomic_sc_same_value_zero atomic_sc_same_value_stalled atomic_amo_same_value_zero atomic_amo_same_value_stalled
+    atomic_overlap_byte_lane0_zero atomic_overlap_byte_lane1_zero atomic_overlap_byte_lane2_zero
+    atomic_overlap_half_lane0_zero
+    atomic_fault_lr_read_rd0_zero atomic_fault_lr_read_rd1_zero atomic_fault_lr_read_rd2_zero
+    atomic_fault_amo_read_rd0_zero atomic_fault_amo_read_rd1_zero atomic_fault_amo_read_rd2_zero
+    atomic_fault_amo_write_rd0_zero atomic_fault_amo_write_rd1_zero atomic_fault_amo_write_rd2_zero
+    atomic_fault_sc_write_rd0_zero atomic_fault_sc_write_rd1_zero atomic_fault_sc_write_rd2_zero
+""".split())
+REQUIRED_FAULT_RESERVATION_CASES = frozenset("""
+    atomic_fault_lr_read_zero atomic_fault_lr_read_stalled
+    atomic_fault_amo_read_zero atomic_fault_amo_read_stalled
+    atomic_fault_amo_write_zero atomic_fault_amo_write_stalled
+""".split())
+if not REQUIRED_FAULT_RESERVATION_CASES <= REQUIRED_ATOMIC_CASES:
+    raise AssertionError("fault-entry reservation probes must remain fixed atomic coverage gates")
+BASELINE_ATOMIC_ILLEGAL = {"lr": 0x100030AF, "malformed_lr": 0x101020AF,
+                           "sc": 0x180010AF, "amoadd": 0x280020AF}
 # 覆盖门槛独立于编码器和oracle表，删除操作不得使40条RV32I要求自动缩小。
 REQUIRED_RV32I = tuple(sorted("""
     LUI AUIPC JAL JALR BEQ BNE BLT BGE BLTU BGEU
@@ -56,7 +112,8 @@ CSR_ZERO = frozenset((*range(0xB03, 0xB20), *range(0xB83, 0xBA0), *range(0x323, 
                       0x310, *range(0xF11, 0xF16)))
 CSR_COUNTERS = {0xB00: (0xB00, 0), 0xB80: (0xB00, 1), 0xB02: (0xB02, 0), 0xB82: (0xB02, 1)}
 CSR_ADDRESSES = frozenset((0x300, 0x301, 0x304, 0x305, 0x320, 0x340, 0x341, 0x342, 0x343, 0x344)) | CSR_ZERO | CSR_COUNTERS.keys()
-BUS_TIMING_KEYS = {"fetch_accept_cycle", "mem_accept_cycle", "mem_complete_cycle"}
+BUS_TIMING_KEYS = {"fetch_accept_cycle", "mem_accept_cycle", "mem_complete_cycle",
+                   "mem_write_accept_cycle", "mem_write_complete_cycle"}
 TIMING_KEYS = {"cycle", "epoch", "epoch_start_cycle"} | BUS_TIMING_KEYS
 REQUIRED_IRQ_CAUSES = (0x8000000B, 0x80000003, 0x80000007)
 REQUIRED_PLATFORM_CASES = frozenset("""
@@ -83,7 +140,7 @@ def csr_normalize(address, candidate):
     if address in CSR_ZERO:
         return 0
     if address == 0x301:
-        return 0x40000100
+        return 0x40000101
     if address == 0x300:
         return 0x1800 | (candidate & 0x88)
     if address == 0x304:
@@ -123,6 +180,9 @@ def validate_timings(timings):
         accept, complete = timing["mem_accept_cycle"], timing["mem_complete_cycle"]
         check((accept == complete == 0) or 0 < accept < complete <= cycle,
               "data response must follow its actual request acceptance")
+        write_accept, write_complete = timing["mem_write_accept_cycle"], timing["mem_write_complete_cycle"]
+        check((write_accept == write_complete == 0) or 0 < complete < write_accept < write_complete <= cycle,
+              "second AMO write must follow a completed first data request")
         if accept:
             check(0 < timing["fetch_accept_cycle"] < accept, "data request precedes instruction fetch")
         previous = timing
@@ -210,7 +270,7 @@ class PlatformModel:
 class CSRBank:
     def __init__(self, cfg, checks):
         self.values = {address: 0 for address in CSR_ADDRESSES}
-        self.values.update({0x300: 0x1800, 0x301: 0x40000100, 0x305: cfg.mtvec_reset})
+        self.values.update({0x300: 0x1800, 0x301: 0x40000101, 0x305: cfg.mtvec_reset})
         self.counters = {0xB00: [0, 0], 0xB02: [0, 0]}
         self.previous_cycle = None
         self.edge_inhibit = 0
@@ -409,9 +469,72 @@ def jal(rd, offset):
             (((imm >> 11) & 1) << 20) | (((imm >> 12) & 255) << 12) | (rd << 7) | 0x6F)
 
 
+def atomic_instruction(name, rd, rs1, rs2=0, aqrl=0):
+    check(name in ATOMIC_OPS and all(0 <= value < 32 for value in (rd, rs1, rs2)) and
+          0 <= aqrl < 4 and (name != "LR.W" or rs2 == 0), "invalid atomic operand")
+    return (ATOMIC_OPS[name] << 27) | (aqrl << 25) | (rs2 << 20) | (rs1 << 15) | 0x202F | (rd << 7)
+
+
+def atomic_decode(insn):
+    if insn & 0x707F != 0x202F:
+        return None
+    operation = {0: "AMOADD.W", 1: "AMOSWAP.W", 2: "LR.W", 3: "SC.W", 4: "AMOXOR.W",
+                 8: "AMOOR.W", 12: "AMOAND.W", 16: "AMOMIN.W", 20: "AMOMAX.W",
+                 24: "AMOMINU.W", 28: "AMOMAXU.W"}.get(insn >> 27)
+    return None if operation == "LR.W" and (insn >> 20) & 31 else operation
+
+
+def amo_value(name, old, source):
+    old, source = old & MASK, source & MASK
+    if name == "AMOSWAP.W":
+        value = source
+    elif name == "AMOADD.W":
+        value = old + source
+    elif name == "AMOXOR.W":
+        value = old ^ source
+    elif name == "AMOAND.W":
+        value = old & source
+    elif name == "AMOOR.W":
+        value = old | source
+    elif name == "AMOMIN.W":
+        value = old if signed(old, 32) < signed(source, 32) else source
+    elif name == "AMOMAX.W":
+        value = old if signed(old, 32) > signed(source, 32) else source
+    elif name == "AMOMINU.W":
+        value = min(old, source)
+    elif name == "AMOMAXU.W":
+        value = max(old, source)
+    else:
+        raise AssertionError("not an AMO: " + name)
+    return value & MASK
+
+
+class ReservationModel:
+    def __init__(self):
+        self.word = None
+
+    def clear(self):
+        self.word = None
+
+    def reserve(self, address):
+        check(address & 3 == 0, "unaligned reservation")
+        self.word = address
+
+    def consume(self, address):
+        success = self.word is not None and self.word == address
+        self.clear()
+        return success
+
+    def written(self, address, width):
+        if self.word is not None and address < self.word + 4 and self.word < address + width:
+            self.clear()
+
+
 def mnemonic(insn):
     opcode, funct3, funct7 = insn & 127, (insn >> 12) & 7, insn >> 25
     fixed = {0x00000073: "ECALL", 0x00100073: "EBREAK", 0x10500073: "WFI", 0x30200073: "MRET"}
+    if opcode == 0x2F:
+        return atomic_decode(insn)
     if opcode == 0x73:
         return fixed.get(insn) or next((name for name, f3 in CSR_OPS.items() if f3 == funct3), None)
     if opcode in (0x37, 0x17, 0x6F):
@@ -576,6 +699,7 @@ def reference(cfg, image, fault=None, fault_addr=None, reset_after=None, event_l
         "successful_stores", "resets", "cancelled_requests", "faulted_requests", "error_responses",
         "outstanding_requests", "tohost_value")}
     registers = [0] * 32
+    reservation = ReservationModel()
     pc, order, epoch = cfg.reset_pc, 0, 0
     counter_checks = {key: 0 for key in ("timed_events", "mcycle_reads", "minstret_reads", "counter_writes")}
     bank = CSRBank(cfg, counter_checks)
@@ -618,7 +742,7 @@ def reference(cfg, image, fault=None, fault_addr=None, reset_after=None, event_l
         rd_value = None
         tohost_store = False
         prepared = False
-        fetched = data_requested = False
+        fetched = data_requested = write_requested = False
         timing = timings[len(events)] if timings is not None and len(events) < len(timings) else None
         boundary = (bank.previous_cycle if bank.previous_cycle is not None else epoch_start) + 1
 
@@ -676,9 +800,9 @@ def reference(cfg, image, fault=None, fault_addr=None, reset_after=None, event_l
                     event["event_csr_wdata"] = bank.write(address, candidate)
                 if read_intent:
                     rd_value = old
-            if op in (0x67, 0x63, 0x13, 0x33, 0x03, 0x23):
+            if op in (0x67, 0x63, 0x13, 0x33, 0x03, 0x23, 0x2F):
                 event.update(event_rs1_addr=rs1, event_rs1_data=registers[rs1])
-            if op in (0x63, 0x33, 0x23):
+            if op in (0x63, 0x33, 0x23) or (op == 0x2F and name != "LR.W"):
                 event.update(event_rs2_addr=rs2, event_rs2_data=registers[rs2])
             if op == 0x37:
                 rd_value = insn & 0xFFFFF000
@@ -706,6 +830,40 @@ def reference(cfg, image, fault=None, fault_addr=None, reset_after=None, event_l
                     next_pc = target
                 if op != 0x63:
                     rd_value = (pc + 4) & MASK
+            elif op == 0x2F:
+                address, source = registers[rs1], registers[rs2]
+                is_lr, is_sc = name == "LR.W", name == "SC.W"
+                event.update(event_mem_valid=1, event_mem_kind=3 if is_lr else 4 if is_sc else 5,
+                             event_mem_addr=address)
+                if address & 3:
+                    raise Trap(4 if is_lr else 6, address)
+                if not cfg.contains(address, 4):
+                    raise Trap(5 if is_lr else 7, address)
+                if is_sc and not reservation.consume(address):
+                    rd_value = 1
+                else:
+                    data_requested = True
+                    if bus("store" if is_sc else "load", address, pc, source if is_sc else 0):
+                        raise Trap(5 if is_lr else 7, address)
+                    old = read(address)
+                    if is_lr:
+                        rd_value = old
+                        reservation.reserve(address)
+                        event.update(event_mem_rmask=15, event_mem_rdata=old)
+                    else:
+                        replacement = source if is_sc else amo_value(name, old, source)
+                        if not is_sc:
+                            write_requested = True
+                            if bus("store", address, pc, replacement):
+                                raise Trap(7, address)
+                        struct.pack_into("<I", ram, address - cfg.ram_base, replacement)
+                        reservation.written(address, 4)
+                        counts["successful_stores"] += 1
+                        rd_value = 0 if is_sc else old
+                        event.update(event_mem_wmask=15, event_mem_wdata=replacement)
+                        if not is_sc:
+                            event.update(event_mem_rmask=15, event_mem_rdata=old)
+                        tohost_store = address == cfg.test_tohost and replacement != 0
             elif op in (0x03, 0x23):
                 store = op == 0x23
                 immediate = signed(((insn >> 25) << 5) | ((insn >> 7) & 31), 12) if store else imm_i
@@ -730,6 +888,7 @@ def reference(cfg, image, fault=None, fault_addr=None, reset_after=None, event_l
                     if in_ram:
                         ram[offset:offset + width] = registers[rs2].to_bytes(4, "little")[:width]
                     counts["successful_stores"] += 1
+                    reservation.written(address, width)
                     event.update(event_mem_wmask=lane_mask, event_mem_wdata=write_data)
                     tohost_store = in_ram and address & ~3 == cfg.test_tohost and read(cfg.test_tohost) != 0
                 else:
@@ -742,6 +901,7 @@ def reference(cfg, image, fault=None, fault_addr=None, reset_after=None, event_l
             elif insn == 0x00100073:
                 raise Trap(3, 0)
             elif insn == 0x30200073:
+                reservation.clear()
                 next_pc = bank.values[0x341]
                 bank.values[0x300] = 0x1880 | ((bank.values[0x300] & 0x80) >> 4)
             if rd_value is not None and rd != 0:
@@ -749,6 +909,7 @@ def reference(cfg, image, fault=None, fault_addr=None, reset_after=None, event_l
                 event.update(event_rd_write=1, event_rd_addr=rd, event_rd_data=registers[rd])
             counts["retirements"] += 1
         except ResetEpoch:
+            reservation.clear()
             registers = [0] * 32
             pc, order, epoch = cfg.reset_pc, 0, epoch + 1
             bank = CSRBank(cfg, counter_checks)
@@ -756,6 +917,7 @@ def reference(cfg, image, fault=None, fault_addr=None, reset_after=None, event_l
             peripheral = PlatformModel(cfg, epoch_start, irq_start, irq_end)
             continue
         except Trap as trap:
+            reservation.clear()
             is_irq = bool(trap.cause & 0x80000000)
             counts["interrupts" if is_irq else "exceptions"] += 1
             bank.values.update({0x341: pc, 0x342: trap.cause, 0x343: trap.tval,
@@ -769,6 +931,8 @@ def reference(cfg, image, fault=None, fault_addr=None, reset_after=None, event_l
                   f"event {len(events)} fetch接受时序与独立boundary/PMA预测不符")
             check(bool(timing["mem_accept_cycle"]) == data_requested,
                   f"event {len(events)} data请求时序与独立译码/PMA预测不符")
+            check(bool(timing["mem_write_accept_cycle"]) == write_requested,
+                  f"event {len(events)} second AMO write differs from independent phase prediction")
             if event["event_kind"] == 2:
                 check(all(timing[key] == 0 for key in BUS_TIMING_KEYS), "IRQ不得携带任何总线时序")
         bank.finish(event["event_kind"] == 0)
@@ -878,7 +1042,7 @@ def read_trace(path, cycles):
     last_cycle = 0
     for line_number, line in enumerate(path.read_text().splitlines(), 1):
         item = json.loads(line)
-        check(set(item) == EVENT_KEYS | TIMING_KEYS, f"trace field set at line {line_number}; epoch_start_cycle is required")
+        check(set(item) == EVENT_KEYS | TIMING_KEYS, f"trace field set at line {line_number}; all phase-5 native timing fields are required")
         for key, value in item.items():
             check(type(value) is int and value >= 0, f"nonnumeric/negative trace field {key}")
             bits = 64 if key in TIMING_KEYS or key == "event_order" else 32
@@ -908,7 +1072,7 @@ class Runner:
         self.sim = sim
         self.cfg = cfg
         self.timeout = timeout
-        self.run_dir = Path(tempfile.mkdtemp(prefix="platform-", dir=build_dir))
+        self.run_dir = Path(tempfile.mkdtemp(prefix="rv32ia-", dir=build_dir))
         self.results = []
         self.traces = {}
         self.timings = {}
@@ -984,7 +1148,7 @@ class Runner:
     def case(self, name, image, seed=1, req=0, rsp=0, fault=None, fault_addr=None, reset_after=None,
              expected_outcome="pass", trap=None, same_as=None, irq_start=None, irq_end=None,
              uart_expected=(), irq_causes=None, platform_tag=None, require_busy=False,
-             require_backpressure=False, wait_address=None, synchronous_first=False):
+              require_backpressure=False, wait_address=None, synchronous_first=False, atomic_window=None):
         options = ["--seed", str(seed), "--max-cycles", "100000", "--req-stall", str(req), "--rsp-stall", str(rsp)]
         if fault is not None:
             options += ["--fault", fault]
@@ -1011,6 +1175,8 @@ class Runner:
             check(report["fault"] == fault and report["fault_addr"] == fault_addr and
                   report["reset_after_request"] == reset_after, "simulator changed fault/reset options")
             compare_events(events, expected.events)
+            if name in REQUIRED_FAULT_RESERVATION_CASES:
+                check_fault_reservation_probe(self.cfg, events, expected.requests, self.timings[name])
             result["counter_checks"] = expected.counter_checks
             result["platform_checks"] = expected.platform_checks
             check(report["irq_start"] == irq_start and report["irq_end"] == irq_end, "bench改变了IRQ schedule")
@@ -1039,6 +1205,8 @@ class Runner:
                     check(timing["mem_accept_cycle"] < irq_start, "RAM IRQ必须发生在已接受的pending请求期间")
                 check(events[index + 1]["event_kind"] == 2 if not synchronous_first else
                       events[index]["event_kind"] == 1, "pending访存/同步异常优先级不符")
+            if atomic_window is not None:
+                atomic_irq_window(events, self.timings[name], *atomic_window, irq_start)
             if synchronous_first:
                 kinds = [e["event_kind"] for e in events if e["event_kind"]]
                 check(kinds[:2] == [1, 2], "同步access fault必须先于等待期间到来的IRQ")
@@ -1167,6 +1335,36 @@ class Runner:
                 "required_irq_causes": list(REQUIRED_IRQ_CAUSES), "observed_irq_causes": sorted(causes),
                 "required_accesses": sorted(required_accesses), "observed_accesses": sorted(observed),
                 "required_negative_count": 87, "missing": missing}
+
+    def atomic_coverage(self):
+        validated = {item["name"] for item in self.results if item["status"] == "pass"}
+        retired = {name: [0, 0, 0, 0] for name in REQUIRED_ATOMIC}
+        scenarios = {name: 0 for name in ("sc_success", "sc_failure", "lr_read_error", "amo_read_error",
+                                         "amo_write_error", "sc_write_error")}
+        for case_name in validated & self.traces.keys():
+            for event, timing in zip(self.traces[case_name], self.timings[case_name]):
+                name = atomic_decode(event["event_insn"]) if event["event_insn_valid"] else None
+                if name not in retired:
+                    continue
+                if event["event_kind"] == 0:
+                    retired[name][(event["event_insn"] >> 25) & 3] += 1
+                    if name == "SC.W":
+                        scenarios["sc_success" if event["event_mem_wmask"] == 15 else "sc_failure"] += 1
+                elif event["event_kind"] == 1 and timing["mem_accept_cycle"]:
+                    if name == "LR.W" and event["event_trap_cause"] == 5:
+                        scenarios["lr_read_error"] += 1
+                    elif name == "SC.W" and event["event_trap_cause"] == 7:
+                        scenarios["sc_write_error"] += 1
+                    elif name.startswith("AMO") and event["event_trap_cause"] == 7:
+                        scenarios["amo_write_error" if timing["mem_write_accept_cycle"] else "amo_read_error"] += 1
+        missing = [f"{name} aqrl={aqrl}" for name in REQUIRED_ATOMIC for aqrl, count in enumerate(retired[name]) if not count]
+        missing += [name for name, count in scenarios.items() if not count]
+        missing += sorted(REQUIRED_ATOMIC_CASES - validated)
+        return {"scope": "Only oracle-validated real traces; eleven literal mnemonics, all aq/rl, fixed hazard gates; not ISA compliance",
+                "required_count": 11, "required": list(REQUIRED_ATOMIC), "aqrl_counts": retired,
+                "observed_count": sum(any(counts) for counts in retired.values()),
+                "required_cases": sorted(REQUIRED_ATOMIC_CASES), "scenario_counts": scenarios,
+                "fault_entry_reservation_cases": sorted(REQUIRED_FAULT_RESERVATION_CASES & validated), "missing": missing}
 
     def reject(self, name, data):
         result, report, events = self.invoke("elf_" + name, data, ["--max-cycles", "1000"])
@@ -1621,7 +1819,7 @@ def emit_csr_address(code, cfg, address):
     for counter in (0xB00, 0xB80, 0xB02, 0xB82):
         code.emit(csr_instruction("CSRRW", 0, counter))
     code.emit(csr_instruction("CSRRS", 2, address))
-    value = {0x300: 0x1800, 0x301: 0x40000100, 0x305: cfg.mtvec_reset, 0x320: 5}.get(address, 0)
+    value = {0x300: 0x1800, 0x301: 0x40000101, 0x305: cfg.mtvec_reset, 0x320: 5}.get(address, 0)
     code.expect(cfg, 2, value)
 
 
@@ -1657,7 +1855,7 @@ def csr_directed(runner, cfg):
     run_csr_vectors(runner, cfg, "address_map", addresses, emit_csr_address)
     stubs = [0x310, 0x344, *range(0xB03, 0xB20), *range(0xB83, 0xBA0), *range(0x323, 0x340)]
     run_csr_vectors(runner, cfg, "zero_stubs", [(address, name) for address in stubs for name in CSR_OPS], emit_csr_stub)
-    masks = [(0x301, value, 0x40000100) for value in (0, MASK, 0x40000101, 0x80000000)]
+    masks = [(0x301, value, 0x40000101) for value in (0, MASK, 0x40000100, 0x80000000)]
     for value in (0, MASK, 0x888, 0x1800, 0x80, 8, 5, 2, *(1 << bit for bit in range(32))):
         masks += [(0x300, value, 0x1800 | (value & 0x88)), (0x304, value, value & 0x888),
                   (0x320, value, value & 5), (0x341, value, value & 0xFFFFFFFC),
@@ -2174,7 +2372,7 @@ def platform_illegal(runner, cfg):
         for label, instruction in (("lr", 0x1000A1AF), ("sc", 0x1820A1AF), ("amo", 0x0020A1AF)):
             image, pc = single_fixture(cfg, instruction, lambda code, address=address: code.li(1, address))
             runner.case(f"platform_{label}_denied_{address:08x}", image, expected_outcome="fail",
-                        trap=(pc, 2, 0), platform_tag="mmio_amo_denied")
+                        trap=(pc, 5 if label == "lr" else 7, address), platform_tag="mmio_amo_denied")
 
 
 def platform_interrupts(runner, cfg):
@@ -2389,6 +2587,562 @@ def platform_suite(runner, cfg):
     platform_waits(runner, cfg)
 
 
+def atomic_pair(runner, name, image, **options):
+    baseline = "atomic_" + name + "_zero"
+    runner.case(baseline, image, **options)
+    runner.case("atomic_" + name + "_stalled", image, seed=97, req=19, rsp=47,
+                same_as=baseline, **options)
+
+
+def emit_atomic_vector(code, cfg, vector):
+    name, aqrl, old, source, rd, rs1, rs2 = vector
+    code.li(20, cfg.data)
+    code.li(21, old)
+    code.emit(sw(21, 20))
+    code.li(rs1, cfg.data)
+    if name != "LR.W" and rs2 != rs1:
+        code.li(rs2, source)
+    source = cfg.data if rs2 == rs1 else source if rs2 else 0
+    if name == "SC.W":
+        code.emit(atomic_instruction("LR.W", 0, rs1, aqrl=aqrl))
+    code.emit(atomic_instruction(name, rd, rs1, rs2, aqrl))
+    code.expect(cfg, rd, (0 if name == "SC.W" else old) if rd else 0)
+    replacement = old if name == "LR.W" else source if name == "SC.W" else amo_value(name, old, source)
+    code.emit(lw(22, 20))
+    code.expect(cfg, 22, replacement)
+    if rd != rs1:
+        code.expect(cfg, rs1, cfg.data)
+    if name != "LR.W" and rd != rs2:
+        code.expect(cfg, rs2, source)
+
+
+def atomic_directed(runner, cfg):
+    vectors = [(name, aqrl, old, source, 3, 1, 0 if name == "LR.W" else 2)
+               for name in REQUIRED_ATOMIC for aqrl in range(4)
+               for old in BOUNDARIES for source in (BOUNDARIES if name.startswith("AMO") else (0x89ABCDEF,))]
+    aliases = [(name, aqrl, 0x87654321, MASK, rd, 1, rs2)
+               for name in REQUIRED_ATOMIC for aqrl in range(4)
+               for rd, rs2 in (((0, 0), (1, 0), (3, 0)) if name == "LR.W" else
+                               ((0, 2), (1, 2), (2, 2), (1, 1), (3, 1), (3, 0)))]
+    for label, items in (("words", vectors), ("aliases", aliases)):
+        for index, image in enumerate(vector_fixtures(cfg, items, emit_atomic_vector)):
+            atomic_pair(runner, f"{label}_{index}", image)
+    code = Code(cfg.text)
+    code.li(1, cfg.ram_base + cfg.ram_bytes - 4)
+    code.li(2, MASK)
+    code.emit(sw(2, 1))
+    code.li(2, 1)
+    code.emit(atomic_instruction("AMOADD.W", 3, 1, 2, 3))
+    code.expect(cfg, 3, MASK)
+    code.emit(lw(4, 1))
+    code.expect(cfg, 4, 0)
+    code.emit(atomic_instruction("LR.W", 0, 1))
+    code.emit(atomic_instruction("SC.W", 3, 1, 2))
+    code.expect(cfg, 3, 0)
+    code.emit(lw(4, 1))
+    code.expect(cfg, 4, 1)
+    code.finish(cfg)
+    atomic_pair(runner, "last_word", fixture(cfg, code))
+
+
+def atomic_reservation_fixture(cfg, mode):
+    code = Code(cfg.text)
+    old, other, source = 0x13579BDF, 0x2468ACE0, 0x89ABCDEF
+    if mode == "sc_same_value":
+        source = old
+    code.li(1, cfg.data)
+    code.li(2, source)
+    code.li(4, cfg.data + 4)
+    memory = {cfg.data: old, cfg.data + 4: other}
+    success = not mode.startswith("overlap_") and mode not in (
+        "no_lr", "sc_fail_rd0", "wrong_address", "replacement", "same_value", "amo_same_value")
+    if mode not in ("no_lr", "sc_fail_rd0"):
+        rd = 0 if mode == "lr_rd0" else 3
+        code.emit(atomic_instruction("LR.W", rd, 1))
+        code.expect(cfg, rd, old if rd else 0)
+    target = 1
+    if mode in ("two_lr", "replacement", "two_lr_same"):
+        target = 1 if mode == "two_lr_same" else 4
+        code.emit(atomic_instruction("LR.W", 3, target, aqrl=3))
+        code.expect(cfg, 3, old if target == 1 else other)
+        if mode == "replacement":
+            target = 1
+    if mode == "wrong_address":
+        code.emit(atomic_instruction("SC.W", 5, 4, 2))
+        code.expect(cfg, 5, 1)
+    if mode in ("same_value", "overlap_word", "nonoverlap_store") or mode.startswith(("overlap_byte", "overlap_half")):
+        name, lane = ("SB", 3) if mode.startswith("overlap_byte") else ("SH", 2) if mode.startswith("overlap_half") else ("SW", 0)
+        if "_lane" in mode:
+            lane = int(mode[-1])
+        address = cfg.data + (4 if mode == "nonoverlap_store" else 0) + lane
+        value = old if mode == "same_value" else source
+        code.li(6, value)
+        code.emit(store(name, 6, 1, address - cfg.data))
+        width = STORES[name][1]
+        mask = ((1 << (8 * width)) - 1) << (8 * lane)
+        base = address & ~3
+        memory[base] = (memory[base] & ~mask) | ((value << (8 * lane)) & mask)
+    if mode in ("overlap_amo", "nonoverlap_amo", "amo_same_value"):
+        base_reg = 4 if mode == "nonoverlap_amo" else 1
+        base = cfg.data if base_reg == 1 else cfg.data + 4
+        code.emit(atomic_instruction("AMOADD.W", 6, base_reg, 0 if mode == "amo_same_value" else 2))
+        code.expect(cfg, 6, memory[base])
+        memory[base] = (memory[base] + (0 if mode == "amo_same_value" else source)) & MASK
+    if mode == "fetch_load_preserve":
+        code.emit(lw(6, 1))
+        code.expect(cfg, 6, old)
+        code.emit(lw(6, 4))
+        code.expect(cfg, 6, other)
+        code.emit(addi(7, 0, 9))
+        loop = code.pc
+        code.emit(addi(7, 7, -1))
+        code.emit(branch(7, 0, loop - code.pc, True))
+        code.emit(0x0000000F)
+        code.emit(0x10500073)
+    rd = 0 if mode in ("sc_rd0", "sc_fail_rd0") else 3
+    code.emit(atomic_instruction("SC.W", rd, target, 2, 3))
+    code.expect(cfg, rd, int(not success) if rd else 0)
+    if success:
+        memory[cfg.data if target == 1 else cfg.data + 4] = source
+    if mode in ("second_sc", "sc_rd0", "sc_same_value", "replacement"):
+        code.emit(atomic_instruction("SC.W", 3, 4 if mode == "replacement" else 1, 2))
+        code.expect(cfg, 3, 1)
+    for offset in (0, 4):
+        code.emit(lw(5, 1, offset))
+        code.expect(cfg, 5, memory[cfg.data + offset])
+    code.finish(cfg)
+    return fixture(cfg, code, initial={cfg.data: old, cfg.data + 4: other})
+
+
+def atomic_trap_fixture(cfg, mode):
+    code = Code(cfg.text)
+    code.li(1, cfg.data)
+    code.li(2, 0x89ABCDEF)
+    code.emit(atomic_instruction("LR.W", 3, 1))
+    if mode == "mret_loss":
+        target = code.pc + 16
+        code.li(6, target)
+        code.emit(csr_instruction("CSRRW", 0, 0x341, 6))
+        code.emit(0x30200073)
+    else:
+        code.emit(0 if mode == "illegal_loss" else 0x73)
+    code.emit(atomic_instruction("SC.W", 3, 1, 2))
+    code.expect(cfg, 3, 1)
+    code.emit(lw(5, 1))
+    code.expect(cfg, 5, 0x13579BDF)
+    code.finish(cfg)
+    handler = Code(cfg.mtvec_reset)
+    handler.emit(atomic_instruction("SC.W", 5, 1, 2))
+    handler.expect(cfg, 5, 1)
+    handler.emit(lw(5, 1))
+    handler.expect(cfg, 5, 0x13579BDF)
+    if mode == "handler_lr":
+        handler.emit(atomic_instruction("LR.W", 5, 1))
+        handler.expect(cfg, 5, 0x13579BDF)
+    handler.emit(csr_instruction("CSRRS", 6, 0x341))
+    handler.emit(addi(6, 6, 4))
+    handler.emit(csr_instruction("CSRRW", 0, 0x341, 6))
+    handler.emit(0x30200073)
+    return fixture(cfg, code, handler=handler, initial={cfg.data: 0x13579BDF})
+
+
+def atomic_probe(code, cfg, read_fault=False):
+    if read_fault:
+        for lane in (1, 2, 3):
+            code.emit(load("LBU", 17, 1, lane))
+            code.expect(cfg, 17, (addi(18, 0, 37) >> (8 * lane)) & 255)
+        code.emit(jalr(19, 1))
+        code.expect(cfg, 18, 37)
+    else:
+        code.emit(lw(17, 1))
+        code.expect(cfg, 17, addi(18, 0, 37))
+
+
+def atomic_fault_fixture(cfg, phase, rd=3):
+    name = "LR.W" if phase == "lr_read" else "SC.W" if phase == "sc_write" else "AMOADD.W"
+    code = Code(cfg.text)
+    code.li(1, cfg.data)
+    code.li(2, 0x89ABCDEF)
+    code.li(3, 0xDEADBEEF)
+    if name == "SC.W":
+        code.emit(atomic_instruction("LR.W", 0, 1))
+    else:
+        code.li(4, cfg.data + 8)
+        code.emit(atomic_instruction("LR.W", 5, 4))
+        code.expect(cfg, 5, 0x13579BDF)
+    pc = code.emit(atomic_instruction(name, rd, 1, 0 if name == "LR.W" else 2, 3))
+    code.finish(cfg)
+    handler = Code(cfg.mtvec_reset)
+    for register, value in ((1, cfg.data), (2, 0x89ABCDEF), (3, 0xDEADBEEF)):
+        handler.emit(addi(26, register, 0))
+        handler.expect(cfg, 26, value)
+    handler.emit(atomic_instruction("SC.W", 6, 1 if name == "SC.W" else 4, 2))
+    handler.expect(cfg, 6, 1)
+    if name != "SC.W":
+        handler.emit(lw(5, 4))
+        handler.expect(cfg, 5, 0x13579BDF)
+    atomic_probe(handler, cfg, phase.endswith("read"))
+    handler.emit(csr_instruction("CSRRS", 7, 0xB02))
+    handler.finish(cfg, 2)
+    return fixture(cfg, code, handler=handler,
+                   initial={cfg.data: addi(18, 0, 37), cfg.data + 4: jalr(0, 19), cfg.data + 8: 0x13579BDF}), pc
+
+
+def check_fault_reservation_probe(cfg, events, requests, timings=None):
+    reserved = cfg.data + 8
+    traps = [index for index, event in enumerate(events) if event["event_kind"] != 0]
+    check(len(traps) == 1, "reservation fault probe requires exactly one trap")
+    trap_index = traps[0]
+    trap = events[trap_index]
+    operation = atomic_decode(trap["event_insn"])
+    check(operation in ("LR.W", "AMOADD.W") and trap["event_mem_addr"] == cfg.data and
+          trap["event_trap_cause"] == (5 if operation == "LR.W" else 7) and
+          trap["event_pc_after"] == cfg.mtvec_reset, "reservation probe did not enter its access-fault handler")
+    seeds = [index for index, event in enumerate(events[:trap_index]) if event["event_mem_kind"] == 3]
+    probes = [index for index, event in enumerate(events) if event["event_mem_kind"] == 4]
+    check(len(seeds) == len(probes) == 1, "reservation probe requires one seed LR and one handler SC")
+    seed_index, probe_index = seeds[0], probes[0]
+    seed, probe = events[seed_index], events[probe_index]
+    check(seed_index < trap_index < probe_index and seed["event_mem_addr"] == reserved and
+          seed["event_mem_rmask"] == 15 and seed["event_rd_write"] == 1 and
+          seed["event_rd_data"] == seed["event_mem_rdata"] == 0x13579BDF,
+          "access fault was not preceded by a successful LR on the unfaulted word")
+    check(all(event["epoch"] == seed["epoch"] and event["event_insn"] != 0x30200073 and
+              event["event_mem_kind"] not in (3, 4) and event["event_mem_wmask"] == 0
+              for index, event in enumerate(events[seed_index + 1:probe_index], seed_index + 1)
+              if index != trap_index), "reservation was replaced/consumed/cleared before the handler SC")
+    check(probe["epoch"] == trap["epoch"] == seed["epoch"] and probe["event_mem_addr"] == reserved and
+          cfg.mtvec_reset <= probe["event_pc_before"] < cfg.text and probe["event_rd_write"] == 1 and
+          probe["event_rd_data"] == 1 and probe["event_rs2_data"] == 0x89ABCDEF and
+          all(probe["event_" + key] == 0 for key in ("mem_rmask", "mem_wmask", "mem_rdata", "mem_wdata")),
+          "handler SC must fail against the original reservation before any MRET")
+    reads = [index for index, event in enumerate(events) if index > probe_index and
+             event["event_mem_kind"] == 1 and event["event_mem_addr"] == reserved]
+    check(len(reads) == 1, "handler must read back the original reserved word")
+    read_index = reads[0]
+    readback = events[read_index]
+    check(readback["event_mem_rmask"] == 15 and readback["event_rd_write"] == 1 and
+          readback["event_rd_data"] == readback["event_mem_rdata"] == 0x13579BDF and
+          cfg.mtvec_reset <= readback["event_pc_before"] < cfg.text and
+          all(event["event_insn"] != 0x30200073 for event in events[trap_index + 1:read_index + 1]),
+          "handler readback must prove unchanged RAM before MRET")
+    check([request["kind"] for request in requests if request["pc"] == probe["event_pc_before"]] == ["fetch"],
+          "handler SC issued a data request")
+    reserved_requests = [request for request in requests if request["addr"] == reserved]
+    check([request["pc"] for request in reserved_requests] ==
+          [seed["event_pc_before"], readback["event_pc_before"]] and
+          all(request["kind"] == "load" and not request["error"] and not request["cancelled"]
+              for request in reserved_requests), "seed/readback must be unfaulted loads, with no reserved-word write")
+    errors = [request for request in requests if request["error"]]
+    check(len(errors) == 1 and errors[0]["addr"] == cfg.data and errors[0]["pc"] == trap["event_pc_before"],
+          "permanent fault filter also hit the seed or handler")
+    if timings is not None:
+        check(all(timings[probe_index][key] == 0 for key in BUS_TIMING_KEYS - {"fetch_accept_cycle"}),
+              "native timing reports a data request for the reservation-failed handler SC")
+
+
+def atomic_negative(runner, cfg):
+    for phase in ("lr_read", "amo_read", "amo_write", "sc_write"):
+        for rd in (3, 0, 1, 2):
+            image, pc = atomic_fault_fixture(cfg, phase, rd)
+            atomic_pair(runner, "fault_" + phase + ("" if rd == 3 else f"_rd{rd}"), image,
+                        fault="load" if phase.endswith("read") else "store", fault_addr=cfg.data,
+                        expected_outcome="fail", trap=(pc, 5 if phase == "lr_read" else 7, cfg.data))
+    outside = cfg.ram_base + cfg.ram_bytes
+    for label, name in (("lr", "LR.W"), ("sc", "SC.W"), ("amo", "AMOADD.W")):
+        for suffix, address in (("misaligned_ram", cfg.data + 1), ("misaligned_unmapped", outside + 1),
+                                ("unmapped", outside), ("below_ram", cfg.ram_base - 4), ("top", 0xFFFFFFFC)):
+            def setup(code, address=address):
+                code.li(1, address)
+                code.li(2, 0x89ABCDEF)
+                code.li(3, 0xDEADBEEF)
+            image, pc = single_fixture(cfg, atomic_instruction(name, 3, 1, 0 if label == "lr" else 2),
+                                       setup, cfg.data, {cfg.data: 0x13579BDF}, observe_regs=(1, 2, 3))
+            cause = (4 if label == "lr" else 6) if address & 3 else (5 if label == "lr" else 7)
+            runner.case(f"atomic_{label}_{suffix}", image, req=7, rsp=13, expected_outcome="fail",
+                        trap=(pc, cause, address))
+        for index, address in enumerate((cfg.msip_addr, cfg.mtime_addr, cfg.mtime_addr + 4,
+                                         cfg.mtimecmp_addr, cfg.mtimecmp_addr + 4,
+                                         cfg.uart_tx_addr, cfg.uart_status_addr)):
+            code = Code(cfg.text)
+            mmio_write(code, cfg.msip_addr, 1)
+            mmio_write(code, cfg.mtimecmp_addr, 0x12345678)
+            mmio_write(code, cfg.uart_tx_addr, 0x5A)
+            uart_ready(code, cfg)
+            code.li(1, address)
+            code.li(2, MASK)
+            code.li(3, 0xDEADBEEF)
+            pc = code.emit(atomic_instruction(name, 3, 1, 0 if label == "lr" else 2))
+            code.expect(cfg, 3, 0xDEADBEEF)
+            mmio_read(code, cfg.msip_addr)
+            code.expect(cfg, 3, 1)
+            mmio_read(code, cfg.mtimecmp_addr)
+            code.expect(cfg, 3, 0x12345678)
+            mmio_read(code, cfg.mtime_addr)
+            mmio_read(code, cfg.mtime_addr + 4)
+            mmio_read(code, cfg.uart_status_addr)
+            code.expect(cfg, 3, 1)
+            code.finish(cfg)
+            runner.case("atomic_mmio_" + label + (f"_{index}" if index else ""),
+                        fixture(cfg, code, handler=irq_handler(cfg)), req=5, rsp=11,
+                        trap=(pc, 5 if label == "lr" else 7, address), uart_expected=(0x5A,))
+    illegal = {f"width_{width}": (0x0020A1AF & ~(7 << 12)) | (width << 12)
+               for width in (0, 1, 3, 4, 5, 6, 7)}
+    illegal.update({f"funct5_{funct5}": (funct5 << 27) | 0x0620A1AF for funct5 in range(32)
+                    if funct5 not in (0, 1, 2, 3, 4, 8, 12, 16, 20, 24, 28)})
+    illegal.update({f"lr_rs2_{rs2}": 0x1600A1AF | (rs2 << 20) for rs2 in range(1, 32)})
+    for label, instruction in illegal.items():
+        check(mnemonic(instruction) is None, "atomic negative encoding became legal")
+        def setup(code):
+            code.li(1, MASK)
+            code.li(2, 0x89ABCDEF)
+            code.li(3, 0xDEADBEEF)
+        image, pc = single_fixture(cfg, instruction, setup, cfg.data, {cfg.data: 0x13579BDF}, (1, 2, 3))
+        runner.case("atomic_illegal_" + label, image, req=3, rsp=9, expected_outcome="fail", trap=(pc, 2, 0))
+
+
+def atomic_counter_fixture(cfg, live=False):
+    code = Code(cfg.text)
+    code.li(1, cfg.data)
+    code.li(2, 1)
+    if live:
+        code.emit(csr_instruction("CSRRS", 14, 0xB00))
+    code.emit(csr_instruction("CSRRS", 10, 0xB02))
+    code.emit(atomic_instruction("LR.W", 3, 1))
+    code.emit(atomic_instruction("SC.W", 3, 1, 2))
+    code.emit(atomic_instruction("SC.W", 3, 1, 2))
+    value = 1
+    for name in REQUIRED_ATOMIC[2:]:
+        code.emit(atomic_instruction(name, 3, 1, 2))
+        value = amo_value(name, value, 1)
+    code.emit(csr_instruction("CSRRS", 11, 0xB02))
+    code.emit(reg_op(12, 11, 10, True))
+    code.expect(cfg, 12, 13)
+    code.emit(lw(5, 1))
+    code.expect(cfg, 5, value)
+    if live:
+        code.emit(csr_instruction("CSRRS", 15, 0xB00))
+        code.emit(csr_instruction("CSRRS", 16, 0xB80))
+    code.finish(cfg)
+    return fixture(cfg, code, initial={cfg.data: MASK})
+
+
+def atomic_retry_fixture(cfg):
+    code = Code(cfg.text)
+    code.li(1, cfg.data)
+    code.emit(addi(8, 0, 0))
+    loop = code.pc
+    code.emit(atomic_instruction("LR.W", 2, 1, aqrl=2))
+    code.emit(addi(2, 2, 1))
+    code.emit(addi(8, 8, 1))
+    code.emit(atomic_instruction("SC.W", 3, 1, 2, 1))
+    code.emit(branch(3, 0, loop - code.pc, True))
+    check(code.pc - loop <= 64, "constrained LR/SC retry exceeds sixteen instructions")
+    code.expect(cfg, 8, 1)
+    code.emit(lw(5, 1))
+    code.expect(cfg, 5, 0)
+    code.finish(cfg)
+    return fixture(cfg, code, initial={cfg.data: MASK})
+
+
+def atomic_reset_fixture(cfg, amo):
+    code = Code(cfg.text)
+    code.emit(addi(20, 20, 0))
+    code.expect(cfg, 20, 0)
+    code.li(1, cfg.data)
+    code.li(2, 0x89ABCDEF)
+    code.emit(lw(4, 1, 8))
+    second_boot = code.emit(0)
+    code.emit(addi(4, 0, 1))
+    code.emit(sw(4, 1, 8))
+    code.li(20, 0xDEADBEEF)
+    code.emit(csr_instruction("CSRRW", 0, 0x340, 20))
+    code.emit(csr_instruction("CSRRWI", 0, 0x300, 8))
+    code.emit(atomic_instruction("LR.W", 3, 1))
+    pending_pc = code.emit(atomic_instruction("AMOADD.W", 3, 1, 2) if amo else lw(4, 1, 4))
+    code.finish(cfg)
+    patch_branch(code, second_boot, 4, 0, code.pc, "BNE")
+    code.expect(cfg, 3, 0)
+    for address, value in ((0x300, 0x1800), (0x301, 0x40000101), (0x340, 0), (0x341, 0)):
+        code.emit(csr_instruction("CSRRS", 5, address))
+        code.expect(cfg, 5, value)
+    code.emit(atomic_instruction("SC.W", 3, 1, 2))
+    code.expect(cfg, 3, 1)
+    code.emit(lw(5, 1))
+    code.expect(cfg, 5, 0x13579BDF)
+    code.emit(atomic_instruction("LR.W", 3, 1))
+    code.emit(atomic_instruction("SC.W", 3, 1, 2))
+    code.expect(cfg, 3, 0)
+    code.emit(lw(5, 1))
+    code.expect(cfg, 5, 0x89ABCDEF)
+    code.finish(cfg)
+    image = fixture(cfg, code, initial={cfg.data: 0x13579BDF})
+    ordinary = reference(cfg, image)
+    nth = next(index + 1 for index, request in enumerate(ordinary.requests)
+               if request["pc"] == pending_pc and request["kind"] == ("store" if amo else "load"))
+    return image, nth
+
+
+def atomic_random_fixture(cfg, seed):
+    rng = random.Random(seed)
+    initial = {cfg.data + offset: rng.getrandbits(32) for offset in range(0, 16, 4)}
+    memory = dict(initial)
+    code = Code(cfg.text)
+    code.li(20, cfg.data)
+    operations = list(REQUIRED_ATOMIC[2:]) * 2 + ["LRSC"] * 4
+    rng.shuffle(operations)
+    for name in operations:
+        offset, source, rd, aqrl = rng.randrange(4) * 4, rng.getrandbits(32), rng.choice((0, 1, 2, 3)), rng.randrange(4)
+        address = cfg.data + offset
+        code.emit(addi(1, 20, offset))
+        code.li(2, source)
+        if name == "LRSC":
+            code.emit(atomic_instruction("LR.W", 3, 1, aqrl=aqrl))
+            code.expect(cfg, 3, memory[address])
+            code.emit(atomic_instruction("SC.W", rd, 1, 2, aqrl))
+            code.expect(cfg, rd, 0)
+            code.emit(addi(1, 20, offset))
+            code.emit(atomic_instruction("SC.W", 3, 1, 0, aqrl))
+            code.expect(cfg, 3, 1)
+            memory[address] = source
+        else:
+            code.emit(atomic_instruction(name, rd, 1, 2, aqrl))
+            code.expect(cfg, rd, memory[address] if rd else 0)
+            memory[address] = amo_value(name, memory[address], source)
+        code.emit(lw(5, 20, offset))
+        code.expect(cfg, 5, memory[address])
+    for address, value in memory.items():
+        code.emit(lw(5, 20, address - cfg.data))
+        code.expect(cfg, 5, value)
+    code.emit(csr_instruction("CSRRS", 6, 0xB02))
+    code.finish(cfg)
+    return fixture(cfg, code, initial=initial)
+
+
+def atomic_irq_fixture(cfg, mode):
+    code = Code(cfg.text)
+    csr_set(code, 0x304, 0x800)
+    csr_set(code, 0x300, 8)
+    code.li(1, cfg.data)
+    code.li(2, 0x89ABCDEF)
+    code.li(3, 0xDEADBEEF)
+    old = addi(18, 0, 37)
+    fault = mode.startswith("sync_")
+    if mode == "between":
+        pc = code.emit(atomic_instruction("LR.W", 5, 1))
+        code.emit(atomic_instruction("SC.W", 3, 1, 2))
+        code.emit(branch(3, 24, cfg.mtvec_reset - code.pc, True))
+        code.emit(lw(6, 1))
+        unchanged = code.emit(0)
+        code.expect(cfg, 6, 0x89ABCDEF)
+        skip = code.emit(0)
+        patch_branch(code, unchanged, 24, 0, code.pc, "BNE")
+        code.expect(cfg, 6, old)
+        code.words[(skip - code.address) // 4] = jal(0, code.pc - skip)
+    else:
+        pc = code.emit(atomic_instruction("AMOADD.W", 3, 1, 2))
+        code.expect(cfg, 3, 0xDEADBEEF if fault else old)
+        if fault:
+            atomic_probe(code, cfg, mode == "sync_read")
+        else:
+            code.emit(lw(6, 1))
+            code.expect(cfg, 6, (old + 0x89ABCDEF) & MASK)
+    code.emit(csr_instruction("CSRRS", 7, 0xB02))
+    code.emit(csr_instruction("CSRRS", 8, 0xB00))
+    code.finish(cfg)
+    handler = Code(cfg.mtvec_reset)
+    if mode == "between":
+        handler.emit(atomic_instruction("SC.W", 23, 1, 2))
+        handler.expect(cfg, 23, 1)
+        handler.emit(lw(22, 1))
+        handler.expect(cfg, 22, old)
+    handler.words.extend(irq_handler(cfg).words)
+    return fixture(cfg, code, handler=handler,
+                   initial={cfg.data: old, cfg.data + 4: jalr(0, 19)}), pc
+
+
+def atomic_irq_window(events, timings, pc, window, start):
+    index = next(i for i, event in enumerate(events) if event["event_pc_before"] == pc and event["event_insn_valid"])
+    timing = timings[index]
+    if window == "between":
+        check(start == timing["cycle"] + 1, "IRQ did not arrive at the post-LR boundary")
+    else:
+        first, last = {"read_wait": ("mem_accept_cycle", "mem_complete_cycle"),
+                       "sync_read": ("mem_accept_cycle", "mem_complete_cycle"),
+                       "gap": ("mem_complete_cycle", "mem_write_accept_cycle"),
+                       "write_wait": ("mem_write_accept_cycle", "mem_write_complete_cycle"),
+                       "sync_write": ("mem_write_accept_cycle", "mem_write_complete_cycle")}[window]
+        check(0 < timing[first] < start < timing[last], "IRQ missed the calibrated atomic phase")
+    if window.startswith("sync_"):
+        check(events[index]["event_kind"] == 1, "atomic synchronous fault must precede pending IRQ")
+    else:
+        check(events[index]["event_kind"] == 0 and events[index + 1]["event_kind"] == 2,
+              "IRQ must occur only after atomic retirement")
+
+
+def atomic_interrupts(runner, cfg):
+    for mode in ("between", "read_wait", "gap", "write_wait", "sync_read", "sync_write"):
+        image, pc = atomic_irq_fixture(cfg, mode)
+        options = {"seed": 29, "req": 31, "rsp": 127}
+        if mode.startswith("sync_"):
+            options.update(fault="load" if mode == "sync_read" else "store", fault_addr=cfg.data,
+                           trap=(pc, 7, cfg.data))
+        name = "atomic_irq_" + mode
+        calibration = name + "_calibration"
+        runner.case(calibration, image, **options, irq_causes=())
+        if getattr(runner, "fixture_only", False):
+            runner.deferred.append({"name": name, "reason": "requires validated native-bus calibration; no synthetic RTL timing"})
+            continue
+        if calibration not in runner.timings or runner.results[-1]["status"] != "pass":
+            runner.results.append({"name": name, "status": "fail", "error": "atomic IRQ calibration failed"})
+            continue
+        timing = next(t for e, t in zip(runner.traces[calibration], runner.timings[calibration])
+                      if e["event_pc_before"] == pc and e["event_insn_valid"])
+        key = ("cycle" if mode == "between" else "mem_complete_cycle" if mode == "gap" else
+               "mem_write_accept_cycle" if mode in ("write_wait", "sync_write") else "mem_accept_cycle")
+        start = timing[key] + 1
+        try:
+            if mode != "between":
+                end_key = ("mem_write_accept_cycle" if mode == "gap" else "mem_write_complete_cycle"
+                           if mode in ("write_wait", "sync_write") else "mem_complete_cycle")
+                check(timing[key] > 0 and start < timing[end_key], "no interior atomic IRQ calibration window")
+        except AssertionError as error:
+            runner.results.append({"name": name, "status": "fail", "error": str(error)})
+            continue
+        runner.case(name, image, **options, irq_start=start, irq_end=90000, irq_causes=(0x8000000B,),
+                    atomic_window=(pc, mode), synchronous_first=mode.startswith("sync_"))
+
+
+def atomic_suite(runner, cfg):
+    atomic_directed(runner, cfg)
+    for mode in ("success", "no_lr", "wrong_address", "second_sc", "two_lr", "two_lr_same", "replacement",
+                 "sc_rd0", "sc_fail_rd0", "lr_rd0", "same_value", "overlap_byte", "overlap_half", "overlap_word",
+                 "overlap_amo", "nonoverlap_store", "nonoverlap_amo", "fetch_load_preserve", "sc_same_value", "amo_same_value",
+                 "overlap_byte_lane0", "overlap_byte_lane1", "overlap_byte_lane2", "overlap_half_lane0"):
+        atomic_pair(runner, mode, atomic_reservation_fixture(cfg, mode))
+    atomic_pair(runner, "failed_sc_fault_armed", atomic_reservation_fixture(cfg, "no_lr"),
+                fault="store", fault_addr=cfg.data)
+    for mode in ("trap_loss", "illegal_loss", "mret_loss", "handler_lr"):
+        atomic_pair(runner, mode, atomic_trap_fixture(cfg, mode))
+    atomic_negative(runner, cfg)
+    atomic_pair(runner, "retry", atomic_retry_fixture(cfg))
+    for seed in RANDOM_SEEDS:
+        runner.case(f"atomic_retry_seed_{seed}", atomic_retry_fixture(cfg), seed=seed, req=31, rsp=73,
+                    same_as="atomic_retry_zero")
+        image = atomic_random_fixture(cfg, seed)
+        check(image.elf == atomic_random_fixture(cfg, seed).elf, "atomic random fixture is not reproducible")
+        runner.case(f"atomic_random_{seed}_zero", image, seed=seed)
+        runner.case(f"atomic_random_{seed}_stalled", image, seed=seed, req=23, rsp=59,
+                    same_as=f"atomic_random_{seed}_zero")
+    atomic_pair(runner, "counters", atomic_counter_fixture(cfg))
+    for suffix, req, rsp in (("zero", 0, 0), ("stalled", 19, 47)):
+        runner.case("atomic_live_counters_" + suffix, atomic_counter_fixture(cfg, True), seed=97, req=req, rsp=rsp)
+    for amo in (False, True):
+        image, nth = atomic_reset_fixture(cfg, amo)
+        atomic_pair(runner, "reset_amo_write" if amo else "reset_reservation", image, reset_after=nth)
+    atomic_interrupts(runner, cfg)
+
+
 def run_suite(runner, cfg):
     boot = boot_fixture(cfg)
     runner.case("boot_zero_stalls", boot, seed=0)
@@ -2431,8 +3185,7 @@ def run_suite(runner, cfg):
         "reserved_load_x0": 0x00003003, "reserved_store": 0x00003023,
         "reserved_branch_3": 0x00003063, "reserved_load_6": 0x00006003,
         "reserved_load_7": 0x00007003,
-        "lr": 0x100020AF, "malformed_lr": 0x101020AF, "sc": 0x180020AF,
-        "amoadd": 0x000020AF, "compressed_word": 0x00000001,
+        **BASELINE_ATOMIC_ILLEGAL, "compressed_word": 0x00000001,
         "long_encoding": 0x0000001F, "zero_word": 0, "all_ones": MASK,
     }
     for funct3 in (1, 2, 3, 5, 6, 7):
@@ -2550,10 +3303,11 @@ def run_suite(runner, cfg):
     csr_traps(runner, cfg)
     csr_counters(runner, cfg)
     platform_suite(runner, cfg)
+    atomic_suite(runner, cfg)
 
 
 def baseline_inventory(results):
-    names = sorted(item["name"] for item in results if not item["name"].startswith(("platform_", "cli_irq_", "required_")))
+    names = sorted(item["name"] for item in results if not item["name"].startswith(("platform_", "cli_irq_", "required_", "atomic_")))
     digest = hashlib.sha256("\n".join(names).encode()).hexdigest()
     return {"name": "required_baseline_inventory", "status": "pass" if len(names) == BASELINE_CASES and
             digest == BASELINE_INVENTORY_SHA256 else "fail", "case_count": len(names),
@@ -2586,6 +3340,8 @@ class FixtureAudit:
                 traps = [(e["event_pc_before"], e["event_trap_cause"], e["event_trap_tval"])
                          for e in expected.events if e["event_kind"] == 1]
                 check(traps == [trap], name + ": 静态fixture异常错误")
+            if name in REQUIRED_FAULT_RESERVATION_CASES:
+                check_fault_reservation_probe(self.cfg, expected.events, expected.requests)
             self.traces[name] = expected.events
             self.summaries[name] = {"cycles": 0}
         except TimingRequired as error:
@@ -2640,22 +3396,117 @@ def model_selftest(cfg):
         raise AssertionError("无bench timing错误放行live MMIO")
 
 
+def atomic_model_selftest(cfg):
+    legal = {0, 1, 2, 3, 4, 8, 12, 16, 20, 24, 28}
+    for funct5 in range(32):
+        for width in range(8):
+            for aqrl in range(4):
+                insn = (funct5 << 27) | (aqrl << 25) | (width << 12) | 0xAF
+                check((atomic_decode(insn) is not None) == (width == 2 and funct5 in legal),
+                      "atomic width/funct5 whitelist is not exact")
+    for rs2 in range(1, 32):
+        for aqrl in range(4):
+            check(atomic_decode(0x100020AF | (rs2 << 20) | (aqrl << 25)) is None, "LR consumes a nonzero rs2")
+    for name in REQUIRED_ATOMIC:
+        for aqrl in range(4):
+            check(atomic_decode(atomic_instruction(name, 3, 1, 0 if name == "LR.W" else 2, aqrl)) == name,
+                  "atomic encoder/decoder mismatch")
+    values = (("AMOSWAP.W", MASK, 0, 0), ("AMOADD.W", MASK, 1, 0),
+              ("AMOADD.W", 0x7FFFFFFF, 1, 0x80000000), ("AMOADD.W", 0x80000000, 0x80000000, 0),
+              ("AMOXOR.W", 0xAAAAAAAA, 0x55555555, MASK), ("AMOAND.W", 0xAAAAAAAA, 0x55555555, 0),
+              ("AMOOR.W", 0x80000000, 1, 0x80000001),
+              ("AMOMIN.W", 0x80000000, 0x7FFFFFFF, 0x80000000), ("AMOMIN.W", 0, MASK, MASK),
+              ("AMOMAX.W", 0x80000000, 0x7FFFFFFF, 0x7FFFFFFF), ("AMOMAX.W", MASK, 0, 0),
+              ("AMOMINU.W", 0x80000000, 0x7FFFFFFF, 0x7FFFFFFF), ("AMOMINU.W", 0, MASK, 0),
+              ("AMOMAXU.W", 0x80000000, 0x7FFFFFFF, 0x80000000), ("AMOMAXU.W", 0, MASK, MASK))
+    for name, old, source, expected in values:
+        check(amo_value(name, old, source) == expected, "independent literal AMO arithmetic check: " + name)
+    reservation = ReservationModel()
+    check(not reservation.consume(0), "empty reservation matched address zero")
+    reservation.reserve(0)
+    check(reservation.consume(0) and not reservation.consume(0), "SC did not consume a valid address-zero reservation")
+    for width in (1, 2, 4):
+        for lane in range(0, 4, width):
+            reservation.reserve(cfg.data)
+            reservation.written(cfg.data + 4, width)
+            check(reservation.word == cfg.data, "nonoverlapping write cleared reservation")
+            reservation.written(cfg.data + lane, width)
+            check(reservation.word is None, "overlapping write preserved reservation")
+    reservation.reserve(cfg.data)
+    reservation.reserve(cfg.data + 4)
+    check(not reservation.consume(cfg.data) and not reservation.consume(cfg.data + 4), "mismatching SC failed to consume")
+    timing = {key: 0 for key in TIMING_KEYS}
+    timing.update(cycle=20, epoch_start_cycle=2, fetch_accept_cycle=4, mem_accept_cycle=7,
+                  mem_complete_cycle=10, mem_write_accept_cycle=12, mem_write_complete_cycle=15)
+    validate_timings([timing])
+    for patch in ({"mem_accept_cycle": 0}, {"mem_write_complete_cycle": 0}, {"mem_write_accept_cycle": 9},
+                  {"mem_write_accept_cycle": 15}, {"mem_write_complete_cycle": 21}):
+        try:
+            validate_timings([{**timing, **patch}])
+        except AssertionError:
+            pass
+        else:
+            raise AssertionError("invalid AMO phase timing accepted")
+    for phase, kinds in (("lr_read", ["fetch", "load"]), ("amo_read", ["fetch", "load"]),
+                         ("amo_write", ["fetch", "load", "store"]), ("sc_write", ["fetch", "store"])):
+        image, pc = atomic_fault_fixture(cfg, phase)
+        expected = reference(cfg, image, fault="load" if phase.endswith("read") else "store", fault_addr=cfg.data)
+        check([r["kind"] for r in expected.requests if r["pc"] == pc] == kinds, "fault phase bus sequence")
+        event = next(e for e in expected.events if e["event_pc_before"] == pc)
+        check(event["event_kind"] == 1 and all(event["event_" + key] == 0 for key in
+              ("rd_write", "rd_addr", "rd_data", "mem_rmask", "mem_wmask", "mem_rdata", "mem_wdata")),
+              "faulting atomic leaked architectural effects")
+        if phase != "sc_write":
+            check_fault_reservation_probe(cfg, expected.events, expected.requests)
+    for mode in ("no_lr", "wrong_address", "second_sc", "replacement"):
+        expected = reference(cfg, atomic_reservation_fixture(cfg, mode))
+        for event in expected.events:
+            if event["event_mem_kind"] == 4 and event["event_mem_wmask"] == 0:
+                check([r["kind"] for r in expected.requests if r["pc"] == event["event_pc_before"]] == ["fetch"],
+                      "failed SC made a physical data request")
+    for amo in (False, True):
+        image, nth = atomic_reset_fixture(cfg, amo)
+        expected = reference(cfg, image, reset_after=nth)
+        after = [e for e in expected.events if e["epoch"] == 1 and e["event_mem_kind"] in (3, 4, 5)]
+        check(after[0]["event_mem_kind"] == 4 and after[0]["event_rd_data"] == 1 and
+              expected.counts["cancelled_requests"] == 1, "reset did not expose SC before any fresh LR")
+    check(csr_normalize(0x301, MASK) == 0x40000101 and not (0x40000101 & ((1 << 12) | (1 << 2))),
+          "misa must advertise exactly RV32 I+A, without M or C")
+
+
 def fixture_selftest(cfg):
     model_selftest(cfg)
+    atomic_model_selftest(cfg)
     audit = FixtureAudit(cfg)
     run_suite(audit, cfg)
     inventory = baseline_inventory(audit.results)
     check(inventory["status"] == "pass", "基线967用例及3个原覆盖gate必须完整保留")
     check(REQUIRED_PLATFORM_CASES - {"irq_ram_wait", "irq_sync_fault", "uart_irq_wait", "timer_write_carry"} <=
           {item.get("platform_tag") for item in audit.results}, "平台fixture固定清单缩水")
-    return {"suite": "kv32-platform", "fixture_version": 4, "self_test": "pass", "rtl_executed": False,
+    deferred_windows = {"atomic_irq_between", "atomic_irq_read_wait", "atomic_irq_gap", "atomic_irq_write_wait",
+                        "atomic_irq_sync_read", "atomic_irq_sync_write"}
+    check(REQUIRED_ATOMIC_CASES - deferred_windows <= {item["name"] for item in audit.results},
+          "fixed atomic fixture inventory shrank")
+    observed = {(atomic_decode(e["event_insn"]), (e["event_insn"] >> 25) & 3)
+                for name, events in audit.traces.items() if name.startswith("atomic_")
+                for e in events if e["event_kind"] == 0 and e["event_insn_valid"]}
+    check(all((name, aqrl) in observed for name in REQUIRED_ATOMIC for aqrl in range(4)),
+          "static atomic fixtures do not exercise every mnemonic/aqrl")
+    return {"suite": "kv32-rv32ia", "fixture_version": 5, "self_test": "pass", "rtl_executed": False,
             "fixture_checks": len(audit.results), "baseline": inventory,
+            "expected_rtl_checks": len(audit.results) + 11 + 6,
+            "calibrated_cases_not_executed": 11, "required_gates": 6,
+            "atomic_fixture_checks": sum(item["name"].startswith("atomic_") for item in audit.results),
+            "atomic_required": list(REQUIRED_ATOMIC), "atomic_required_cases": sorted(REQUIRED_ATOMIC_CASES),
+            "fault_entry_reservation_cases": sorted(REQUIRED_FAULT_RESERVATION_CASES),
+            "timing_metadata_required": sorted(TIMING_KEYS), "baseline_atomic_illegal_replacements": BASELINE_ATOMIC_ILLEGAL,
             "timing_deferred_count": len(audit.deferred), "timing_deferred": audit.deferred,
-            "limitations": "仅编码/布局/静态oracle及模型边界单元自检；live fixtures和5个等待/carry窗口校准须真实RTL时间，未伪造trace"}
+            "limitations": "In-memory encoding/layout/oracle and model unit checks only, not ISA compliance or RTL validation. "
+                           "Live counters/platform cases, five platform calibrations and six atomic IRQ windows require real RTL timing."}
 
 
 def main():
-    parser = argparse.ArgumentParser(description="KV32平台回归：保留970基线检查，独立CSR/IRQ/MMIO/UART时序oracle；不调用构建")
+    parser = argparse.ArgumentParser(description="KV32 phase 5 RV32IA regression: preserves the 967-name baseline and prior coverage gates; independent atomic/CSR/platform oracle, no build or ISA-compliance claim")
     parser.add_argument("--sim", type=Path)
     parser.add_argument("--build-dir", type=Path)
     parser.add_argument("--self-test", action="store_true", help="仅内存fixture及oracle自检，不运行RTL或写文件")
@@ -2699,12 +3550,27 @@ def main():
     platform_coverage = runner.platform_coverage()
     runner.results.append({"name": "required_platform_coverage", "status": "fail" if platform_coverage["missing"] else "pass",
                            "missing": platform_coverage["missing"]})
+    atomic_coverage = runner.atomic_coverage()
+    runner.results.append({"name": "required_atomic_coverage", "status": "fail" if atomic_coverage["missing"] else "pass",
+                           "missing": atomic_coverage["missing"]})
     runner.results.append(baseline_inventory(runner.results))
     failed = sum(item["status"] != "pass" for item in runner.results)
     status = int(failed != 0 or fatal is not None)
     results = {
-        "schema_version": 1, "suite": "kv32-platform", "fixture_version": 4,
-        "generator": "标准库RV32I/Zicsr编码器与独立Python指令/计数器/IRQ/MMIO oracle，非编译固件",
+        "schema_version": 1, "suite": "kv32-rv32ia", "fixture_version": 5,
+        "generator": "Standard-library RV32IA/Zicsr encoder and independent instruction/reservation/counter/IRQ/MMIO oracle",
+        "misa": 0x40000101, "baseline_atomic_illegal_replacements": BASELINE_ATOMIC_ILLEGAL,
+        "atomic_coverage": atomic_coverage,
+        "atomic_contract": {
+            "first_pair": "mem_accept_cycle/mem_complete_cycle identify the FIRST data request: LR read, SC write, ordinary access, AMO read",
+            "second_pair": "mem_write_accept_cycle/mem_write_complete_cycle identify ONLY the second AMO write; all absent/preflight/failed-SC pairs are zero",
+            "errors": "LR/AMO read error has first pair only; AMO write error has both pairs; all architectural masks/data and rd effects are zero on faults",
+            "trace": "Existing event fields only; mem_kind 3=LR, 4=SC, 5=AMO; LR rs2 fields unused/zero",
+            "reservation": "None or aligned word; independently derived from successful LR, consuming SC, overlapping writes, traps, MRET and reset",
+            "bus": "Native request/response/error/cancellation/store counts remain exact; no reservation or internal RTL state injected",
+            "irq": "Boundary-only prediction; actual baseline MON cycles calibrate LR/SC boundary and AMO read/gap/write windows",
+            "read_fault_probe": "Persistent load-address faults are checked with upper-byte loads plus execution/fetch of a known RAM instruction and return word",
+        },
         "config": cfg.__dict__, "sim": str(sim), "sim_sha256": hashlib.sha256(sim.read_bytes()).hexdigest(),
         "python": sys.version, "host": platform.platform(), "run_directory": str(runner.run_dir),
         "coverage": coverage, "csr_coverage": csr_coverage, "platform_coverage": platform_coverage,
@@ -2728,8 +3594,8 @@ def main():
         "fixture_limits": {"text_bytes": TEXT_BYTES, "code_words": (TEXT_BYTES - 0x200) // 4,
                            "reference_event_limit": 2000, "sim_max_cycles_per_case": 100000,
                            "random_scratch_bytes": 64},
-        "limitations": ["本阶段misa=0x40000100仅I，六Zicsr/MRET及WFI-as-NOP；A（含SC）仍为非法负例",
-                        "A仍不实现；IRQ/MMIO由独立模型验证，但未集成Sail/ACT4或完整架构测试套件",
+        "limitations": ["Phase 5 expects misa=0x40000101 (RV32 I+A), six Zicsr operations, MRET and WFI-as-NOP; M/C/Zacas/Zabha remain excluded",
+                        "Independent Python oracle, not Sail/ACT4 integration or ISA compliance; no concurrent masters or external reservation invalidation",
                         "UART完整帧引脚采样和位周期错误由C++独立monitor报告；Python核对decoded/tx/固定期望及ready/backpressure时序",
                         "保留RAM/CSR reset取消回归；本批UART固件均poll ready结束，尚未覆盖发送中reset及跨epoch字节累计",
                         "覆盖率基于真实validated traces，不宣称穷尽操作数、路径或架构合规性",
@@ -2747,6 +3613,7 @@ def main():
                       "cases": [{"name": item["name"], "status": item["status"], "error": item.get("error")}
                                 for item in runner.results],
                         "coverage": coverage, "csr_coverage": csr_coverage, "platform_coverage": platform_coverage,
+                        "atomic_coverage": atomic_coverage, "atomic_contract": results["atomic_contract"],
                         "counter_timing_checks": results["counter_timing_checks"],
                        "suite": results["suite"], "fixture_version": results["fixture_version"],
                        "passed": results["passed"], "failed": failed, "exit_status": status}, sort_keys=True))

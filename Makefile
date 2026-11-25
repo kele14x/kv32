@@ -1,4 +1,4 @@
-# 机器模式中断与 MMIO 平台阶段；构建产物保存在源码目录之外。
+# RV32IA execution milestone; build products stay outside the source tree.
 PYTHON ?= python3
 VERILATOR ?= verilator
 CXX := clang++
@@ -16,7 +16,7 @@ VFLAGS := --assert -Wall --top-module kv32_sim_top -I$(GEN_DIR)
 all: test
 
 help:
-	@printf '%s\n' 'make lint：严格 RTL lint，启用断言' 'make build：构建 Verilator 仿真器' 'make test：运行核心、中断、MMIO、UART 集成回归及直接外设测试' 'make peripheral-test：独立验证外设背压、复位和 UART 逐拍波形' '可选 BUILD_DIR=/absolute/external/path，默认新建临时目录' 'A、可综合 RAM、Sail/ACT4 和 FPGA 集成仍待完成；misa 暂只声明 I。'
+	@printf '%s\n' 'make lint: strict RTL lint with assertions' 'make build: build the Verilator simulator' 'make test: run RV32IA, CSR, interrupt, MMIO and UART regressions' 'make peripheral-test: direct peripheral backpressure, reset and UART waveform tests' 'Optional BUILD_DIR=/absolute/external/path; default is a fresh temporary directory' 'misa advertises I+A. Synthesizable RAM, synthesis validation, Sail/ACT4 and FPGA integration remain pending.'
 
 configure:
 	$(PYTHON) "$(ROOT)/tools/configure.py" --build-dir "$(BUILD_DIR)" --verilator "$(VERILATOR)" --cxx "$(CXX)"
@@ -29,7 +29,7 @@ build: configure
 	@printf 'Simulator: %s\n' "$(OBJ_DIR)/kv32_sim"
 
 peripheral-test: configure
-	$(VERILATOR) --binary --timing --assert -Wall --top-module kv32_mmio_tb -I$(GEN_DIR) --Mdir "$(BUILD_DIR)/mmio_tb" -MAKEFLAGS "CXX=$(CXX)" $(ROOT)/rtl/kv32_pkg.sv $(ROOT)/rtl/kv32_mmio.sv $(ROOT)/sim/kv32_mmio_tb.sv
+	$(VERILATOR) --binary --timing --assert -Wall --top-module kv32_mmio_tb -I$(GEN_DIR) --Mdir "$(BUILD_DIR)/mmio_tb" -CFLAGS "-std=c++20" -MAKEFLAGS "CXX=$(CXX)" $(ROOT)/rtl/kv32_pkg.sv $(ROOT)/rtl/kv32_mmio.sv $(ROOT)/sim/kv32_mmio_tb.sv
 	"$(BUILD_DIR)/mmio_tb/Vkv32_mmio_tb"
 
 test: build peripheral-test
