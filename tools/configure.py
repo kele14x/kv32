@@ -33,7 +33,8 @@ def main():
     if build == ROOT or ROOT in build.parents:
         parser.error("BUILD_DIR must be outside the source tree")
     raw = json.loads((ROOT / "config/platform.json").read_text())
-    keys = ("ram_base", "ram_bytes", "reset_pc", "mtvec_reset", "test_tohost", "clock_hz")
+    keys = ("ram_base", "ram_bytes", "reset_pc", "mtvec_reset", "test_tohost", "clock_hz",
+            "msip_addr", "mtimecmp_addr", "mtime_addr", "uart_tx_addr", "uart_status_addr", "uart_div")
     if set(raw) != set(keys):
         parser.error("platform.json must contain exactly the documented configuration keys")
     values = {key: int(raw[key], 0) if isinstance(raw[key], str) else raw[key] for key in keys}
@@ -45,12 +46,21 @@ def main():
     for key in ("reset_pc", "mtvec_reset", "test_tohost"):
         if values[key] & 3 or not base <= values[key] <= base + size - 4:
             parser.error(f"{key} must be a complete aligned RAM word")
-    if values["clock_hz"] == 0:
-        parser.error("clock_hz must be positive")
+    if values["clock_hz"] == 0 or values["uart_div"] == 0:
+        parser.error("clock_hz 和 uart_div 必须为正整数")
+    regions = [(base, size)]
+    for key, span in (("msip_addr", 4), ("mtimecmp_addr", 8), ("mtime_addr", 8),
+                      ("uart_tx_addr", 4), ("uart_status_addr", 4)):
+        address = values[key]
+        if address & 3 or address + span > 1 << 32:
+            parser.error(f"{key} 必须对齐且不能跨越地址空间上界")
+        if any(address < other + length and other < address + span for other, length in regions):
+            parser.error(f"{key} 与其他内存/寄存器区域重叠")
+        regions.append((address, span))
     out = build / "generated"
     out.mkdir(parents=True, exist_ok=True)
     sv = "// Generated from config/platform.json; do not edit.\n"
-    for key in keys[:4]:
+    for key in keys[:4] + keys[6:]:
         sv += f"localparam logic [31:0] {key.upper()} = 32'h{values[key]:08x};\n"
     cpp = "// Generated from config/platform.json; do not edit.\n#pragma once\n#include <cstdint>\nnamespace kv32 {\n"
     for key in keys:
@@ -65,7 +75,7 @@ def main():
         "python": platform.python_version(),
         "make": version(["make", "--version"]),
         "assertions_enabled": True,
-        "fixture_generator": "tests/run_tests.py, fixture_version=3; no cross-compiler",
+        "fixture_generator": "tests/run_tests.py, fixture_version=4; no cross-compiler",
         "isa_spec_release": "20250508",
         "isa_spec_commit": "584390d9d872835b1bc45ab9ea946b56db3ad485",
         "sail": "not integrated or pinned yet",

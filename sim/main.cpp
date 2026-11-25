@@ -51,7 +51,7 @@ struct Options {
     uint64_t seed = 1, max_cycles = 1000000;
     uint32_t req_stall = 0, rsp_stall = 0;
     std::optional<uint32_t> fault_addr;
-    std::optional<uint64_t> reset_after_request;
+    std::optional<uint64_t> reset_after_request, irq_start, irq_end;
 };
 
 Options parse(int argc, char** argv) {
@@ -77,7 +77,9 @@ Options parse(int argc, char** argv) {
         } else if (key == "--reset-after-request") {
             o.reset_after_request = number(value);
             require(*o.reset_after_request > 0, "--reset-after-request must be positive");
-        } else if (key == "--req-stall" || key == "--rsp-stall" || key == "--fault-addr") {
+        } else if (key == "--irq-start") o.irq_start = number(value);
+        else if (key == "--irq-end") o.irq_end = number(value);
+        else if (key == "--req-stall" || key == "--rsp-stall" || key == "--fault-addr") {
             const uint64_t n = number(value);
             require(n <= UINT32_MAX, key + " exceeds uint32");
             if (key == "--req-stall") o.req_stall = uint32_t(n);
@@ -87,6 +89,10 @@ Options parse(int argc, char** argv) {
     }
     require(!o.elf.empty(), "--elf PATH is required");
     require(!o.fault_addr || !o.fault.empty(), "--fault-addr requires --fault");
+    require(o.irq_start.has_value() == o.irq_end.has_value(),
+            "--irq-start and --irq-end must be specified together");
+    if (o.irq_start) require(*o.irq_start > 0 && *o.irq_start < *o.irq_end,
+                            "IRQ interval must satisfy 0 < start < end");
     std::set<std::filesystem::path> paths;
     for (const auto& path : {o.elf, o.trace, o.summary}) {
         if (path.empty()) continue;
@@ -232,12 +238,78 @@ std::vector<uint8_t> load_elf(const std::string& path) {
     return ram;
 }
 
+struct UartWrite {
+    uint8_t byte;
+    uint64_t complete_cycle;
+};
+
 struct Counters {
     uint64_t cycles = 0, retirements = 0, exceptions = 0, interrupts = 0;
     uint64_t accepted_requests = 0, completed_responses = 0, successful_stores = 0;
     uint64_t resets = 0, cancelled_requests = 0, faulted_requests = 0, error_responses = 0;
     uint64_t req_stall_cycles = 0, rsp_stall_cycles = 0, stallcycles = 0, outstanding_requests = 0;
+    uint64_t uart_completed_frames = 0, uart_frame_errors = 0, uart_aborted_frames = 0;
+    std::vector<uint8_t> uart_tx_bytes, uart_decoded_bytes;
+    std::vector<UartWrite> uart_writes;
+    bool uart_pending = false;
     uint32_t tohost_value = 0;
+};
+
+class UartDecoder {
+    Counters& c_;
+    bool previous_ = true, active_ = false, bad_ = false;
+    uint64_t start_cycle_ = 0;
+    uint8_t byte_ = 0;
+
+    void check(bool valid) {
+        if (!valid && !bad_) {
+            bad_ = true;
+            ++c_.uart_frame_errors;
+        }
+    }
+
+public:
+    explicit UartDecoder(Counters& c) : c_(c) {
+        static_assert(kv32::UART_DIV >= 2, "UART divider must permit mid-bit sampling");
+    }
+
+    void sample(bool tx, bool reset, uint64_t cycle) {
+        constexpr uint64_t bit_cycles = kv32::UART_DIV;
+        constexpr uint64_t midpoint = bit_cycles / 2;
+        if (reset) {
+            if (active_) ++c_.uart_aborted_frames;
+            active_ = false;
+            bad_ = false;
+            start_cycle_ = 0;
+            byte_ = 0;
+            previous_ = tx;
+            c_.uart_pending = false;
+            require(tx, "UART output is not idle during reset");
+            return;
+        }
+        if (active_) {
+            const uint64_t age = cycle - start_cycle_;
+            if (age == midpoint) check(!tx);
+            for (unsigned bit = 0; bit < 8; ++bit) {
+                if (age == (bit + 1) * bit_cycles + midpoint && tx)
+                    byte_ |= uint8_t(1u << bit);
+            }
+            if (age == 9 * bit_cycles + midpoint) check(tx);
+            if (age == 10 * bit_cycles) {
+                ++c_.uart_completed_frames;
+                if (!bad_) c_.uart_decoded_bytes.push_back(byte_);
+                active_ = false;
+            }
+        }
+        if (!active_ && previous_ && !tx) {
+            active_ = true;
+            bad_ = false;
+            start_cycle_ = cycle;
+            byte_ = 0;
+        }
+        previous_ = tx;
+        c_.uart_pending = active_;
+    }
 };
 
 class Random {
@@ -264,11 +336,48 @@ struct Request {
     }
 };
 
-struct Pending {
+uint32_t width(const Request& r) {
+    return r.size <= 2 ? 1u << r.size : 0;
+}
+
+bool is_ram(const Request& r) {
+    return width(r) != 0 && ram_span(r.addr, width(r));
+}
+
+bool permitted(const Request& r) {
+    const uint32_t bytes = width(r), lane = r.addr & 3;
+    if (!bytes || (r.addr & (bytes - 1)) || lane + bytes > 4 ||
+        (r.instr && (r.write || r.size != 2))) return false;
+    const uint32_t mask = ((1u << bytes) - 1) << lane;
+    if (r.write ? r.strobe != mask : r.strobe != 0) return false;
+    if (is_ram(r)) return true;
+    if (r.instr) return false;
+    if (r.size == 2 && (r.addr == kv32::MSIP_ADDR ||
+        r.addr == kv32::MTIMECMP_ADDR || uint64_t(r.addr) == uint64_t(kv32::MTIMECMP_ADDR) + 4 ||
+        r.addr == kv32::MTIME_ADDR || uint64_t(r.addr) == uint64_t(kv32::MTIME_ADDR) + 4)) return true;
+    if (r.addr == kv32::UART_TX_ADDR) return r.write && (r.size == 0 || r.size == 2);
+    return r.addr == kv32::UART_STATUS_ADDR && !r.write && r.size == 2;
+}
+
+struct Response {
+    uint32_t data;
+    bool error;
+    bool operator==(const Response& b) const {
+        return data == b.data && error == b.error;
+    }
+};
+
+struct PendingRAM {
     Request request;
     uint64_t accepted_cycle, delay;
     uint32_t data = 0;
     bool error = false;
+};
+
+struct MonPending {
+    Request request;
+    uint64_t accepted_cycle;
+    bool ram;
 };
 
 struct Effect {
@@ -282,12 +391,16 @@ class Simulator {
     std::FILE* trace_;
     std::vector<uint8_t> ram_;
     Random random_;
+    UartDecoder uart_;
     Vkv32_sim_top top_;
-    std::optional<Request> held_;
-    std::optional<Pending> pending_;
+    std::optional<Request> ram_held_, mon_held_;
+    std::optional<Response> ram_rsp_held_, mon_rsp_held_;
+    std::optional<PendingRAM> pending_RAM_;
+    std::optional<MonPending> mon_pending_;
     std::optional<Effect> effect_;
     uint64_t request_delay_ = 0, order_ = 0, epoch_start_cycle_ = 0;
-    bool reset_pending_ = false, fetched_ = false;
+    uint64_t fetch_accept_cycle_ = 0, mem_accept_cycle_ = 0, mem_complete_cycle_ = 0;
+    bool reset_pending_ = false, fetched_ = false, response_error_ = false;
     uint32_t fetched_pc_ = 0, fetched_insn_ = 0;
 
     void evaluate() {
@@ -300,6 +413,7 @@ class Simulator {
         top_.clk = 1;
         ++c_.cycles;
         evaluate();
+        uart_.sample(bool(top_.uart_tx), bool(top_.rst), c_.cycles);
     }
 
     void falling() {
@@ -307,19 +421,28 @@ class Simulator {
         top_.clk = 0;
     }
 
-    Request request() const {
+    Request ram_request() const {
         return {uint32_t(top_.req_addr), uint32_t(top_.req_wdata), uint8_t(top_.req_wstrb),
                 uint8_t(top_.req_size), bool(top_.req_write), bool(top_.req_instr)};
     }
 
-    Pending accept(const Request& r) {
-        Pending p{r, c_.cycles + 1, random_.delay(o_.rsp_stall), 0, false};
-        const uint32_t width = r.size <= 2 ? 1u << r.size : 0;
+    Request mon_request() const {
+        return {uint32_t(top_.mon_req_addr), uint32_t(top_.mon_req_wdata), uint8_t(top_.mon_req_wstrb),
+                uint8_t(top_.mon_req_size), bool(top_.mon_req_write), bool(top_.mon_req_instr)};
+    }
+
+    Response ram_response() const {
+        return {uint32_t(top_.rsp_rdata), bool(top_.rsp_error)};
+    }
+
+    Response mon_response() const {
+        return {uint32_t(top_.mon_rsp_rdata), bool(top_.mon_rsp_error)};
+    }
+
+    PendingRAM accept(const Request& r) {
+        require(is_ram(r), "non-RAM request reached external RAM port");
+        PendingRAM p{r, c_.cycles, random_.delay(o_.rsp_stall), 0, !permitted(r)};
         const uint32_t lane = r.addr & 3;
-        const uint32_t mask = width ? ((1u << width) - 1) << lane : 0;
-        p.error = !width || (r.addr & (width - 1)) != 0 || lane + width > 4 ||
-            !ram_span(r.addr, width) || (r.instr && (r.write || r.size != 2)) ||
-            (r.write ? r.strobe != mask : r.strobe != 0);
         const std::string kind = r.instr ? "fetch" : r.write ? "store" : "load";
         if (o_.fault == kind && (!o_.fault_addr || *o_.fault_addr == r.addr)) {
             p.error = true;
@@ -327,44 +450,80 @@ class Simulator {
         }
         if (!p.error && !r.write) {
             const size_t offset = size_t(uint64_t(r.addr) - kv32::RAM_BASE);
-            for (uint32_t i = 0; i < width; ++i)
+            for (uint32_t i = 0; i < width(r); ++i)
                 p.data |= uint32_t(ram_[offset + i]) << (8 * (lane + i));
         }
+        return p;
+    }
+
+    void monitor_accept(const Request& r) {
+        require(!mon_pending_ && !effect_ && !mem_complete_cycle_,
+                "new request before outstanding instruction completed");
+        require(permitted(r), "misaligned or PMA-denied request escaped core preflight");
+        if (r.instr) {
+            require(!fetched_ && !fetch_accept_cycle_, "fetch before previous instruction event");
+            fetch_accept_cycle_ = c_.cycles;
+        } else {
+            require(fetched_ && !mem_accept_cycle_, "data request without a unique fetched instruction");
+            mem_accept_cycle_ = c_.cycles;
+        }
+        mon_pending_ = MonPending{r, c_.cycles, is_ram(r)};
         ++c_.accepted_requests;
         c_.outstanding_requests = 1;
         if (o_.reset_after_request && c_.resets == 0 &&
             c_.accepted_requests == *o_.reset_after_request) reset_pending_ = true;
-        return p;
     }
 
-    void complete() {
-        require(pending_.has_value(), "response without outstanding request");
-        const Pending p = *pending_;
-        require(c_.cycles + 1 > p.accepted_cycle, "zero-clock response latency");
+    void complete(const Response& response) {
+        require(mon_pending_.has_value(), "response without outstanding core request");
+        const MonPending p = *mon_pending_;
+        const auto& r = p.request;
+        require(c_.cycles > p.accepted_cycle, "zero-clock response latency");
+        require(p.ram == pending_RAM_.has_value(), "RAM/global outstanding mismatch");
+        if (p.ram) {
+            const auto& ram = *pending_RAM_;
+            require(ram.request == r && ram.accepted_cycle == p.accepted_cycle &&
+                    response == Response{ram.data, ram.error}, "RAM response differs from core response");
+        }
+        require((!r.write && !response.error) || response.data == 0,
+                "write/error response has nonzero data");
         ++c_.completed_responses;
-        if (p.error) ++c_.error_responses;
-        else if (p.request.instr) {
-            require(!fetched_, "instruction fetch before previous instruction event");
+        if (!r.instr) {
+            require(fetched_ && !effect_ && mem_accept_cycle_ == p.accepted_cycle && !mem_complete_cycle_,
+                    "data completion without a unique fetched instruction");
+            mem_complete_cycle_ = c_.cycles;
+        }
+        if (response.error) {
+            response_error_ = true;
+            ++c_.error_responses;
+        } else if (r.instr) {
+            require(!fetched_ && fetch_accept_cycle_ == p.accepted_cycle,
+                    "instruction completion without its accepted fetch");
             fetched_ = true;
-            fetched_pc_ = p.request.addr;
-            fetched_insn_ = p.data;
+            fetched_pc_ = r.addr;
+            fetched_insn_ = response.data;
         } else {
-            require(fetched_ && !effect_, "data completion without a unique fetched instruction");
-            const auto& r = p.request;
             uint32_t tohost = 0;
             if (r.write) {
-                const uint32_t base = r.addr & ~3u;
-                const size_t offset = size_t(uint64_t(base) - kv32::RAM_BASE);
-                for (unsigned lane = 0; lane < 4; ++lane) {
-                    if (r.strobe & (1u << lane)) ram_[offset + lane] = uint8_t(r.data >> (lane * 8));
-                }
                 ++c_.successful_stores;
-                c_.tohost_value = word(ram_, kv32::TEST_TOHOST);
-                if (base == kv32::TEST_TOHOST) tohost = c_.tohost_value;
+                if (p.ram) {
+                    const uint32_t base = r.addr & ~3u;
+                    const size_t offset = size_t(uint64_t(base) - kv32::RAM_BASE);
+                    for (unsigned lane = 0; lane < 4; ++lane) {
+                        if (r.strobe & (1u << lane)) ram_[offset + lane] = uint8_t(r.data >> (lane * 8));
+                    }
+                    c_.tohost_value = word(ram_, kv32::TEST_TOHOST);
+                    if (base == kv32::TEST_TOHOST) tohost = c_.tohost_value;
+                } else if (r.addr == kv32::UART_TX_ADDR) {
+                    const uint8_t byte = uint8_t(r.data);
+                    c_.uart_tx_bytes.push_back(byte);
+                    c_.uart_writes.push_back({byte, c_.cycles});
+                }
             }
-            effect_ = Effect{r, p.data, fetched_pc_, tohost};
+            effect_ = Effect{r, response.data, fetched_pc_, tohost};
         }
-        pending_.reset();
+        pending_RAM_.reset();
+        mon_pending_.reset();
         c_.outstanding_requests = 0;
     }
 
@@ -372,7 +531,10 @@ class Simulator {
         if (!trace_) return;
         std::ostringstream out;
         out << "{\"cycle\":" << c_.cycles << ",\"epoch\":" << c_.resets
-            << ",\"epoch_start_cycle\":" << epoch_start_cycle_;
+            << ",\"epoch_start_cycle\":" << epoch_start_cycle_
+            << ",\"fetch_accept_cycle\":" << fetch_accept_cycle_
+            << ",\"mem_accept_cycle\":" << mem_accept_cycle_
+            << ",\"mem_complete_cycle\":" << mem_complete_cycle_;
 #define KV32_FIELD(name) out << ",\"" #name "\":" << uint64_t(top_.name)
         KV32_FIELD(event_valid);
         KV32_FIELD(event_kind);
@@ -418,10 +580,26 @@ class Simulator {
         save_event();
         require(top_.event_order == order_++, "event_order is not contiguous in reset epoch");
         require(top_.event_kind <= 2, "invalid event_kind");
-        require(!pending_, "architectural event while request outstanding");
+        require(!mon_pending_ && !pending_RAM_, "architectural event while request outstanding");
+        require(!response_error_ || top_.event_kind == 1, "bus error did not produce a synchronous exception");
         if (top_.event_kind == 0) ++c_.retirements;
         else if (top_.event_kind == 1) ++c_.exceptions;
-        else ++c_.interrupts;
+        else {
+            require(!top_.event_insn_valid && !top_.event_insn && !fetched_ && !effect_ &&
+                    !fetch_accept_cycle_ && !mem_accept_cycle_ && !mem_complete_cycle_,
+                    "interrupt consumed an unretired instruction or bus effect");
+            require(!top_.event_mem_valid && !top_.event_mem_kind && !top_.event_mem_addr &&
+                    !top_.event_mem_rmask && !top_.event_mem_wmask &&
+                    !top_.event_mem_rdata && !top_.event_mem_wdata,
+                    "interrupt contains memory fields");
+            ++c_.interrupts;
+        }
+        require(!mem_accept_cycle_ || (mem_complete_cycle_ > mem_accept_cycle_ &&
+                mem_complete_cycle_ < c_.cycles), "data event has invalid handshake timing");
+        if (top_.event_kind != 0)
+            require(!top_.event_csr_valid && !top_.event_csr_addr && !top_.event_csr_read &&
+                    !top_.event_csr_write && !top_.event_csr_rdata && !top_.event_csr_wdata,
+                    "trap contains an explicit CSR effect");
         if (top_.event_insn_valid) {
             require(fetched_ && top_.event_pc_before == fetched_pc_ && top_.event_insn == fetched_insn_,
                     "event does not match completed instruction fetch");
@@ -446,9 +624,12 @@ class Simulator {
             }
             if (e.tohost != 0) outcome = e.tohost == 1 ? "pass" : "fail";
             effect_.reset();
-        } else require(top_.event_mem_rmask == 0 && top_.event_mem_wmask == 0,
+        } else require(top_.event_mem_rmask == 0 && top_.event_mem_wmask == 0 &&
+                       top_.event_mem_rdata == 0 && top_.event_mem_wdata == 0,
                        "trace reports memory effects without successful data response");
-        fetched_ = false;
+        fetched_ = response_error_ = false;
+        fetched_pc_ = fetched_insn_ = 0;
+        fetch_accept_cycle_ = mem_accept_cycle_ = mem_complete_cycle_ = 0;
         if (!outcome.empty() && o_.reset_after_request)
             require(c_.resets == 1, "program ended before requested midflight reset");
         return outcome;
@@ -457,16 +638,23 @@ class Simulator {
     bool reset(bool runtime) {
         if (runtime) {
             ++c_.resets;
-            if (pending_) ++c_.cancelled_requests;
+            if (mon_pending_) ++c_.cancelled_requests;
         }
-        pending_.reset();
-        held_.reset();
+        pending_RAM_.reset();
+        mon_pending_.reset();
+        ram_held_.reset();
+        mon_held_.reset();
+        ram_rsp_held_.reset();
+        mon_rsp_held_.reset();
         effect_.reset();
-        fetched_ = false;
-        order_ = 0;
+        fetched_ = response_error_ = false;
+        fetched_pc_ = fetched_insn_ = 0;
+        fetch_accept_cycle_ = mem_accept_cycle_ = mem_complete_cycle_ = 0;
+        request_delay_ = order_ = 0;
         c_.outstanding_requests = 0;
         reset_pending_ = false;
         top_.rst = 1;
+        top_.irq_meip = 0;
         top_.req_ready = 0;
         top_.rsp_valid = 0;
         top_.rsp_rdata = 0;
@@ -476,7 +664,8 @@ class Simulator {
             falling();
             evaluate();
             rising();
-            require(!top_.req_valid && !top_.event_valid, "request/event asserted during reset");
+            require(!top_.req_valid && !top_.mon_req_valid && !top_.mon_rsp_valid && !top_.event_valid,
+                    "request/response/event asserted during reset");
         }
         // 仿真时钟元数据，供软件模型独立推导计数器；不读取 RTL 计数器。
         epoch_start_cycle_ = c_.cycles;
@@ -485,7 +674,8 @@ class Simulator {
 
 public:
     Simulator(const Options& o, Counters& c, std::FILE* trace, std::vector<uint8_t> ram)
-        : o_(o), c_(c), trace_(trace), ram_(std::move(ram)), random_(o.seed) {
+        : o_(o), c_(c), trace_(trace), ram_(std::move(ram)), random_(o.seed), uart_(c) {
+        top_.irq_meip = 0;
         c_.tohost_value = word(ram_, kv32::TEST_TOHOST);
     }
     ~Simulator() { top_.final(); }
@@ -499,40 +689,89 @@ public:
             }
             falling();
             top_.rst = 0;
+            const uint64_t edge = c_.cycles + 1;
+            top_.irq_meip = o_.irq_start && *o_.irq_start <= edge && edge < *o_.irq_end;
             top_.req_ready = 0;
-            top_.rsp_valid = pending_ && pending_->delay == 0;
-            top_.rsp_rdata = top_.rsp_valid ? pending_->data : 0;
-            top_.rsp_error = top_.rsp_valid && pending_->error;
+            top_.rsp_valid = pending_RAM_ && pending_RAM_->delay == 0;
+            top_.rsp_rdata = top_.rsp_valid ? pending_RAM_->data : 0;
+            top_.rsp_error = top_.rsp_valid && pending_RAM_->error;
             evaluate();
-            if (held_) require(top_.req_valid && request() == *held_, "request changed under backpressure");
-            require(!pending_ || !top_.req_valid, "request replay/new request while outstanding");
-            require(!effect_ || !top_.req_valid, "new request before completed data instruction retires");
-            if (top_.req_valid && !held_) {
-                held_ = request();
+            if (ram_held_) require(top_.req_valid && ram_request() == *ram_held_,
+                                   "RAM request changed under backpressure");
+            if (mon_held_) require(top_.mon_req_valid && mon_request() == *mon_held_,
+                                   "core request changed under backpressure");
+            if (top_.req_valid && !ram_held_) {
+                ram_held_ = ram_request();
                 request_delay_ = random_.delay(o_.req_stall);
             }
-            if (held_ && !pending_) top_.req_ready = request_delay_ == 0;
+            if (top_.mon_req_valid && !mon_held_) mon_held_ = mon_request();
+            if (ram_held_ && !pending_RAM_) top_.req_ready = request_delay_ == 0;
             evaluate();
-            if (held_) require(top_.req_valid && request() == *held_, "request depends on ready");
-            require(bool(top_.rsp_ready) == pending_.has_value(), "rsp_ready must track response-wait state");
-            const bool req_fire = top_.req_valid && top_.req_ready;
-            const bool rsp_fire = top_.rsp_valid && top_.rsp_ready;
-            require(!(req_fire && rsp_fire), "request and response on same edge");
-            const bool req_wait = top_.req_valid && !top_.req_ready;
-            const bool rsp_wait = pending_.has_value() && !rsp_fire;
-            if (req_wait) { ++c_.req_stall_cycles; if (request_delay_) --request_delay_; }
-            if (rsp_wait) { ++c_.rsp_stall_cycles; if (pending_->delay) --pending_->delay; }
+            if (ram_held_) require(top_.req_valid && ram_request() == *ram_held_,
+                                   "RAM request depends on ready");
+            if (mon_held_) require(top_.mon_req_valid && mon_request() == *mon_held_,
+                                   "core request depends on ready");
+            require(!mon_pending_ || (!top_.mon_req_valid && !top_.req_valid),
+                    "request replay/new request while globally outstanding");
+            require((!effect_ && !mem_complete_cycle_) || !top_.mon_req_valid,
+                    "new request before completed data instruction event");
+            if (top_.mon_req_valid)
+                require(permitted(mon_request()), "misaligned or PMA-denied request escaped preflight");
+            require(bool(top_.req_valid) == (top_.mon_req_valid && is_ram(mon_request())),
+                    "RAM request is missing or unrelated to the core RAM request");
+            if (top_.req_valid) require(ram_request() == mon_request(), "RAM/core request payload mismatch");
+            require(pending_RAM_.has_value() == (mon_pending_ && mon_pending_->ram),
+                    "RAM/global pending queues disagree");
+            require(bool(top_.mon_rsp_ready) == mon_pending_.has_value(),
+                    "core rsp_ready must track response-wait state");
+            require(bool(top_.rsp_ready) == pending_RAM_.has_value(),
+                    "RAM rsp_ready must track RAM response-wait state");
+            require(!top_.mon_rsp_valid || mon_pending_, "unsolicited core response");
+            if (mon_rsp_held_) require(top_.mon_rsp_valid && mon_response() == *mon_rsp_held_,
+                                       "core response changed under backpressure");
+            if (ram_rsp_held_) require(top_.rsp_valid && ram_response() == *ram_rsp_held_,
+                                       "RAM response changed under backpressure");
+            if (pending_RAM_)
+                require(bool(top_.mon_rsp_valid) == bool(top_.rsp_valid) &&
+                        (!top_.rsp_valid || mon_response() == ram_response()),
+                        "RAM response is not forwarded unchanged to core");
+            const bool mon_req_fire = top_.mon_req_valid && top_.mon_req_ready;
+            const bool mon_rsp_fire = top_.mon_rsp_valid && top_.mon_rsp_ready;
+            const bool ram_req_fire = top_.req_valid && top_.req_ready;
+            const bool ram_rsp_fire = top_.rsp_valid && top_.rsp_ready;
+            require(ram_req_fire == (mon_req_fire && is_ram(mon_request())),
+                    "RAM/core request handshakes are not one-to-one");
+            require(ram_rsp_fire == (mon_rsp_fire && mon_pending_ && mon_pending_->ram),
+                    "RAM/core response handshakes are not one-to-one");
+            require(!(mon_req_fire && mon_rsp_fire), "request and response on same edge");
+            const bool req_wait = top_.mon_req_valid && !top_.mon_req_ready;
+            const bool rsp_wait = mon_pending_.has_value() && !mon_rsp_fire;
+            if (req_wait) ++c_.req_stall_cycles;
+            if (rsp_wait) ++c_.rsp_stall_cycles;
             if (req_wait || rsp_wait) ++c_.stallcycles;
-            if (rsp_fire) complete();
-            if (req_fire) {
-                require(!pending_ && held_, "invalid request handshake");
-                pending_ = accept(*held_);
-                held_.reset();
-            }
+            if (top_.req_valid && !top_.req_ready && request_delay_) --request_delay_;
+            if (pending_RAM_ && !ram_rsp_fire && pending_RAM_->delay) --pending_RAM_->delay;
+            mon_rsp_held_ = top_.mon_rsp_valid && !top_.mon_rsp_ready ?
+                std::optional<Response>(mon_response()) : std::nullopt;
+            ram_rsp_held_ = top_.rsp_valid && !top_.rsp_ready ?
+                std::optional<Response>(ram_response()) : std::nullopt;
+            const Request accepted = mon_request();
+            const Response response = mon_response();
             rising();
+            if (mon_rsp_fire) complete(response);
+            if (mon_req_fire) {
+                monitor_accept(accepted);
+                mon_held_.reset();
+            }
+            if (ram_req_fire) {
+                require(!pending_RAM_ && ram_held_, "invalid RAM request handshake");
+                pending_RAM_ = accept(accepted);
+                ram_held_.reset();
+            }
             const auto outcome = event();
-            require(c_.accepted_requests == c_.completed_responses + c_.cancelled_requests +
-                    c_.outstanding_requests, "bus accounting mismatch");
+            require(c_.outstanding_requests == uint64_t(mon_pending_.has_value()) &&
+                    c_.accepted_requests == c_.completed_responses + c_.cancelled_requests +
+                    c_.outstanding_requests, "global bus accounting mismatch");
             if (!outcome.empty()) return outcome;
         }
         return "timeout";
@@ -551,7 +790,10 @@ std::string summary(const Options& o, const Counters& c, const std::string& outc
         << (o.fault.empty() ? "null" : quote(o.fault)) << ",\"fault_addr\":"
         << (o.fault_addr ? std::to_string(*o.fault_addr) : "null")
         << ",\"reset_after_request\":"
-        << (o.reset_after_request ? std::to_string(*o.reset_after_request) : "null");
+        << (o.reset_after_request ? std::to_string(*o.reset_after_request) : "null")
+        << ",\"irq_start\":" << (o.irq_start ? std::to_string(*o.irq_start) : "null")
+        << ",\"irq_end\":" << (o.irq_end ? std::to_string(*o.irq_end) : "null")
+        << ",\"uart_div\":" << kv32::UART_DIV;
 #define KV32_COUNT(name) out << ",\"" #name "\":" << c.name
     KV32_COUNT(cycles);
     KV32_COUNT(retirements);
@@ -569,8 +811,28 @@ std::string summary(const Options& o, const Counters& c, const std::string& outc
     KV32_COUNT(stallcycles);
     KV32_COUNT(outstanding_requests);
     KV32_COUNT(tohost_value);
+    KV32_COUNT(uart_completed_frames);
+    KV32_COUNT(uart_frame_errors);
+    KV32_COUNT(uart_aborted_frames);
 #undef KV32_COUNT
-    out << '}';
+    out << ",\"uart_pending\":" << (c.uart_pending ? "true" : "false");
+    const auto bytes = [&](const char* name, const std::vector<uint8_t>& values) {
+        out << ",\"" << name << "\":[";
+        for (size_t i = 0; i < values.size(); ++i) {
+            if (i) out << ',';
+            out << unsigned(values[i]);
+        }
+        out << ']';
+    };
+    bytes("uart_tx_bytes", c.uart_tx_bytes);
+    bytes("uart_decoded_bytes", c.uart_decoded_bytes);
+    out << ",\"uart_writes\":[";
+    for (size_t i = 0; i < c.uart_writes.size(); ++i) {
+        if (i) out << ',';
+        out << "{\"byte\":" << unsigned(c.uart_writes[i].byte)
+            << ",\"complete_cycle\":" << c.uart_writes[i].complete_cycle << '}';
+    }
+    out << "]}";
     return out.str();
 }
 
@@ -580,14 +842,17 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::string(argv[1]) == "--help") {
         std::cout << "Usage: kv32_sim --elf PATH [--seed N] [--max-cycles N] [--req-stall N] "
                      "[--rsp-stall N] [--trace PATH] [--summary PATH] [--fault fetch|load|store] "
-                     "[--fault-addr N] [--reset-after-request N]\n"
-                     "Integers: unsigned decimal or 0x hexadecimal. Defaults: seed=1, max-cycles=1000000, "
-                     "stalls=0. Stall limits select 0..N extra clocks per transaction using SplitMix64.\n"
-                     "TEST_TOHOST is the generated fixed RAM address, not an ELF symbol: 1=PASS, "
-                     "other nonzero=FAIL, checked after the successful store retires.\n"
+                      "[--fault-addr N] [--reset-after-request N] [--irq-start N --irq-end N]\n"
+                      "Integers: unsigned decimal or 0x hexadecimal. Defaults: seed=1, max-cycles=1000000, "
+                      "stalls=0. RAM stall limits select 0..N extra clocks per transaction using SplitMix64.\n"
+                      "TEST_TOHOST is the generated fixed RAM address, not an ELF symbol: 1=PASS, "
+                      "other nonzero=FAIL, checked after the successful store retires.\n"
                       "ELF inputs are limited to 16 MiB. Output files must not already exist.\n"
-                      "A fault without an address affects every request of that kind. Reset cancels "
-                     "the Nth accepted request once before response; RAM survives.\n";
+                      "--fault 仅向 RAM 注入错误；--fault-addr 可为任意地址过滤器，非 RAM 地址不会命中；省略地址影响全部同类 RAM 请求。\n"
+                      "--reset-after-request 按 MON 全总线接受总数计数，在第 N 个请求响应前复位一次；"
+                      "取消 RAM/MMIO 请求，保留 RAM，清平台硬件与未完成解码帧。\n"
+                      "--irq-start/--irq-end 必须配套且 0<start<end；按全局上升沿 E 在 [start,end) 驱动 MEIP，"
+                      "复位沿强制为 0，陷阱不隐式清除电平。\n";
         return 0;
     }
     Options options;

@@ -1,6 +1,7 @@
-// Flat Verilator boundary; RAM, stalls, and fault injection live in main.cpp.
+// 仿真平面接口：RAM 由 C++ 驱动，MMIO 与 UART 在 RTL 内执行。
 module kv32_sim_top (
-  input logic clk, rst,
+  input logic clk, rst, irq_meip,
+  output logic uart_tx,
   output logic req_valid,
   input logic req_ready,
   output logic [31:0] req_addr, req_wdata,
@@ -11,6 +12,14 @@ module kv32_sim_top (
   output logic rsp_ready,
   input logic [31:0] rsp_rdata,
   input logic rsp_error,
+  output logic mon_req_valid, mon_req_ready,
+  output logic [31:0] mon_req_addr, mon_req_wdata,
+  output logic [3:0] mon_req_wstrb,
+  output logic [1:0] mon_req_size,
+  output logic mon_req_write, mon_req_instr,
+  output logic mon_rsp_valid, mon_rsp_ready,
+  output logic [31:0] mon_rsp_rdata,
+  output logic mon_rsp_error,
   output logic event_valid,
   output logic [1:0] event_kind,
   output logic [63:0] event_order,
@@ -35,18 +44,26 @@ module kv32_sim_top (
   output logic [31:0] event_mstatus, event_mepc, event_mcause, event_mtval
 );
   import kv32_pkg::*;
-  mem_req_t req;
-  mem_rsp_t rsp;
-  pma_req_t pma;
-  logic pma_valid, pma_allow;
+  mem_req_t req, mon_req;
+  mem_rsp_t rsp, mon_rsp;
   trace_t trace;
 
   assign {req_addr, req_wdata, req_wstrb, req_size, req_write, req_instr}
        = {req.addr, req.wdata, req.wstrb, req.size, req.write, req.instr};
   assign rsp = '{rdata: rsp_rdata, error: rsp_error};
+  assign {mon_req_addr, mon_req_wdata, mon_req_wstrb, mon_req_size, mon_req_write, mon_req_instr}
+       = {mon_req.addr, mon_req.wdata, mon_req.wstrb, mon_req.size, mon_req.write, mon_req.instr};
+  assign mon_rsp_rdata = mon_rsp.rdata;
+  assign mon_rsp_error = mon_rsp.error;
 
-  kv32_core core (.*);
-  kv32_pma pma_check (.valid(pma_valid), .query(pma), .allow(pma_allow));
+  kv32_platform platform (
+    .clk, .rst, .irq_meip, .uart_tx,
+    .ram_req_valid(req_valid), .ram_req_ready(req_ready), .ram_req(req),
+    .ram_rsp_valid(rsp_valid), .ram_rsp_ready(rsp_ready), .ram_rsp(rsp),
+    .mon_req_valid, .mon_req_ready, .mon_req,
+    .mon_rsp_valid, .mon_rsp_ready, .mon_rsp,
+    .event_valid, .trace
+  );
 
   assign event_kind = trace.kind;
   assign event_order = trace.order;

@@ -1,0 +1,81 @@
+{
+  "stage": "checkpoint-d-machine-interrupts-mmio-uart",
+  "git": {
+    "branch": "main",
+    "baseline_commit": "d1e52cb",
+    "baseline_subject": "feat: 实现 Zicsr、机器模式 CSR、计数器与 MRET",
+    "sequence": "先提交并核对已验证的 CSR 阶段代码，再实现本阶段平台",
+    "continuation_status": "本阶段平台改动已通过本地集成回归和直接外设测试，尚未提交；本次重试未修改 RTL 或测试逻辑"
+  },
+  "implementation_status": "代码已实现，静态检查、构建、本地 RTL 集成回归及直接外设测试均通过；外部架构验证、综合和板级验证仍未完成",
+  "implemented_code": [
+    "机器外部、软件、定时器中断的 live mip、使能判定及 MEI > MSI > MTI 优先级",
+    "指令边界中断入口、resume PC 保存、MRET/CSR 修改后的立即重评估",
+    "等待中的访存不被中断；成功存储先退休，同步错误优先进入异常",
+    "64 位 mtime/mtimecmp 与半寄存器读写，mtime 写入覆盖当边沿递增",
+    "msip 位 0 读写、精确 MMIO 地址/宽度/权限检查",
+    "无 FIFO 的 8N1 UART，支持 TXDATA 的 SB/SW、STATUS 读取及发送忙背压",
+    "kv32_platform 将核心、PMA、本地 MMIO 和外部 RAM 接口连接成单未完成事务平台",
+    "核心总线监视器、外部中断时序刺激、独立 UART 引脚解码",
+    "中断、MMIO 和 UART 的 Python 时序参考模型与直接 RTL 外设测试台"
+  ],
+  "verification": {
+    "rtl_lint": "通过：Verilator --lint-only --assert -Wall",
+    "integrated_simulator_build": "通过；修复故障地址过滤兼容性后重新构建通过",
+    "direct_peripheral_test_build": "通过",
+    "python_model_fixture_selftest": "通过",
+    "selftest_fixture_inventory_count": 1115,
+    "selftest_dynamic_fixtures_deferred": 145,
+    "baseline_inventory": "原 967 个用例名称及 3 个覆盖门槛保留，已在本次平台集成回归中运行并通过",
+    "rtl_regression": {
+      "status": "passed",
+      "executed": true,
+      "passed": 1125,
+      "failed": 0,
+      "exit_status": 0,
+      "rv32i_mnemonics_observed": 40,
+      "zicsr_mret_mnemonics_observed": 7,
+      "machine_interrupt_causes_observed": ["0x80000003", "0x80000007", "0x8000000B"],
+      "platform_coverage_missing": [],
+      "previous_execution_blocker": "前次 macOS 执行策略拒绝启动；本次在正常工作区执行中已能启动并完成测试，未修改安全设置，未移除安全标记",
+      "source_integrity": "运行前核对所有源码与上次交付归档哈希一致；本次仅更新验证报告"
+    },
+    "direct_peripheral_test": {
+      "status": "passed",
+      "cycles": 11733,
+      "requests": 2007,
+      "responses": 2002,
+      "complete_uart_frames": 4,
+      "uart_clocks_per_bit": 87
+    },
+    "uart_waveform": "已通过集成回归中的独立引脚解码比对，以及直接外设测试的四个完整 8N1 帧逐拍校验",
+    "selftest_limit": "1115/145 是先前仅模型自检的清单及待时序场景统计，不等于本次 RTL 回归总数；本次实际 RTL 检查为1125项。定向/随机测试仍不等于穷尽证明或外部架构合规认证",
+    "synthesis": "此前 Yosys SystemVerilog import 支持/Slang 插件缺失的阻塞未处理；本轮未重新综合",
+    "external_reference": "Sail/ACT4 尚未接入",
+    "fpga": "未执行"
+  },
+  "review_fix": "恢复 --fault-addr 的任意 uint32 地址过滤语义，仍只对 RAM 请求注错，非 RAM 地址不会命中；未删除不命中或 MMIO 隔离测试",
+  "completed_check_commands": [
+    "make lint build（此前静态检查，源码保持一致）",
+    "python3 tests/run_tests.py --self-test（此前模型自检）",
+    "make build BUILD_DIR=<构建目录>（本次）",
+    "python3 tests/run_tests.py --sim <构建目录>/obj/kv32_sim --build-dir <构建目录>（本次）",
+    "make peripheral-test BUILD_DIR=<构建目录>（本次）",
+    "git diff --check"
+  ],
+  "pending_validation_commands": [],
+  "remaining": [
+    "补充 UART 发送中复位的核心集成用例及跨 epoch 字节统计覆盖",
+    "解决综合前端阻塞并取得实际综合报告",
+    "接入并固定 Sail/ACT4 版本及平台配置",
+    "实现 LR/SC、全部 AMO、保留失效和原子性验证",
+    "实现可综合 RAM/FPGA 包装、编译器固件启动和板级验证"
+  ],
+  "stage_specific_behavior": {
+    "misa": "0x40000100，仅声明 I；A 扩展仍未实现",
+    "ram": "仍由 C++ 仿真模型提供，MMIO/中断/UART 已移入 RTL",
+    "external_irq": "同步电平输入，板级时钟域同步由未来板级包装负责",
+    "peripheral_map": "遵循设计规格，所有地址与 UART_DIV 由 config/platform.json 同源生成"
+  },
+  "acceptance_status": "本地静态、模型和 RTL 动态验证通过；综合、外部架构验证及 FPGA 验证仍待完成"
+}

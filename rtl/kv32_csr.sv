@@ -1,6 +1,9 @@
 module kv32_csr (
   input  logic clk,
   input  logic rst,
+  input  logic irq_msip,
+  input  logic irq_mtip,
+  input  logic irq_meip,
   input  logic csr_valid,
   input  logic [11:0] csr_addr,
   input  logic csr_write,
@@ -16,6 +19,8 @@ module kv32_csr (
   output logic [31:0] csr_wvalue,
   output logic [31:0] mtvec,
   output logic [31:0] mepc,
+  output logic irq_eligible,
+  output logic [31:0] irq_cause,
   output logic [31:0] post_mstatus,
   output logic [31:0] post_mepc,
   output logic [31:0] post_mcause,
@@ -33,6 +38,7 @@ module kv32_csr (
   logic [31:0] mtval_q, mtval_d;
   logic [63:0] mcycle_q, mcycle_d;
   logic [63:0] minstret_q, minstret_d;
+  logic [31:0] mip_live, irq_pending;
   logic csr_exists, csr_commit;
 
   assign csr_legal = csr_valid && csr_exists
@@ -44,6 +50,21 @@ module kv32_csr (
   assign post_mepc = mepc_d;
   assign post_mcause = mcause_d;
   assign post_mtval = mtval_d;
+
+  // 待决位直接反映同步电平；CSR 写入与陷阱入口都不会清除中断源。
+  assign mip_live = {20'b0, irq_meip, 3'b0, irq_mtip, 3'b0, irq_msip, 3'b0};
+  assign irq_pending = mie_q & mip_live & 32'h00000888;
+  // 提交后的寄存状态直接用于下一指令边界，无需额外延迟或旁路。
+  assign irq_eligible = mstatus_q[3] && (irq_pending != 32'b0);
+
+  always_comb begin
+    irq_cause = 32'b0;
+    if (irq_eligible) begin
+      if (irq_pending[11]) irq_cause = 32'h8000000b;
+      else if (irq_pending[3]) irq_cause = 32'h80000003;
+      else if (irq_pending[7]) irq_cause = 32'h80000007;
+    end
+  end
 
   always_comb begin
     csr_exists = 1'b1;
@@ -59,7 +80,7 @@ module kv32_csr (
       12'h341: csr_rdata = mepc_q;
       12'h342: csr_rdata = mcause_q;
       12'h343: csr_rdata = mtval_q;
-      12'h344: csr_rdata = 32'b0;
+      12'h344: csr_rdata = mip_live;
       12'hb00: csr_rdata = mcycle_q[31:0];
       12'hb80: csr_rdata = mcycle_q[63:32];
       12'hb02: csr_rdata = minstret_q[31:0];
@@ -90,6 +111,7 @@ module kv32_csr (
           default: csr_wvalue = csr_wdata[31] ? 32'h80000003 : 32'b0;
         endcase
       end
+      12'h344: csr_wvalue = mip_live;
       default: begin end
     endcase
   end

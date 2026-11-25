@@ -1,4 +1,3 @@
-// Checkpoint A platform: RAM only. MMIO decoding is added at checkpoint D.
 module kv32_pma (
   input  logic valid,
   input  kv32_pkg::pma_req_t query,
@@ -7,7 +6,7 @@ module kv32_pma (
   import kv32_pkg::*;
   logic [32:0] address_end, ram_end;
   logic [32:0] width_bytes;
-  logic size_valid, kind_valid, aligned;
+  logic size_valid, kind_valid, aligned, ram_allow, mmio_allow;
 
   always_comb begin
     width_bytes = 33'd1 << query.size;
@@ -23,7 +22,20 @@ module kv32_pma (
     endcase
     address_end = {1'b0, query.addr} + width_bytes;
     ram_end = {1'b0, RAM_BASE} + {1'b0, RAM_BYTES};
-    allow = valid && size_valid && kind_valid && aligned
-         && (query.addr >= RAM_BASE) && (address_end <= ram_end);
+    ram_allow = kind_valid && (query.addr >= RAM_BASE) && (address_end <= ram_end);
+    mmio_allow = 1'b0;
+    case (query.addr)
+      MSIP_ADDR, MTIMECMP_ADDR, MTIMECMP_ADDR + 32'd4,
+      MTIME_ADDR, MTIME_ADDR + 32'd4:
+        mmio_allow = (query.size == 2'd2)
+                  && ((query.kind == PMA_LOAD) || (query.kind == PMA_STORE));
+      UART_TX_ADDR:
+        mmio_allow = (query.kind == PMA_STORE)
+                  && ((query.size == 2'd0) || (query.size == 2'd2));
+      UART_STATUS_ADDR:
+        mmio_allow = (query.kind == PMA_LOAD) && (query.size == 2'd2);
+      default: begin end
+    endcase
+    allow = valid && size_valid && aligned && (ram_allow || mmio_allow);
   end
 endmodule

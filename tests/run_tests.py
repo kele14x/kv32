@@ -53,10 +53,22 @@ CSR_OPS = {"CSRRW": 1, "CSRRS": 2, "CSRRC": 3, "CSRRWI": 5, "CSRRSI": 6, "CSRRCI
 if len(REQUIRED_CSR) != 7 or set(REQUIRED_CSR) != CSR_OPS.keys() | {"MRET"}:
     raise AssertionError("encoding tables must match the independent six-Zicsr-plus-MRET requirement")
 CSR_ZERO = frozenset((*range(0xB03, 0xB20), *range(0xB83, 0xBA0), *range(0x323, 0x340),
-                      0x310, 0x344, *range(0xF11, 0xF16)))
+                      0x310, *range(0xF11, 0xF16)))
 CSR_COUNTERS = {0xB00: (0xB00, 0), 0xB80: (0xB00, 1), 0xB02: (0xB02, 0), 0xB82: (0xB02, 1)}
-CSR_ADDRESSES = frozenset((0x300, 0x301, 0x304, 0x305, 0x320, 0x340, 0x341, 0x342, 0x343)) | CSR_ZERO | CSR_COUNTERS.keys()
-TIMING_KEYS = {"cycle", "epoch", "epoch_start_cycle"}
+CSR_ADDRESSES = frozenset((0x300, 0x301, 0x304, 0x305, 0x320, 0x340, 0x341, 0x342, 0x343, 0x344)) | CSR_ZERO | CSR_COUNTERS.keys()
+BUS_TIMING_KEYS = {"fetch_accept_cycle", "mem_accept_cycle", "mem_complete_cycle"}
+TIMING_KEYS = {"cycle", "epoch", "epoch_start_cycle"} | BUS_TIMING_KEYS
+REQUIRED_IRQ_CAUSES = (0x8000000B, 0x80000003, 0x80000007)
+REQUIRED_PLATFORM_CASES = frozenset("""
+    msip_mask mip_live timer_halves timer_rollover timer_compare timer_inhibit
+    irq_software irq_masked irq_enable_mie irq_enable_mstatus irq_mret_retrap
+    irq_timer irq_external irq_priority irq_ram_wait irq_sync_fault
+    uart_string uart_backpressure uart_irq_wait platform_demo mip_all_sources
+    irq_external_level irq_timer_future mmio_fault_isolation timer_write_carry uart_bad_busy
+""".split())
+BASELINE_CASES = 967
+BASELINE_INVENTORY_SHA256 = "b85523b678927672883ff6c52d59bb55c80bf5d9f1557651a230a0c9db297632"
+MASK64 = (1 << 64) - 1
 BOUNDARIES = (0, 1, 0x7FFFFFFF, 0x80000000, MASK)
 
 
@@ -105,7 +117,94 @@ def validate_timings(timings):
             else:
                 check(epoch == previous["epoch"] + 1 and start > previous["cycle"],
                       "reset epoch/start did not advance past the preceding event")
+        for key in BUS_TIMING_KEYS:
+            value = timing[key]
+            check(value == 0 or start < value <= cycle, f"{key} outside event epoch/span")
+        accept, complete = timing["mem_accept_cycle"], timing["mem_complete_cycle"]
+        check((accept == complete == 0) or 0 < accept < complete <= cycle,
+              "data response must follow its actual request acceptance")
+        if accept:
+            check(0 < timing["fetch_accept_cycle"] < accept, "data request precedes instruction fetch")
         previous = timing
+
+
+class PlatformModel:
+    def __init__(self, cfg, epoch_start=2, irq_start=None, irq_end=None):
+        check((irq_start is None and irq_end is None) or
+              (type(irq_start) is int and type(irq_end) is int and 0 < irq_start < irq_end),
+              "外部IRQ必须成对配置且0 < start < end")
+        self.cfg = cfg
+        self.clock, self.time = epoch_start, 0
+        self.compare, self.msip = MASK64, 0
+        self.irq_start, self.irq_end = irq_start, irq_end
+        self.busy_end = epoch_start
+        self.tx_bytes, self.frames = [], []
+        self.observed = set()
+        self.busy_reads = 0
+        self.backpressure = 0
+
+    def pretime(self, edge):
+        check(type(edge) is int and edge > self.clock, "mtime读取必须提供真实且晚于anchor的edge")
+        return (self.time + edge - self.clock - 1) & MASK64
+
+    def pending(self, edge):
+        timer = self.pretime(edge) >= self.compare
+        external = self.irq_start is not None and self.irq_start <= edge < self.irq_end
+        return (int(external) << 11) | (int(timer) << 7) | (self.msip << 3)
+
+    def register(self, address):
+        cfg = self.cfg
+        return {cfg.msip_addr: "msip", cfg.mtime_addr: "mtime_lo", cfg.mtime_addr + 4: "mtime_hi",
+                cfg.mtimecmp_addr: "mtimecmp_lo", cfg.mtimecmp_addr + 4: "mtimecmp_hi",
+                cfg.uart_tx_addr: "uart_tx", cfg.uart_status_addr: "uart_status"}.get(address)
+
+    def permits(self, kind, address, width):
+        name = self.register(address)
+        if kind not in ("load", "store"):
+            return False
+        if name == "uart_tx":
+            return kind == "store" and width in (1, 4)
+        if name == "uart_status":
+            return kind == "load" and width == 4
+        return name is not None and width == 4
+
+    def transfer(self, kind, address, width, value, timing):
+        require_timing(timing is not None, "访问live MMIO必须提供真实MON接受/完成时序")
+        accept, complete = timing["mem_accept_cycle"], timing["mem_complete_cycle"]
+        check(self.clock < accept < complete <= timing["cycle"], "MMIO请求/完成edge无效")
+        check(self.permits(kind, address, width), "oracle不允许非法MMIO进入总线")
+        name = self.register(address)
+        self.observed.add(name + ("_write" if kind == "store" else "_read"))
+        if kind == "load":
+            if name == "msip":
+                return self.msip
+            if name.startswith("mtimecmp"):
+                return (self.compare >> (32 if name.endswith("hi") else 0)) & MASK
+            if name.startswith("mtime"):
+                return (self.pretime(accept) >> (32 if name.endswith("hi") else 0)) & MASK
+            ready = int(accept > self.busy_end)
+            self.busy_reads += 1 - ready
+            return ready
+        if name == "msip":
+            self.msip = value & 1
+        elif name.startswith("mtime"):
+            shift = 32 if name.endswith("hi") else 0
+            old = self.compare if name.startswith("mtimecmp") else self.pretime(complete)
+            updated = (old & ~(MASK << shift)) | ((value & MASK) << shift)
+            if name.startswith("mtimecmp"):
+                self.compare = updated
+            else:
+                self.time, self.clock = updated, complete
+        else:
+            check(accept > self.busy_end, "UART busy期间错误接受TXDATA")
+            if self.frames and timing["fetch_accept_cycle"] < self.busy_end and accept == self.busy_end + 1:
+                self.backpressure += 1
+            self.busy_end = complete + 10 * self.cfg.uart_div
+            self.tx_bytes.append(value & 255)
+            self.frames.append({"start": complete, "data0": complete + self.cfg.uart_div,
+                                "stop": complete + 9 * self.cfg.uart_div, "end": self.busy_end,
+                                "byte": value & 255})
+        return 0
 
 
 class CSRBank:
@@ -147,12 +246,14 @@ class CSRBank:
         if address in CSR_COUNTERS:
             counter, half = CSR_COUNTERS[address]
             value = self.counters[counter][half]
-            check(value is not None, "live mcycle read/RMW requires bench cycle/epoch_start_cycle; no sampled RTL values allowed")
+            require_timing(value is not None, "live mcycle read/RMW requires bench cycle/epoch_start_cycle; no sampled RTL values allowed")
             self.checks["mcycle_reads" if counter == 0xB00 else "minstret_reads"] += 1
             return value
         return self.values[address]
 
     def write(self, address, candidate):
+        if address == 0x344:
+            return self.values[0x344]
         value = csr_normalize(address, candidate)
         if address in CSR_COUNTERS:
             counter, half = CSR_COUNTERS[address]
@@ -179,6 +280,15 @@ def check(condition, message):
         raise AssertionError(message)
 
 
+class TimingRequired(AssertionError):
+    pass
+
+
+def require_timing(condition, message):
+    if not condition:
+        raise TimingRequired(message)
+
+
 def signed(value, bits):
     value &= (1 << bits) - 1
     return value - (1 << bits) if value & (1 << (bits - 1)) else value
@@ -196,6 +306,12 @@ class Config:
     mtvec_reset: int
     test_tohost: int
     clock_hz: int
+    msip_addr: int
+    mtimecmp_addr: int
+    mtime_addr: int
+    uart_tx_addr: int
+    uart_status_addr: int
+    uart_div: int
 
     @classmethod
     def load(cls):
@@ -206,6 +322,11 @@ class Config:
         check(cfg.test_tohost == cfg.ram_base + 0x1000, "fixtures require TEST_TOHOST at +0x1000")
         check(cfg.ram_bytes >= 0x2000 and cfg.ram_bytes % 4 == 0, "fixture RAM is too small/unaligned")
         check(cfg.ram_base + cfg.ram_bytes <= 1 << 32, "RAM wraps address space")
+        mmio = (cfg.msip_addr, cfg.mtimecmp_addr, cfg.mtimecmp_addr + 4, cfg.mtime_addr,
+                cfg.mtime_addr + 4, cfg.uart_tx_addr, cfg.uart_status_addr)
+        check(len(set(mmio)) == 7 and all(0 <= address <= MASK - 3 and address % 4 == 0 and
+                                       not cfg.contains(address) for address in mmio), "MMIO配置重叠/未对齐/越界")
+        check(cfg.uart_div > 0, "UART_DIV必须为正")
         return cfg
 
     @property
@@ -442,9 +563,11 @@ class Reference:
     counts: dict
     outcome: str
     counter_checks: dict
+    platform_checks: dict
 
 
-def reference(cfg, image, fault=None, fault_addr=None, reset_after=None, event_limit=2000, prefix=False, timings=None):
+def reference(cfg, image, fault=None, fault_addr=None, reset_after=None, event_limit=2000, prefix=False,
+              timings=None, irq_start=None, irq_end=None):
     ram = bytearray(image.ram)
     events = []
     requests = []
@@ -456,20 +579,26 @@ def reference(cfg, image, fault=None, fault_addr=None, reset_after=None, event_l
     pc, order, epoch = cfg.reset_pc, 0, 0
     counter_checks = {key: 0 for key in ("timed_events", "mcycle_reads", "minstret_reads", "counter_writes")}
     bank = CSRBank(cfg, counter_checks)
+    peripheral = PlatformModel(cfg, irq_start=irq_start, irq_end=irq_end)
+    epoch_start = 2
+    irq_boundaries = []
     if timings is not None:
         validate_timings(timings)
 
     def result(outcome):
         if timings is not None:
             check(len(events) == len(timings), "reference event count differs from bench timing count")
-        return Reference(events, requests, counts, outcome, counter_checks)
+        details = {"observed": sorted(peripheral.observed), "tx_bytes": peripheral.tx_bytes,
+                   "frames": peripheral.frames, "busy_reads": peripheral.busy_reads,
+                   "backpressure": peripheral.backpressure, "irq_boundaries": irq_boundaries}
+        return Reference(events, requests, counts, outcome, counter_checks, details)
 
     def read(address):
         return struct.unpack_from("<I", ram, address - cfg.ram_base)[0]
 
     def bus(kind, address, instruction_pc, value=0):
         counts["accepted_requests"] += 1
-        injected = fault == kind and (fault_addr is None or fault_addr == address)
+        injected = cfg.contains(address, 1) and fault == kind and (fault_addr is None or fault_addr == address)
         counts["faulted_requests"] += int(injected)
         cancelled = counts["resets"] == 0 and counts["accepted_requests"] == reset_after
         requests.append({"kind": kind, "addr": address, "pc": instruction_pc, "value": value,
@@ -489,6 +618,9 @@ def reference(cfg, image, fault=None, fault_addr=None, reset_after=None, event_l
         rd_value = None
         tohost_store = False
         prepared = False
+        fetched = data_requested = False
+        timing = timings[len(events)] if timings is not None and len(events) < len(timings) else None
+        boundary = (bank.previous_cycle if bank.previous_cycle is not None else epoch_start) + 1
 
         def prepare_edge():
             nonlocal prepared
@@ -498,8 +630,18 @@ def reference(cfg, image, fault=None, fault_addr=None, reset_after=None, event_l
                 prepared = True
 
         try:
+            if bank.values[0x300] & 8 and bank.values[0x304] & 0x888:
+                require_timing(timings is not None, "启用IRQ的boundary预测必须提供真实bench时间")
+                pending = peripheral.pending(boundary) & bank.values[0x304]
+                cause = next((cause for cause in REQUIRED_IRQ_CAUSES if pending & (1 << (cause & 31))), None)
+                if cause is not None:
+                    check(timing is not None and timing["cycle"] == boundary + 1,
+                          f"漏报/延迟IRQ：boundary={boundary}，预期cause={cause:#x}、event={boundary + 1}")
+                    irq_boundaries.append({"boundary": boundary, "cause": cause, "pc": pc, "pending": pending})
+                    raise Trap(cause, 0)
             if not cfg.contains(pc):
                 raise Trap(1, pc)
+            fetched = True
             if bus("fetch", pc, pc):
                 raise Trap(1, pc)
             insn = read(pc)
@@ -523,6 +665,9 @@ def reference(cfg, image, fault=None, fault_addr=None, reset_after=None, event_l
                 if address not in CSR_ADDRESSES or (address >> 10 == 3 and write_intent):
                     raise Trap(2, 0)
                 prepare_edge()
+                if address == 0x344:
+                    require_timing(timing is not None, "CSR mip访问需要COMMIT preedge真实时间")
+                    bank.values[0x344] = peripheral.pending(timing["cycle"])
                 old = bank.read(address) if read_intent else 0
                 event.update(event_csr_valid=1, event_csr_addr=address, event_csr_read=int(read_intent),
                              event_csr_rdata=old, event_csr_write=int(write_intent))
@@ -572,18 +717,24 @@ def reference(cfg, image, fault=None, fault_addr=None, reset_after=None, event_l
                 event.update(event_mem_valid=1, event_mem_kind=2 if store else 1, event_mem_addr=address)
                 if address % width:
                     raise Trap(6 if store else 4, address)
-                if not cfg.contains(address, width):
+                in_ram = cfg.contains(address, width)
+                kind = "store" if store else "load"
+                if not in_ram and not peripheral.permits(kind, address, width):
                     raise Trap(7 if store else 5, address)
-                if bus("store" if store else "load", address, pc, write_data):
+                data_requested = True
+                if bus(kind, address, pc, write_data):
                     raise Trap(7 if store else 5, address)
                 offset = address - cfg.ram_base
+                raw = 0 if in_ram else peripheral.transfer(kind, address, width, write_data, timing)
                 if store:
-                    ram[offset:offset + width] = registers[rs2].to_bytes(4, "little")[:width]
+                    if in_ram:
+                        ram[offset:offset + width] = registers[rs2].to_bytes(4, "little")[:width]
                     counts["successful_stores"] += 1
                     event.update(event_mem_wmask=lane_mask, event_mem_wdata=write_data)
-                    tohost_store = address & ~3 == cfg.test_tohost and read(cfg.test_tohost) != 0
+                    tohost_store = in_ram and address & ~3 == cfg.test_tohost and read(cfg.test_tohost) != 0
                 else:
-                    raw = int.from_bytes(ram[offset:offset + width], "little")
+                    if in_ram:
+                        raw = int.from_bytes(ram[offset:offset + width], "little")
                     rd_value = signed(raw, 8 * width) if LOADS[name][2] else raw
                     event.update(event_mem_rmask=lane_mask, event_mem_rdata=raw << (8 * lane))
             elif insn == 0x00000073:
@@ -601,14 +752,25 @@ def reference(cfg, image, fault=None, fault_addr=None, reset_after=None, event_l
             registers = [0] * 32
             pc, order, epoch = cfg.reset_pc, 0, epoch + 1
             bank = CSRBank(cfg, counter_checks)
+            epoch_start = timing["epoch_start_cycle"] if timing is not None else 2
+            peripheral = PlatformModel(cfg, epoch_start, irq_start, irq_end)
             continue
         except Trap as trap:
-            counts["exceptions"] += 1
+            is_irq = bool(trap.cause & 0x80000000)
+            counts["interrupts" if is_irq else "exceptions"] += 1
             bank.values.update({0x341: pc, 0x342: trap.cause, 0x343: trap.tval,
                                 0x300: 0x1800 | ((bank.values[0x300] & 8) << 4)})
             next_pc = bank.values[0x305]
-            event.update(event_kind=1, event_trap_cause=trap.cause, event_trap_tval=trap.tval)
+            event.update(event_kind=2 if is_irq else 1, event_trap_cause=trap.cause, event_trap_tval=trap.tval)
         prepare_edge()
+        if timing is not None:
+            fetch_edge = timing["fetch_accept_cycle"]
+            check((boundary < fetch_edge < timing["cycle"]) if fetched else fetch_edge == 0,
+                  f"event {len(events)} fetch接受时序与独立boundary/PMA预测不符")
+            check(bool(timing["mem_accept_cycle"]) == data_requested,
+                  f"event {len(events)} data请求时序与独立译码/PMA预测不符")
+            if event["event_kind"] == 2:
+                check(all(timing[key] == 0 for key in BUS_TIMING_KEYS), "IRQ不得携带任何总线时序")
         bank.finish(event["event_kind"] == 0)
         event.update(bank.snapshot())
         event["event_pc_after"] = next_pc
@@ -730,8 +892,9 @@ def read_trace(path, cycles):
         check(item["event_valid"] == 1 and item["event_kind"] in (0, 1, 2), "invalid event")
         check(last_cycle < item["cycle"] <= cycles, "trace cycles are not strictly increasing/in summary span")
         timings.append({key: item[key] for key in TIMING_KEYS})
-        last_cycle = item.pop("cycle")
-        item.pop("epoch_start_cycle")
+        last_cycle = item["cycle"]
+        for key in TIMING_KEYS - {"epoch"}:
+            item.pop(key)
         previous = events[-1] if events else None
         expected_order = previous["event_order"] + 1 if previous and previous["epoch"] == item["epoch"] else 0
         check(item["event_order"] == expected_order, "event_order is not contiguous within reset epoch")
@@ -745,7 +908,7 @@ class Runner:
         self.sim = sim
         self.cfg = cfg
         self.timeout = timeout
-        self.run_dir = Path(tempfile.mkdtemp(prefix="csr-", dir=build_dir))
+        self.run_dir = Path(tempfile.mkdtemp(prefix="platform-", dir=build_dir))
         self.results = []
         self.traces = {}
         self.timings = {}
@@ -789,7 +952,17 @@ class Runner:
             events, timings = read_trace(trace, report["cycles"])
             check(report["retirements"] == sum(e["event_kind"] == 0 for e in events), "retirement accounting")
             check(report["exceptions"] == sum(e["event_kind"] == 1 for e in events), "exception accounting")
-            check(report["interrupts"] == 0, "unexpected interrupt in RAM-only CSR suite")
+            check(report["interrupts"] == sum(e["event_kind"] == 2 for e in events), "interrupt accounting")
+            for key in ("irq_start", "irq_end"):
+                check(key in report and (report[key] is None or type(report[key]) is int), "缺少IRQ配置摘要")
+            check((report["irq_start"] is None and report["irq_end"] is None) or
+                  (type(report["irq_start"]) is int and type(report["irq_end"]) is int and
+                   0 < report["irq_start"] < report["irq_end"]), "IRQ配置摘要无效")
+            for key in ("uart_tx_bytes", "uart_decoded_bytes"):
+                check(type(report.get(key)) is list and
+                      all(type(byte) is int and 0 <= byte <= 255 for byte in report[key]), "缺少UART字节数组")
+            for key in ("uart_frame_errors", "uart_aborted_frames", "uart_pending"):
+                check(type(report.get(key)) in (int, bool) and report[key] >= 0, "缺少UART状态摘要")
             check(report["resets"] <= 1 and all(t["epoch"] <= report["resets"] for t in timings),
                   "trace reset epochs exceed bench reset count")
             self.traces[name], self.timings[name], self.summaries[name] = events, timings, report
@@ -809,7 +982,9 @@ class Runner:
         return result, None, None
 
     def case(self, name, image, seed=1, req=0, rsp=0, fault=None, fault_addr=None, reset_after=None,
-             expected_outcome="pass", trap=None, same_as=None):
+             expected_outcome="pass", trap=None, same_as=None, irq_start=None, irq_end=None,
+             uart_expected=(), irq_causes=None, platform_tag=None, require_busy=False,
+             require_backpressure=False, wait_address=None, synchronous_first=False):
         options = ["--seed", str(seed), "--max-cycles", "100000", "--req-stall", str(req), "--rsp-stall", str(rsp)]
         if fault is not None:
             options += ["--fault", fault]
@@ -817,11 +992,17 @@ class Runner:
             options += ["--fault-addr", hex(fault_addr)]
         if reset_after is not None:
             options += ["--reset-after-request", str(reset_after)]
+        if irq_start is not None:
+            options += ["--irq-start", str(irq_start)]
+        if irq_end is not None:
+            options += ["--irq-end", str(irq_end)]
         result, report, events = self.invoke(name, image.elf, options)
+        result["platform_tag"] = platform_tag
         if report is None:
             return
         try:
-            expected = reference(self.cfg, image, fault, fault_addr, reset_after, timings=self.timings[name])
+            expected = reference(self.cfg, image, fault, fault_addr, reset_after, timings=self.timings[name],
+                                 irq_start=irq_start, irq_end=irq_end)
             check(expected.outcome == expected_outcome, "fixture oracle outcome differs from named expectation")
             check(report["outcome"] == expected_outcome, f"unexpected simulator outcome {report['outcome']}")
             check(result["returncode"] == (0 if expected_outcome == "pass" else 1), "unexpected exit status")
@@ -831,6 +1012,36 @@ class Runner:
                   report["reset_after_request"] == reset_after, "simulator changed fault/reset options")
             compare_events(events, expected.events)
             result["counter_checks"] = expected.counter_checks
+            result["platform_checks"] = expected.platform_checks
+            check(report["irq_start"] == irq_start and report["irq_end"] == irq_end, "bench改变了IRQ schedule")
+            checks = expected.platform_checks
+            check(checks["tx_bytes"] == list(uart_expected), "固件发送内容与固定UART期望不符")
+            check(report["uart_tx_bytes"] == report["uart_decoded_bytes"] == list(uart_expected),
+                  "UART独立引脚解码/成功写入序列与固件期望不符")
+            check(report["uart_frame_errors"] == report["uart_aborted_frames"] == report["uart_pending"] == 0,
+                  "UART帧错误、reset中止或固件结束时仍有未完成帧")
+            if checks["frames"]:
+                check(self.timings[name][-1]["cycle"] > checks["frames"][-1]["end"], "tohost早于完整UART帧")
+            if irq_causes is not None:
+                check([e["event_trap_cause"] for e in events if e["event_kind"] == 2] == list(irq_causes),
+                      "IRQ次数/优先级与固件固定期望不符")
+            if require_busy:
+                check(checks["busy_reads"] > 0, "未实际观察UART busy STATUS")
+            if require_backpressure:
+                check(checks["backpressure"] > 0, "未实际覆盖UART busy期间的下一TX请求")
+            if wait_address is not None:
+                waits = [(index, t) for index, (e, t) in enumerate(zip(events, self.timings[name]))
+                         if e["event_mem_valid"] and e["event_mem_addr"] == wait_address and
+                         t["fetch_accept_cycle"] < irq_start < t["mem_complete_cycle"]]
+                check(bool(waits), "外部IRQ没有实际落在指定访存指令等待窗口")
+                index, timing = waits[0]
+                if wait_address != self.cfg.uart_tx_addr:
+                    check(timing["mem_accept_cycle"] < irq_start, "RAM IRQ必须发生在已接受的pending请求期间")
+                check(events[index + 1]["event_kind"] == 2 if not synchronous_first else
+                      events[index]["event_kind"] == 1, "pending访存/同步异常优先级不符")
+            if synchronous_first:
+                kinds = [e["event_kind"] for e in events if e["event_kind"]]
+                check(kinds[:2] == [1, 2], "同步access fault必须先于等待期间到来的IRQ")
             for key, value in expected.counts.items():
                 check(report[key] == value, f"summary {key}: {report[key]} != {value}")
             last = events[-1]
@@ -919,6 +1130,44 @@ class Runner:
             "counter_checks": counter_totals,
         }
 
+    def platform_coverage(self):
+        valid = [item for item in self.results if item["status"] == "pass"]
+        names = {item["name"] for item in valid}
+        tags = {item.get("platform_tag") for item in valid}
+        observed = set()
+        causes = set()
+        for item in valid:
+            checks = item.get("platform_checks", {})
+            observed.update(checks.get("observed", ()))
+            causes.update(entry["cause"] for entry in checks.get("irq_boundaries", ()))
+        required_accesses = set("""
+            msip_read msip_write mtime_lo_read mtime_lo_write mtime_hi_read mtime_hi_write
+            mtimecmp_lo_read mtimecmp_lo_write mtimecmp_hi_read mtimecmp_hi_write
+            uart_tx_write uart_status_read
+        """.split())
+        required_negative = {f"platform_bad_mmio_{index}_{name}" for index, name in enumerate(
+            [name.lower() for _ in range(5) for name in ("LB", "LBU", "LH", "LHU", "SB", "SH")] +
+            ["lb", "lh", "lw", "lbu", "lhu", "sh", "lb", "lbu", "lh", "lhu", "sb", "sh", "sw"] +
+            [name for _ in range(6) for name in ("lb", "sb", "lw", "sw")])}
+        required_counts = {tag: 2 for tag in REQUIRED_PLATFORM_CASES}
+        required_counts.update(irq_ram_wait=1, irq_sync_fault=1, uart_irq_wait=1, mmio_fault_isolation=4, uart_bad_busy=4)
+        observed_counts = {tag: sum(item.get("platform_tag") == tag for item in valid) for tag in required_counts}
+        missing = [f"{tag}: {observed_counts[tag]}/{count}" for tag, count in sorted(required_counts.items())
+                   if observed_counts[tag] < count]
+        missing += [f"IRQ {cause:#x}" for cause in REQUIRED_IRQ_CAUSES if cause not in causes]
+        missing += sorted(required_accesses - observed)
+        missing += sorted(required_negative - names)
+        for address in (self.cfg.msip_addr, self.cfg.mtime_addr, self.cfg.mtimecmp_addr,
+                        self.cfg.uart_tx_addr, self.cfg.uart_status_addr):
+            missing += [f"platform_{kind}_denied_{address:08x}" for kind in ("fetch", "lr", "sc", "amo")
+                        if f"platform_{kind}_denied_{address:08x}" not in names]
+        return {"scope": "独立固定平台用例/三IRQ cause/真实MMIO读写/67个非法访问门槛，均须通过逐字段oracle",
+                "required_cases": sorted(REQUIRED_PLATFORM_CASES), "observed_cases": sorted(tags - {None}),
+                "required_case_counts": required_counts, "observed_case_counts": observed_counts,
+                "required_irq_causes": list(REQUIRED_IRQ_CAUSES), "observed_irq_causes": sorted(causes),
+                "required_accesses": sorted(required_accesses), "observed_accesses": sorted(observed),
+                "required_negative_count": 87, "missing": missing}
+
     def reject(self, name, data):
         result, report, events = self.invoke("elf_" + name, data, ["--max-cycles", "1000"])
         if report is None:
@@ -955,17 +1204,7 @@ class Runner:
         marker = b"existing output must remain unchanged\n"
         with protected.open("xb") as output:
             output.write(marker)
-        cases = {
-            "missing_elf": [], "unknown": ["--unknown", "1"], "negative_seed": ["--seed", "-1"],
-            "overflow_seed": ["--seed", str(1 << 64)], "malformed_integer": ["--seed", "0xzz"],
-            "zero_watchdog": ["--max-cycles", "0"], "overflow_stall": ["--req-stall", str(1 << 32)],
-            "zero_reset": ["--reset-after-request", "0"], "invalid_fault": ["--fault", "amo"],
-            "address_without_fault": ["--fault-addr", "0x80000000"],
-            "duplicate": ["--seed", "1", "--seed", "2"], "missing_value": ["--seed"],
-            "output_aliases_elf": ["--trace", str(elf)],
-            "existing_trace": ["--trace", str(protected)],
-            "existing_summary": ["--summary", str(protected)],
-        }
+        cases = invalid_cli_cases(elf, protected)
         for name, options in cases.items():
             command = [str(self.sim)] + ([] if name == "missing_elf" else ["--elf", str(elf)]) + options
             result = {"name": "cli_" + name, "status": "fail", "command": command}
@@ -982,6 +1221,27 @@ class Runner:
                 result["status"] = "pass"
             except (AssertionError, OSError, ValueError, KeyError, subprocess.TimeoutExpired) as error:
                 result["error"] = str(error)
+
+
+def invalid_cli_cases(elf, protected):
+    return {
+        "missing_elf": [], "unknown": ["--unknown", "1"], "negative_seed": ["--seed", "-1"],
+        "overflow_seed": ["--seed", str(1 << 64)], "malformed_integer": ["--seed", "0xzz"],
+        "zero_watchdog": ["--max-cycles", "0"], "overflow_stall": ["--req-stall", str(1 << 32)],
+        "zero_reset": ["--reset-after-request", "0"], "invalid_fault": ["--fault", "amo"],
+        "address_without_fault": ["--fault-addr", "0x80000000"],
+        "duplicate": ["--seed", "1", "--seed", "2"], "missing_value": ["--seed"],
+        "output_aliases_elf": ["--trace", str(elf)],
+        "existing_trace": ["--trace", str(protected)],
+        "existing_summary": ["--summary", str(protected)],
+        "irq_start_only": ["--irq-start", "10"], "irq_end_only": ["--irq-end", "20"],
+        "irq_zero": ["--irq-start", "0", "--irq-end", "20"],
+        "irq_equal": ["--irq-start", "20", "--irq-end", "20"],
+        "irq_reverse": ["--irq-start", "21", "--irq-end", "20"],
+        "irq_negative": ["--irq-start", "-1", "--irq-end", "20"],
+        "irq_overflow": ["--irq-start", "10", "--irq-end", str(1 << 64)],
+        "irq_duplicate": ["--irq-start", "10", "--irq-start", "11", "--irq-end", "20"],
+    }
 
 
 def malformed_images(valid, cfg):
@@ -1713,6 +1973,422 @@ def csr_counters(runner, cfg):
     runner.case("csr_counter_reset_first_fetch", live, seed=59, req=11, rsp=17, reset_after=1)
 
 
+def mmio_write(code, address, value, name="SW"):
+    code.li(1, address)
+    code.li(2, value)
+    return code.emit(store(name, 2, 1))
+
+
+def mmio_read(code, address, rd=3, name="LW"):
+    code.li(1, address)
+    return code.emit(load(name, rd, 1))
+
+
+def csr_set(code, address, value):
+    code.li(2, value)
+    return code.emit(csr_instruction("CSRRW", 0, address, 2))
+
+
+def uart_ready(code, cfg):
+    code.li(1, cfg.uart_status_addr)
+    loop = code.pc
+    code.emit(lw(3, 1))
+    code.emit(branch(3, 0, loop - code.pc))
+
+
+def patch_branch(code, pc, rs1, rs2, target, name="BEQ"):
+    code.words[(pc - code.address) // 4] = branch(rs1, rs2, target - pc, name=name)
+
+
+def irq_handler(cfg, retrap=False):
+    code = Code(cfg.mtvec_reset)
+    code.emit(csr_instruction("CSRRS", 25, 0x342))
+    irq = code.emit(0)
+    code.emit(csr_instruction("CSRRS", 26, 0x341))
+    code.emit(addi(26, 26, 4))
+    code.emit(csr_instruction("CSRRW", 0, 0x341, 26))
+    code.emit(0x30200073)
+    patch_branch(code, irq, 25, 0, code.pc, "BLT")
+    code.emit(addi(24, 24, 1))
+    code.emit(csr_instruction("CSRRS", 26, 0x344))
+    code.li(27, 0x8000000B)
+    external = code.emit(0)
+    code.li(27, 0x80000003)
+    timer = code.emit(0)
+    again = None
+    if retrap:
+        code.emit(addi(27, 0, 1))
+        again = code.emit(0)
+    code.li(27, cfg.msip_addr)
+    code.emit(sw(0, 27))
+    if again is not None:
+        patch_branch(code, again, 24, 27, code.pc)
+    code.emit(0x30200073)
+    patch_branch(code, timer, 25, 27, code.pc, "BNE")
+    code.li(27, cfg.mtimecmp_addr)
+    code.emit(addi(28, 0, -1))
+    code.emit(sw(28, 27))
+    code.emit(sw(28, 27, 4))
+    code.emit(0x30200073)
+    patch_branch(code, external, 25, 27, code.pc)
+    code.li(27, 0x800)
+    code.emit(csr_instruction("CSRRC", 0, 0x304, 27))
+    code.emit(0x30200073)
+    return code
+
+
+def software_irq_fixture(cfg, mode):
+    code = Code(cfg.text)
+    if mode == "irq_software":
+        csr_set(code, 0x304, 8)
+        csr_set(code, 0x300, 8)
+        mmio_write(code, cfg.msip_addr, 1)
+    else:
+        mmio_write(code, cfg.msip_addr, 1)
+        if mode == "irq_masked":
+            code.emit(csr_instruction("CSRRS", 4, 0x344))
+            code.expect(cfg, 4, 8)
+            code.emit(addi(5, 0, 55))
+        csr_set(code, 0x300 if mode == "irq_enable_mie" else 0x304, 8)
+        code.emit(csr_instruction("CSRRS", 4, 0x344))
+        code.expect(cfg, 4, 8)
+        csr_set(code, 0x304 if mode == "irq_enable_mie" else 0x300, 8)
+    code.emit(csr_instruction("CSRRS", 4, 0x344))
+    code.expect(cfg, 4, 0)
+    code.expect(cfg, 24, 2 if mode == "irq_mret_retrap" else 1)
+    code.finish(cfg)
+    return fixture(cfg, code, handler=irq_handler(cfg, mode == "irq_mret_retrap"))
+
+
+def platform_pair(runner, cfg, tag, image, **options):
+    for suffix, seed, req, rsp in (("zero", 0, 0, 0), ("stalled", 73, 11, 23)):
+        runner.case("platform_" + tag + "_" + suffix, image, seed=seed, req=req, rsp=rsp,
+                    platform_tag=tag, **options)
+
+
+def platform_registers(runner, cfg):
+    code = Code(cfg.text)
+    for value in (0, MASK, 2, 0x80000001, 0):
+        mmio_write(code, cfg.msip_addr, value)
+        mmio_read(code, cfg.msip_addr)
+        code.expect(cfg, 3, value & 1)
+        code.emit(csr_instruction("CSRRS", 4, 0x344))
+        code.expect(cfg, 4, (value & 1) << 3)
+    code.finish(cfg)
+    platform_pair(runner, cfg, "msip_mask", fixture(cfg, code))
+    code = Code(cfg.text)
+    for value in (1, 0):
+        mmio_write(code, cfg.msip_addr, value)
+        for name in CSR_OPS:
+            code.li(2, MASK)
+            code.emit(csr_instruction(name, 4, 0x344, 31 if name.endswith("I") else 2))
+            code.expect(cfg, 4, value << 3)
+            code.emit(csr_instruction("CSRRS", 5, 0x344))
+            code.expect(cfg, 5, value << 3)
+    code.finish(cfg)
+    platform_pair(runner, cfg, "mip_live", fixture(cfg, code))
+    for tag in ("timer_halves", "timer_rollover", "timer_inhibit", "timer_compare"):
+        code = Code(cfg.text)
+        if tag == "timer_inhibit":
+            csr_set(code, 0x320, 5)
+            code.emit(csr_instruction("CSRRS", 10, 0xB00))
+        for address in (cfg.mtime_addr, cfg.mtime_addr + 4, cfg.mtimecmp_addr, cfg.mtimecmp_addr + 4):
+            mmio_read(code, address)
+        mmio_write(code, cfg.mtimecmp_addr, MASK)
+        mmio_write(code, cfg.mtimecmp_addr + 4, 9)
+        mmio_write(code, cfg.mtimecmp_addr, 0x12345678)
+        for address, value in ((cfg.mtimecmp_addr, 0x12345678), (cfg.mtimecmp_addr + 4, 9)):
+            mmio_read(code, address)
+            code.expect(cfg, 3, value)
+        mmio_write(code, cfg.mtime_addr + 4, 7)
+        mmio_write(code, cfg.mtime_addr, MASK if tag == "timer_rollover" else 0x12345678)
+        loop = code.pc
+        mmio_read(code, cfg.mtime_addr + 4, 6)
+        mmio_read(code, cfg.mtime_addr, 7)
+        mmio_read(code, cfg.mtime_addr + 4, 8)
+        code.emit(branch(6, 8, loop - code.pc, True))
+        if tag == "timer_rollover":
+            code.expect(cfg, 8, 8)
+        mmio_write(code, cfg.mtime_addr + 4, 3)
+        mmio_read(code, cfg.mtime_addr, 9)
+        mmio_read(code, cfg.mtime_addr + 4, 8)
+        code.expect(cfg, 8, 3)
+        if tag == "timer_compare":
+            mmio_write(code, cfg.mtimecmp_addr, 0)
+            mmio_write(code, cfg.mtimecmp_addr + 4, 0)
+            code.emit(csr_instruction("CSRRS", 5, 0x344))
+            code.expect(cfg, 5, 0x80)
+            mmio_write(code, cfg.mtimecmp_addr, MASK)
+            mmio_write(code, cfg.mtimecmp_addr + 4, MASK)
+            code.emit(csr_instruction("CSRRS", 5, 0x344))
+            code.expect(cfg, 5, 0)
+        if tag == "timer_inhibit":
+            code.emit(csr_instruction("CSRRS", 11, 0xB00))
+            code.emit(branch(10, 11, cfg.mtvec_reset - code.pc, True))
+            mmio_read(code, cfg.mtime_addr, 12)
+            code.emit(branch(9, 12, cfg.mtvec_reset - code.pc))
+        code.finish(cfg)
+        platform_pair(runner, cfg, tag, fixture(cfg, code))
+
+
+def platform_illegal(runner, cfg):
+    vectors = []
+    for address in (cfg.msip_addr, cfg.mtime_addr, cfg.mtime_addr + 4,
+                    cfg.mtimecmp_addr, cfg.mtimecmp_addr + 4):
+        vectors.extend((name, address) for name in ("LB", "LBU", "LH", "LHU", "SB", "SH"))
+    vectors.extend((name, cfg.uart_tx_addr) for name in (*LOADS, "SH"))
+    vectors.extend((name, cfg.uart_status_addr) for name in ("LB", "LBU", "LH", "LHU", *STORES))
+    for address in (cfg.msip_addr + 4, cfg.mtimecmp_addr + 8, cfg.mtime_addr - 4,
+                    cfg.uart_tx_addr + 8, cfg.uart_tx_addr + 1, cfg.uart_status_addr + 1):
+        vectors.extend((name, address) for name in ("LB", "SB", "LW", "SW"))
+    for index, (name, address) in enumerate(vectors):
+        code = Code(cfg.text)
+        mmio_write(code, cfg.msip_addr, 1)
+        mmio_write(code, cfg.mtimecmp_addr, 0x12345678)
+        mmio_write(code, cfg.uart_tx_addr, 0x5A, "SB")
+        uart_ready(code, cfg)
+        code.li(1, address)
+        code.li(2, 0xA5A5A5A5)
+        is_store = name in STORES
+        pc = code.emit(store(name, 2, 1) if is_store else load(name, 2, 1))
+        mmio_read(code, cfg.msip_addr)
+        code.expect(cfg, 3, 1)
+        mmio_read(code, cfg.mtimecmp_addr)
+        code.expect(cfg, 3, 0x12345678)
+        mmio_read(code, cfg.mtime_addr)
+        mmio_read(code, cfg.mtime_addr + 4)
+        mmio_write(code, cfg.uart_tx_addr, 0xA5, "SW")
+        uart_ready(code, cfg)
+        code.finish(cfg)
+        width = STORES[name][1] if is_store else LOADS[name][1]
+        cause = (6 if is_store else 4) if address % width else (7 if is_store else 5)
+        runner.case(f"platform_bad_mmio_{index}_{name.lower()}", fixture(cfg, code, handler=irq_handler(cfg)),
+                    req=5, rsp=9, trap=(pc, cause, address), uart_expected=(0x5A, 0xA5),
+                    platform_tag="mmio_rejection")
+    for address in (cfg.msip_addr, cfg.mtime_addr, cfg.mtimecmp_addr, cfg.uart_tx_addr, cfg.uart_status_addr):
+        code = Code(cfg.text)
+        code.li(1, address)
+        code.emit(jalr(0, 1))
+        runner.case(f"platform_fetch_denied_{address:08x}", fixture(cfg, code), expected_outcome="fail",
+                    trap=(address, 1, address), platform_tag="mmio_fetch_denied")
+        for label, instruction in (("lr", 0x1000A1AF), ("sc", 0x1820A1AF), ("amo", 0x0020A1AF)):
+            image, pc = single_fixture(cfg, instruction, lambda code, address=address: code.li(1, address))
+            runner.case(f"platform_{label}_denied_{address:08x}", image, expected_outcome="fail",
+                        trap=(pc, 2, 0), platform_tag="mmio_amo_denied")
+
+
+def platform_interrupts(runner, cfg):
+    for tag in ("irq_software", "irq_masked", "irq_enable_mie", "irq_enable_mstatus", "irq_mret_retrap"):
+        platform_pair(runner, cfg, tag, software_irq_fixture(cfg, tag),
+                      irq_causes=(0x80000003,) * (2 if tag == "irq_mret_retrap" else 1))
+    code = Code(cfg.text)
+    csr_set(code, 0x304, 0x80)
+    csr_set(code, 0x300, 8)
+    mmio_write(code, cfg.mtimecmp_addr, 0)
+    mmio_write(code, cfg.mtimecmp_addr + 4, 0)
+    code.emit(csr_instruction("CSRRS", 4, 0x344))
+    code.expect(cfg, 4, 0)
+    code.expect(cfg, 24, 1)
+    code.finish(cfg)
+    platform_pair(runner, cfg, "irq_timer", fixture(cfg, code, handler=irq_handler(cfg)), irq_causes=(0x80000007,))
+    for tag in ("irq_external", "irq_priority"):
+        code = Code(cfg.text)
+        if tag == "irq_priority":
+            mmio_write(code, cfg.msip_addr, 1)
+            mmio_write(code, cfg.mtimecmp_addr, 0)
+            mmio_write(code, cfg.mtimecmp_addr + 4, 0)
+        csr_set(code, 0x304, 0x888 if tag == "irq_priority" else 0x800)
+        csr_set(code, 0x300, 8)
+        code.emit(csr_instruction("CSRRS", 4, 0x344))
+        code.expect(cfg, 4, 0x800)
+        code.expect(cfg, 24, 3 if tag == "irq_priority" else 1)
+        code.finish(cfg)
+        platform_pair(runner, cfg, tag, fixture(cfg, code, handler=irq_handler(cfg)), irq_start=3, irq_end=90000,
+                      irq_causes=REQUIRED_IRQ_CAUSES if tag == "irq_priority" else (0x8000000B,))
+
+
+def uart_fixture(cfg, payload, demo=False, wait=False):
+    code = Code(cfg.text)
+    if demo:
+        mmio_write(code, cfg.msip_addr, 1)
+        csr_set(code, 0x304, 0x88)
+        csr_set(code, 0x300, 8)
+    if wait:
+        csr_set(code, 0x304, 0x800)
+        csr_set(code, 0x300, 8)
+    for index, byte in enumerate(payload):
+        mmio_write(code, cfg.uart_tx_addr, 0xA5A50000 | byte, "SB" if index % 2 == 0 else "SW")
+        if index == 0:
+            mmio_read(code, cfg.uart_status_addr)
+    if demo:
+        mmio_write(code, cfg.mtimecmp_addr, 0)
+        mmio_write(code, cfg.mtimecmp_addr + 4, 0)
+    uart_ready(code, cfg)
+    code.finish(cfg)
+    return fixture(cfg, code, handler=irq_handler(cfg))
+
+
+def platform_waits(runner, cfg):
+    for fault in (False, True):
+        tag = "irq_sync_fault" if fault else "irq_ram_wait"
+        code = Code(cfg.text)
+        csr_set(code, 0x304, 0x800)
+        csr_set(code, 0x300, 8)
+        mmio_read(code, cfg.data)
+        code.finish(cfg)
+        image = fixture(cfg, code, handler=irq_handler(cfg))
+        options = {"seed": 29, "rsp": 127, "fault": "load" if fault else None,
+                   "fault_addr": cfg.data if fault else None}
+        calibration = "platform_" + tag + "_calibration"
+        runner.case(calibration, image, **options)
+        if getattr(runner, "fixture_only", False):
+            continue
+        if calibration not in runner.timings or runner.results[-1]["status"] != "pass":
+            runner.results.append({"name": "platform_" + tag, "status": "fail", "error": "等待窗口校准失败，未伪造cycle"})
+            continue
+        pairs = zip(runner.traces[calibration], runner.timings[calibration])
+        timing = next(t for e, t in pairs if e["event_mem_valid"] and e["event_mem_addr"] == cfg.data)
+        start = timing["mem_accept_cycle"] + 1
+        check(start < timing["mem_complete_cycle"], "RAM长wait校准没有可用的IRQ窗口")
+        runner.case("platform_" + tag, image, **options, irq_start=start, irq_end=90000,
+                    irq_causes=(0x8000000B,), platform_tag=tag, wait_address=cfg.data, synchronous_first=fault)
+    payload = b"IRQ\n"
+    image = uart_fixture(cfg, payload, wait=True)
+    calibration = "platform_uart_irq_calibration"
+    runner.case(calibration, image, uart_expected=payload)
+    if getattr(runner, "fixture_only", False):
+        return
+    if calibration not in runner.timings or runner.results[-1]["status"] != "pass":
+        runner.results.append({"name": "platform_uart_irq_wait", "status": "fail", "error": "UART等待窗口校准失败"})
+        return
+    writes = [t for e, t in zip(runner.traces[calibration], runner.timings[calibration])
+              if e["event_mem_addr"] == cfg.uart_tx_addr and e["event_mem_wmask"]]
+    start = writes[1]["fetch_accept_cycle"] + 1
+    check(start < writes[1]["mem_accept_cycle"], "UART校准未覆盖busy backpressure")
+    runner.case("platform_uart_irq_wait", image, uart_expected=payload, irq_start=start, irq_end=90000,
+                irq_causes=(0x8000000B,), platform_tag="uart_irq_wait", wait_address=cfg.uart_tx_addr,
+                require_backpressure=True)
+
+
+def timer_carry_fixture(cfg, value, high):
+    code = Code(cfg.text)
+    mmio_write(code, cfg.mtime_addr + 4, 7)
+    code.li(1, cfg.mtime_addr)
+    code.li(2, value)
+    code.emit(addi(4, 0, 9 if high else 3))
+    first = code.emit(sw(2, 1))
+    second = code.emit(sw(4, 1, 4 if high else 0))
+    mmio_read(code, cfg.mtime_addr + 4, 6)
+    mmio_read(code, cfg.mtime_addr, 7)
+    code.finish(cfg)
+    return fixture(cfg, code), first, second
+
+
+def platform_edge_cases(runner, cfg):
+    code = Code(cfg.text)
+    mmio_write(code, cfg.msip_addr, 1)
+    mmio_write(code, cfg.mtimecmp_addr, 0)
+    mmio_write(code, cfg.mtimecmp_addr + 4, 0)
+    for name in CSR_OPS:
+        code.li(2, MASK)
+        code.emit(csr_instruction(name, 4, 0x344, 31 if name.endswith("I") else 2))
+        code.expect(cfg, 4, 0x888)
+        code.emit(csr_instruction("CSRRS", 5, 0x344))
+        code.expect(cfg, 5, 0x888)
+    code.finish(cfg)
+    platform_pair(runner, cfg, "mip_all_sources", fixture(cfg, code), irq_start=3, irq_end=90000, irq_causes=())
+    code = Code(cfg.text)
+    loop = code.pc
+    code.emit(csr_instruction("CSRRS", 4, 0x344))
+    code.emit(branch(4, 0, loop - code.pc))
+    code.expect(cfg, 4, 0x800)
+    loop = code.pc
+    code.emit(csr_instruction("CSRRS", 4, 0x344))
+    code.emit(branch(4, 0, loop - code.pc, True))
+    csr_set(code, 0x304, 0x800)
+    csr_set(code, 0x300, 8)
+    code.finish(cfg)
+    platform_pair(runner, cfg, "irq_external_level", fixture(cfg, code), irq_start=200, irq_end=2500, irq_causes=())
+    code = Code(cfg.text)
+    csr_set(code, 0x304, 0x80)
+    csr_set(code, 0x300, 8)
+    csr_set(code, 0x320, 5)
+    mmio_read(code, cfg.mtime_addr, 6)
+    code.emit(addi(6, 6, 1024))
+    code.li(1, cfg.mtimecmp_addr)
+    code.emit(addi(2, 0, -1))
+    code.emit(sw(2, 1))
+    code.emit(sw(0, 1, 4))
+    code.emit(sw(6, 1))
+    loop = code.pc
+    code.emit(branch(24, 0, loop - code.pc))
+    code.expect(cfg, 24, 1)
+    code.finish(cfg)
+    platform_pair(runner, cfg, "irq_timer_future", fixture(cfg, code, handler=irq_handler(cfg)), irq_causes=(0x80000007,))
+    for kind in ("load", "store"):
+        code = Code(cfg.text)
+        mmio_write(code, cfg.msip_addr, 1)
+        mmio_read(code, cfg.msip_addr)
+        code.expect(cfg, 3, 1)
+        mmio_write(code, cfg.uart_tx_addr, 0x46)
+        uart_ready(code, cfg)
+        code.finish(cfg)
+        for address in (cfg.msip_addr, cfg.uart_tx_addr if kind == "store" else cfg.uart_status_addr):
+            runner.case(f"platform_fault_isolation_{kind}_{address:08x}", fixture(cfg, code), fault=kind,
+                        fault_addr=address, uart_expected=(0x46,), platform_tag="mmio_fault_isolation")
+    for high in (False, True):
+        image, first, second = timer_carry_fixture(cfg, 0, high)
+        calibration = f"platform_timer_write_carry_{int(high)}_calibration"
+        runner.case(calibration, image)
+        if getattr(runner, "fixture_only", False):
+            continue
+        if runner.results[-1]["status"] != "pass":
+            runner.results.append({"name": f"platform_timer_write_carry_{int(high)}", "status": "fail",
+                                   "error": "mtime完成edge校准失败"})
+            continue
+        cycles = {e["event_pc_before"]: t["mem_complete_cycle"]
+                  for e, t in zip(runner.traces[calibration], runner.timings[calibration])}
+        delta = cycles[second] - cycles[first]
+        check(1 < delta < MASK, "相邻mtime写完成edge间隔错误")
+        image, _, _ = timer_carry_fixture(cfg, (MASK - delta + 1) & MASK, high)
+        name = f"platform_timer_write_carry_{int(high)}"
+        runner.case(name, image, platform_tag="timer_write_carry")
+        if runner.results[-1]["status"] == "pass":
+            observed = {e["event_pc_before"]: t["mem_complete_cycle"]
+                        for e, t in zip(runner.traces[name], runner.timings[name])}
+            if observed[second] - observed[first] != delta:
+                runner.results[-1].update(status="fail", error="改写数据后等待间隔改变，未实际命中preedge carry")
+
+
+def platform_suite(runner, cfg):
+    platform_registers(runner, cfg)
+    platform_illegal(runner, cfg)
+    platform_interrupts(runner, cfg)
+    platform_edge_cases(runner, cfg)
+    for tag, payload in (("uart_string", b"KV32 UART\r\n"), ("uart_backpressure", bytes((0, 255, 0x55, 0xAA)))):
+        platform_pair(runner, cfg, tag, uart_fixture(cfg, payload), uart_expected=payload,
+                      require_busy=True, require_backpressure=True)
+    for name, address in (("SH", cfg.uart_tx_addr), ("LW", cfg.uart_tx_addr),
+                          ("SW", cfg.uart_status_addr), ("SB", cfg.uart_tx_addr + 1)):
+        code = Code(cfg.text)
+        mmio_write(code, cfg.uart_tx_addr, 0x55)
+        code.li(1, address)
+        code.li(2, 0xFFFFFFFF)
+        is_store = name in STORES
+        pc = code.emit(store(name, 2, 1) if is_store else load(name, 2, 1))
+        mmio_read(code, cfg.uart_status_addr)
+        code.expect(cfg, 3, 0)
+        uart_ready(code, cfg)
+        code.finish(cfg)
+        runner.case(f"platform_uart_bad_busy_{name.lower()}", fixture(cfg, code, handler=irq_handler(cfg)),
+                    trap=(pc, 7 if is_store else 5, address), uart_expected=(0x55,), require_busy=True,
+                    platform_tag="uart_bad_busy")
+    payload = b"timer+UART+IRQ\n"
+    platform_pair(runner, cfg, "platform_demo", uart_fixture(cfg, payload, demo=True), uart_expected=payload,
+                  irq_causes=(0x80000003, 0x80000007))
+    platform_waits(runner, cfg)
+
+
 def run_suite(runner, cfg):
     boot = boot_fixture(cfg)
     runner.case("boot_zero_stalls", boot, seed=0)
@@ -1826,8 +2502,8 @@ def run_suite(runner, cfg):
         for name, address, cause in (("misaligned_ram", cfg.data + 2, 6 if store else 4),
                                      ("misaligned_unmapped", MASK, 6 if store else 4),
                                      ("outside_ram", outside, 7 if store else 5),
-                                     ("uart_omitted", 0x10000000, 7 if store else 5),
-                                     ("timer_omitted", 0x02000000, 7 if store else 5),
+                                     ("uart_omitted", cfg.uart_tx_addr + 8, 7 if store else 5),
+                                     ("timer_omitted", cfg.msip_addr + 4, 7 if store else 5),
                                      ("top_of_address_space", 0xFFFFFFFC, 7 if store else 5)):
             image, pc = single_fixture(cfg, instruction, lambda code, addr=address: code.li(1, addr))
             runner.case(f"{'store' if store else 'load'}_{name}", image, expected_outcome="fail", trap=(pc, cause, address))
@@ -1873,14 +2549,124 @@ def run_suite(runner, cfg):
     csr_directed(runner, cfg)
     csr_traps(runner, cfg)
     csr_counters(runner, cfg)
+    platform_suite(runner, cfg)
+
+
+def baseline_inventory(results):
+    names = sorted(item["name"] for item in results if not item["name"].startswith(("platform_", "cli_irq_", "required_")))
+    digest = hashlib.sha256("\n".join(names).encode()).hexdigest()
+    return {"name": "required_baseline_inventory", "status": "pass" if len(names) == BASELINE_CASES and
+            digest == BASELINE_INVENTORY_SHA256 else "fail", "case_count": len(names),
+            "required_count": BASELINE_CASES, "sha256": digest, "required_sha256": BASELINE_INVENTORY_SHA256}
+
+
+class FixtureAudit:
+    fixture_only = True
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.results, self.deferred = [], []
+        self.traces, self.timings, self.summaries = {}, {}, {}
+        self.images = {}
+
+    def case(self, name, image, seed=1, req=0, rsp=0, fault=None, fault_addr=None, reset_after=None,
+             expected_outcome="pass", trap=None, same_as=None, **options):
+        check(name not in self.images, "重复fixture名称 " + name)
+        self.images[name] = hashlib.sha256(image.elf).hexdigest()
+        check(image.elf[:7] == b"\x7fELF\x01\x01\x01" and len(image.ram) == self.cfg.ram_bytes, "fixture格式错误")
+        if same_as is not None:
+            check(self.images[same_as] == self.images[name], "跨stall fixture不相同")
+        result = {"name": name, "status": "pass", "platform_tag": options.get("platform_tag")}
+        self.results.append(result)
+        try:
+            expected = reference(self.cfg, image, fault, fault_addr, reset_after,
+                                 irq_start=options.get("irq_start"), irq_end=options.get("irq_end"))
+            check(expected.outcome == expected_outcome, name + ": 静态fixture结果错误")
+            if trap is not None:
+                traps = [(e["event_pc_before"], e["event_trap_cause"], e["event_trap_tval"])
+                         for e in expected.events if e["event_kind"] == 1]
+                check(traps == [trap], name + ": 静态fixture异常错误")
+            self.traces[name] = expected.events
+            self.summaries[name] = {"cycles": 0}
+        except TimingRequired as error:
+            self.deferred.append({"name": name, "reason": str(error)})
+
+    def reject(self, name, data):
+        check(type(data) is bytes and len(data) > 0, "非法ELF fixture为空")
+        self.results.append({"name": "elf_" + name, "status": "pass"})
+
+    def watchdog(self, image):
+        expected = reference(self.cfg, image, event_limit=10, prefix=True)
+        check(expected.outcome == "timeout", "watchdog fixture意外退出")
+        self.results.append({"name": "watchdog", "status": "pass"})
+
+    def invalid_cli(self, image):
+        for name in invalid_cli_cases("fixture.elf", "protected.txt"):
+            self.results.append({"name": "cli_" + name, "status": "pass"})
+
+
+def model_selftest(cfg):
+    model = PlatformModel(cfg, irq_start=30, irq_end=40)
+    check(model.pretime(3) == 0 and model.pretime(12) == 9, "mtime reset/clock公式错误")
+    check(model.pending(29) == 0 and model.pending(30) == 0x800 and model.pending(40) == 0,
+          "外部level区间边界错误")
+    model.msip, model.compare = 1, 0
+    check(model.pending(31) == 0x888, "三个live source组合错误")
+    model.time = (7 << 32) | 0xFFFFFFFE
+    unit_edges = {"mem_accept_cycle": 3, "mem_complete_cycle": 4, "cycle": 5, "fetch_accept_cycle": 0}
+    model.transfer("store", cfg.mtime_addr, 4, 3, unit_edges)
+    check(model.time == (7 << 32) | 3 and model.pretime(5) == (7 << 32) | 3,
+          "低half写未覆盖本edge进位/保持另一prehalf")
+    model.clock, model.time = 2, (7 << 32) | 0xFFFFFFFE
+    model.transfer("store", cfg.mtime_addr + 4, 4, 9, unit_edges)
+    check(model.time == (9 << 32) | MASK and model.pretime(6) == 10 << 32,
+          "高half写优先级/64位rollover错误")
+    model = PlatformModel(cfg)
+    model.transfer("store", cfg.uart_tx_addr, 1, 0x123456A5, unit_edges)
+    end = 4 + 10 * cfg.uart_div
+    for edge, expected in ((end, 0), (end + 1, 1)):
+        edges = {"mem_accept_cycle": edge, "mem_complete_cycle": edge + 1, "cycle": edge + 2}
+        check(model.transfer("load", cfg.uart_status_addr, 4, 0, edges) == expected, "UART ready preedge错误")
+    check(model.tx_bytes == [0xA5] and model.frames[0]["stop"] == 4 + 9 * cfg.uart_div, "UART帧edge错误")
+    for kind, address, width in (("load", cfg.uart_tx_addr, 4), ("store", cfg.uart_status_addr, 4),
+                                 ("store", cfg.uart_tx_addr, 2), ("fetch", cfg.msip_addr, 4),
+                                 ("store", cfg.msip_addr, 1), ("load", cfg.mtime_addr + 8, 4)):
+        check(not model.permits(kind, address, width), "PMA非法访问未拒绝")
+    try:
+        model.transfer("load", cfg.mtime_addr, 4, 0, None)
+    except TimingRequired:
+        pass
+    else:
+        raise AssertionError("无bench timing错误放行live MMIO")
+
+
+def fixture_selftest(cfg):
+    model_selftest(cfg)
+    audit = FixtureAudit(cfg)
+    run_suite(audit, cfg)
+    inventory = baseline_inventory(audit.results)
+    check(inventory["status"] == "pass", "基线967用例及3个原覆盖gate必须完整保留")
+    check(REQUIRED_PLATFORM_CASES - {"irq_ram_wait", "irq_sync_fault", "uart_irq_wait", "timer_write_carry"} <=
+          {item.get("platform_tag") for item in audit.results}, "平台fixture固定清单缩水")
+    return {"suite": "kv32-platform", "fixture_version": 4, "self_test": "pass", "rtl_executed": False,
+            "fixture_checks": len(audit.results), "baseline": inventory,
+            "timing_deferred_count": len(audit.deferred), "timing_deferred": audit.deferred,
+            "limitations": "仅编码/布局/静态oracle及模型边界单元自检；live fixtures和5个等待/carry窗口校准须真实RTL时间，未伪造trace"}
 
 
 def main():
-    parser = argparse.ArgumentParser(description="KV32 CSR/RV32I定向及随机fixtures：独立40条RV32I与六Zicsr+MRET覆盖门槛；不调用构建、编译器或汇编器")
-    parser.add_argument("--sim", required=True, type=Path)
-    parser.add_argument("--build-dir", required=True, type=Path)
+    parser = argparse.ArgumentParser(description="KV32平台回归：保留970基线检查，独立CSR/IRQ/MMIO/UART时序oracle；不调用构建")
+    parser.add_argument("--sim", type=Path)
+    parser.add_argument("--build-dir", type=Path)
+    parser.add_argument("--self-test", action="store_true", help="仅内存fixture及oracle自检，不运行RTL或写文件")
     parser.add_argument("--timeout", type=float, default=30.0, help="external process timeout in seconds per case")
     args = parser.parse_args()
+    cfg = Config.load()
+    if args.self_test:
+        print(json.dumps(fixture_selftest(cfg), ensure_ascii=False, sort_keys=True))
+        return 0
+    if args.sim is None or args.build_dir is None:
+        parser.error("实际回归需要--sim和源码树之外的--build-dir")
     sim = args.sim.expanduser().resolve()
     build_dir = args.build_dir.expanduser().resolve()
     if not sim.is_file() or not os.access(sim, os.X_OK):
@@ -1890,7 +2676,6 @@ def main():
     if not (0 < args.timeout < float("inf")):
         parser.error("--timeout must be finite and positive")
     build_dir.mkdir(parents=True, exist_ok=True)
-    cfg = Config.load()
     runner = Runner(sim, build_dir, cfg, args.timeout)
     fatal = None
     try:
@@ -1911,14 +2696,25 @@ def main():
     runner.results.append({"name": "required_csr_address_coverage",
                            "status": "fail" if csr_coverage["missing_addresses"] else "pass",
                            "missing": csr_coverage["missing_addresses"]})
+    platform_coverage = runner.platform_coverage()
+    runner.results.append({"name": "required_platform_coverage", "status": "fail" if platform_coverage["missing"] else "pass",
+                           "missing": platform_coverage["missing"]})
+    runner.results.append(baseline_inventory(runner.results))
     failed = sum(item["status"] != "pass" for item in runner.results)
     status = int(failed != 0 or fatal is not None)
     results = {
-        "schema_version": 1, "suite": "kv32-csr", "fixture_version": 3,
-        "generator": "标准库RV32I/Zicsr编码器与独立Python指令/计数器oracle，非编译固件",
+        "schema_version": 1, "suite": "kv32-platform", "fixture_version": 4,
+        "generator": "标准库RV32I/Zicsr编码器与独立Python指令/计数器/IRQ/MMIO oracle，非编译固件",
         "config": cfg.__dict__, "sim": str(sim), "sim_sha256": hashlib.sha256(sim.read_bytes()).hexdigest(),
         "python": sys.version, "host": platform.platform(), "run_directory": str(runner.run_dir),
-        "coverage": coverage, "csr_coverage": csr_coverage,
+        "coverage": coverage, "csr_coverage": csr_coverage, "platform_coverage": platform_coverage,
+        "platform_timing_checks": {
+            "mtime": "reset post=0；最后写入post anchor加edge差减1得到pre；软件写只在MON完成edge覆盖整counter递增",
+            "reads": "MMIO数据仅从请求接受edge的独立pre状态预测；mip在CSR COMMIT pre采样；绝不输入DUT读值/cause",
+            "interrupts": "前event+1/reset末edge+1独立判断MEI>MSI>MTI；应报IRQ的event必须boundary+1且无fetch/data时序",
+            "uart": "成功TX completion C开始；C+DIV data0、C+9DIV stop、C+10DIV清busy；接受/STATUS须E>busy_end",
+            "waveform": "要求bench独立引脚解码decoded==tx==固定期望，帧错误/中止/pending为0；本runner不读取VCD",
+        },
         "counter_timing_checks": {
             "metadata_required": sorted(TIMING_KEYS), "initial_epoch_start_cycle": 2,
             "model": "reset后64位counter为0；以前事件post值加cycle差减1得到COMMIT/TRAP的pre值；不输入RTL CSR返回值",
@@ -1933,7 +2729,9 @@ def main():
                            "reference_event_limit": 2000, "sim_max_cycles_per_case": 100000,
                            "random_scratch_bytes": 64},
         "limitations": ["本阶段misa=0x40000100仅I，六Zicsr/MRET及WFI-as-NOP；A（含SC）仍为非法负例",
-                        "mip固定0；IRQ/A/MMIO不在范围，未集成外部差分ISA模型或完整架构测试套件",
+                        "A仍不实现；IRQ/MMIO由独立模型验证，但未集成Sail/ACT4或完整架构测试套件",
+                        "UART完整帧引脚采样和位周期错误由C++独立monitor报告；Python核对decoded/tx/固定期望及ready/backpressure时序",
+                        "保留RAM/CSR reset取消回归；本批UART固件均poll ready结束，尚未覆盖发送中reset及跨epoch字节累计",
                         "覆盖率基于真实validated traces，不宣称穷尽操作数、路径或架构合规性",
                         "bench必须提供cycle/epoch/epoch_start_cycle；模型不观测RTL内部counter，不忽略动态CSR字段",
                         "运行时构建与RTL回归由外部main负责；本runner不构建，工具版本及assertion-enabled构建须外部提供",
@@ -1948,8 +2746,8 @@ def main():
     print(json.dumps({"results": str(report_path), "run_directory": str(runner.run_dir),
                       "cases": [{"name": item["name"], "status": item["status"], "error": item.get("error")}
                                 for item in runner.results],
-                       "coverage": coverage, "csr_coverage": csr_coverage,
-                       "counter_timing_checks": results["counter_timing_checks"],
+                        "coverage": coverage, "csr_coverage": csr_coverage, "platform_coverage": platform_coverage,
+                        "counter_timing_checks": results["counter_timing_checks"],
                        "suite": results["suite"], "fixture_version": results["fixture_version"],
                        "passed": results["passed"], "failed": failed, "exit_status": status}, sort_keys=True))
     return status

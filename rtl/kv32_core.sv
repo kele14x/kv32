@@ -1,7 +1,10 @@
-// 当前核心实现 RV32I、Zicsr 和 MRET；中断与 A 扩展尚未实现。
+// 当前核心实现 RV32I、Zicsr、MRET 与机器级中断；A 扩展尚未实现。
 module kv32_core (
   input  logic clk,
   input  logic rst,
+  input  logic irq_msip,
+  input  logic irq_mtip,
+  input  logic irq_meip,
   output logic req_valid,
   input  logic req_ready,
   output kv32_pkg::mem_req_t req,
@@ -44,6 +47,8 @@ module kv32_core (
   logic decoded_rs1, decoded_rs2, decoded_rd;
   logic [31:0] result_q, next_pc_q, mem_addr_q, mem_rdata_q;
   logic [31:0] trap_cause_q, trap_tval_q;
+  logic trap_interrupt_q, irq_eligible;
+  logic [31:0] irq_cause;
   logic is_csr, is_csr_imm;
   logic csr_valid, csr_read, csr_write, csr_legal;
   logic retire, trap_enter, mret;
@@ -125,6 +130,11 @@ module kv32_core (
   kv32_csr u_csr (
     .clk,
     .rst,
+    .irq_msip,
+    .irq_mtip,
+    .irq_meip,
+    .irq_eligible,
+    .irq_cause,
     .csr_valid,
     .csr_addr,
     .csr_write,
@@ -373,10 +383,12 @@ module kv32_core (
       req = req_q;
       unique case (state_q)
         ST_BOUNDARY: begin
-          pma_valid = (pc_q[1:0] == 2'b00);
-          pma.addr = pc_q;
-          pma.size = 2'd2;
-          pma.kind = PMA_FETCH;
+          if (!irq_eligible) begin
+            pma_valid = (pc_q[1:0] == 2'b00);
+            pma.addr = pc_q;
+            pma.size = 2'd2;
+            pma.kind = PMA_FETCH;
+          end
         end
         ST_FETCH_REQ, ST_MEMORY_REQ: req_valid = 1'b1;
         ST_FETCH_WAIT, ST_MEMORY_WAIT: rsp_ready = 1'b1;
@@ -404,7 +416,7 @@ module kv32_core (
       event_trace.rs2_addr = rs2_addr_q;
       event_trace.rs1_data = rs1_data_q;
       event_trace.rs2_data = rs2_data_q;
-      // 同边沿的 CSR 写入、MRET 与异常入口快照统一取自 bank 的组合下一状态。
+      // 同边沿的 CSR 写入、MRET 与陷阱入口快照统一取自 bank 的组合下一状态。
       event_trace.mstatus = post_mstatus;
       event_trace.mepc = post_mepc;
       event_trace.mcause = post_mcause;
@@ -439,7 +451,7 @@ module kv32_core (
           event_trace.mem_wdata = req_q.wdata;
         end
       end else begin
-        event_trace.kind = EVENT_EXCEPTION;
+        event_trace.kind = trap_interrupt_q ? EVENT_INTERRUPT : EVENT_EXCEPTION;
         event_trace.pc_after = csr_mtvec;
         event_trace.trap_cause = trap_cause_q;
         event_trace.trap_tval = trap_tval_q;
@@ -470,6 +482,7 @@ module kv32_core (
       mem_rdata_q <= '0;
       trap_cause_q <= '0;
       trap_tval_q <= '0;
+      trap_interrupt_q <= 1'b0;
       order_q <= '0;
       event_valid_q <= 1'b0;
       trace_q <= '0;
@@ -495,7 +508,13 @@ module kv32_core (
           mem_rdata_q <= '0;
           trap_cause_q <= '0;
           trap_tval_q <= '0;
-          if (pc_q[1:0] != 2'b00) begin
+          trap_interrupt_q <= 1'b0;
+          // 仅在边界先接收中断，保存下一待执行 PC；不启动取指或 PMA 检查。
+          if (irq_eligible) begin
+            trap_interrupt_q <= 1'b1;
+            trap_cause_q <= irq_cause;
+            state_q <= ST_TRAP;
+          end else if (pc_q[1:0] != 2'b00) begin
             trap_cause_q <= 32'd0;
             trap_tval_q <= pc_q;
             state_q <= ST_TRAP;
@@ -662,6 +681,7 @@ module kv32_core (
   logic sim_stalled_q;
   logic sim_store_completed_q;
   logic sim_illegal_csr_q;
+  logic sim_response_error_q;
   mem_req_t sim_previous_req_q;
   state_t sim_previous_state_q;
 
@@ -687,6 +707,7 @@ module kv32_core (
       sim_stalled_q <= 1'b0;
       sim_store_completed_q <= 1'b0;
       sim_illegal_csr_q <= 1'b0;
+      sim_response_error_q <= 1'b0;
       sim_previous_req_q <= '0;
       sim_previous_state_q <= ST_BOUNDARY;
       assert (!req_valid && !rsp_ready && !pma_valid && !event_valid
@@ -697,6 +718,7 @@ module kv32_core (
       sim_store_completed_q <= (state_q == ST_MEMORY_WAIT)
                             && rsp_fire && !rsp.error && is_store;
       sim_illegal_csr_q <= (state_q == ST_EXECUTE) && csr_valid && !csr_legal;
+      sim_response_error_q <= rsp_fire && rsp.error;
       sim_previous_req_q <= req;
       sim_previous_state_q <= state_q;
       if (sim_stalled_q) begin
@@ -707,8 +729,13 @@ module kv32_core (
         assert (state_q == ST_COMMIT)
           else $fatal(1, "Successful store did not proceed directly to COMMIT");
       end
+      if (sim_response_error_q) begin
+        assert (trap_enter && !trap_interrupt_q && !retire)
+          else $fatal(1, "总线响应错误必须进入同步异常，不得退休或被中断替代");
+      end
       if (sim_illegal_csr_q) begin
-        assert (trap_enter && !retire && !mret && !csr_valid && !csr_write
+        assert (trap_enter && !trap_interrupt_q && !retire && !mret
+                && !csr_valid && !csr_write
                 && (trap_cause_q == 32'd2) && (trap_tval_q == 32'b0))
           else $fatal(1, "非法 CSR 访问必须无显式写入地进入异常");
       end
@@ -721,13 +748,36 @@ module kv32_core (
         end
       end
       if (sim_previous_state_q == ST_TRAP) begin
-        assert (event_valid && (trace.kind == EVENT_EXCEPTION) && !trace.rd_write
-                && (trace.rd_addr == 5'b0) && (trace.rd_data == 32'b0)
+        assert (event_valid
+                && (trace.kind == (trap_interrupt_q ? EVENT_INTERRUPT : EVENT_EXCEPTION))
+                && !trace.rd_write && (trace.rd_addr == 5'b0) && (trace.rd_data == 32'b0)
                 && (trace.mem_rmask == 4'b0) && (trace.mem_wmask == 4'b0)
                 && !trace.csr_valid && (trace.csr_addr == 12'b0)
                 && !trace.csr_read && !trace.csr_write
                 && (trace.csr_rdata == 32'b0) && (trace.csr_wdata == 32'b0))
-          else $fatal(1, "TRAP emitted an invalid exception event");
+          else $fatal(1, "TRAP 事件类型或副作用不正确，同步异常不得退休");
+      end
+      if (event_valid && (trace.kind == EVENT_INTERRUPT)) begin
+        assert ((sim_previous_state_q == ST_TRAP)
+                && !trace.insn_valid && (trace.insn == 32'b0)
+                && (trace.rs1_addr == 5'b0) && (trace.rs2_addr == 5'b0)
+                && (trace.rs1_data == 32'b0) && (trace.rs2_data == 32'b0)
+                && !trace.rd_write && (trace.rd_addr == 5'b0) && (trace.rd_data == 32'b0)
+                && !trace.mem_valid && (trace.mem_kind == 3'b0)
+                && (trace.mem_addr == 32'b0)
+                && (trace.mem_rmask == 4'b0) && (trace.mem_wmask == 4'b0)
+                && (trace.mem_rdata == 32'b0) && (trace.mem_wdata == 32'b0)
+                && !trace.csr_valid && (trace.csr_addr == 12'b0)
+                && !trace.csr_read && !trace.csr_write
+                && (trace.csr_rdata == 32'b0) && (trace.csr_wdata == 32'b0))
+          else $fatal(1, "中断事件不得携带指令、寄存器、访存或显式 CSR 字段");
+        assert ((trace.trap_cause == 32'h8000000b)
+                || (trace.trap_cause == 32'h80000003)
+                || (trace.trap_cause == 32'h80000007))
+          else $fatal(1, "中断原因必须为 MEI、MSI 或 MTI");
+        assert ((trace.trap_tval == 32'b0) && (trace.mtval == 32'b0)
+                && (trace.mepc == trace.pc_before) && (trace.mcause == trace.trap_cause))
+          else $fatal(1, "中断入口必须保存恢复 PC、锁存原因并清零 mtval");
       end
       if ((sim_previous_state_q == ST_COMMIT) || (sim_previous_state_q == ST_TRAP)) begin
         assert ((trace.mstatus == post_mstatus) && (trace.mepc == post_mepc)
@@ -771,6 +821,18 @@ module kv32_core (
         assert (!sim_outstanding_q)
           else $fatal(1, "Architectural event with an outstanding transaction");
         sim_instruction_pending_q <= 1'b0;
+      end
+      if ((state_q == ST_BOUNDARY) && irq_eligible) begin
+        assert (!req_valid && !pma_valid)
+          else $fatal(1, "边界中断必须先于下一次取指及 PMA 检查");
+      end
+      if (state_q == ST_TRAP) begin
+        assert (!retire && !mret && !csr_valid && !csr_write)
+          else $fatal(1, "陷阱入口不得退休或执行显式 CSR 写入");
+        if (trap_interrupt_q) begin
+          assert ((sim_previous_state_q == ST_BOUNDARY) && !sim_instruction_pending_q)
+            else $fatal(1, "中断只能从无在途指令的边界进入，不得打断总线等待");
+        end
       end
       if (csr_valid) begin
         assert (inst_valid_q && !req_valid && !rsp_ready && !pma_valid && !trap_enter)
