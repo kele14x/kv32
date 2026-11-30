@@ -12,11 +12,14 @@ OBJ_DIR := $(BUILD_DIR)/obj
 RTL := $(ROOT)/rtl/kv32_pkg.sv $(ROOT)/rtl/kv32_csr.sv $(ROOT)/rtl/kv32_core.sv $(ROOT)/rtl/kv32_pma.sv $(ROOT)/rtl/kv32_mmio.sv $(ROOT)/rtl/kv32_platform.sv $(ROOT)/sim/kv32_sim_top.sv
 VFLAGS := --assert -Wall --top-module kv32_sim_top -I$(GEN_DIR)
 
-.PHONY: all help configure lint build test peripheral-test
+.PHONY: all help configure viewer-config lint build test peripheral-test
 all: test
 
 help:
-	@printf '%s\n' 'make lint: strict RTL lint with assertions' 'make build: build the Verilator simulator' 'make test: run RV32IA, CSR, interrupt, MMIO and UART regressions' 'make peripheral-test: direct peripheral backpressure, reset and UART waveform tests' 'Optional BUILD_DIR=/absolute/external/path; default is a fresh temporary directory' 'misa advertises I+A. Synthesizable RAM, synthesis validation, Sail/ACT4 and FPGA integration remain pending.'
+	@printf '%s\n' 'make viewer-config: refresh the in-tree RTL viewer header (Python only)' 'make lint: strict RTL lint with assertions' 'make build: build the Verilator simulator' 'make test: run RV32IA, CSR, interrupt, MMIO and UART regressions' 'make peripheral-test: direct peripheral backpressure, reset and UART waveform tests' 'Optional BUILD_DIR=/absolute/external/path; default is a fresh temporary directory' 'misa advertises I+A. Synthesizable RAM, synthesis validation, Sail/ACT4 and FPGA integration remain pending.'
+
+viewer-config:
+	$(PYTHON) "$(ROOT)/tools/configure.py" --viewer
 
 configure:
 	$(PYTHON) "$(ROOT)/tools/configure.py" --build-dir "$(BUILD_DIR)" --verilator "$(VERILATOR)" --cxx "$(CXX)"

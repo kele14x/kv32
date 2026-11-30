@@ -25,13 +25,17 @@ def generated(path, text):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--build-dir", required=True, type=Path)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--build-dir", type=Path)
+    mode.add_argument("--viewer", action="store_true",
+                      help="refresh config/kv32_config.svh for the RTL viewer without build tools")
     parser.add_argument("--verilator", default="verilator")
     parser.add_argument("--cxx", default="clang++")
     args = parser.parse_args()
-    build = args.build_dir.resolve()
-    if build == ROOT or ROOT in build.parents:
-        parser.error("BUILD_DIR must be outside the source tree")
+    if args.build_dir is not None:
+        build = args.build_dir.resolve()
+        if build == ROOT or ROOT in build.parents:
+            parser.error("BUILD_DIR must be outside the source tree")
     raw = json.loads((ROOT / "config/platform.json").read_text())
     keys = ("ram_base", "ram_bytes", "reset_pc", "mtvec_reset", "test_tohost", "clock_hz",
             "msip_addr", "mtimecmp_addr", "mtime_addr", "uart_tx_addr", "uart_status_addr", "uart_div")
@@ -57,11 +61,17 @@ def main():
         if any(address < other + length and other < address + span for other, length in regions):
             parser.error(f"{key} 与其他内存/寄存器区域重叠")
         regions.append((address, span))
-    out = build / "generated"
-    out.mkdir(parents=True, exist_ok=True)
     sv = "// Generated from config/platform.json; do not edit.\n"
     for key in keys[:4] + keys[6:]:
         sv += f"localparam logic [31:0] {key.upper()} = 32'h{values[key]:08x};\n"
+    if args.viewer:
+        header = ROOT / "config/kv32_config.svh"
+        if not header.exists() or header.read_text() != sv:
+            header.write_text(sv)
+        print(f"Configured RTL viewer header: {header}")
+        return 0
+    out = build / "generated"
+    out.mkdir(parents=True, exist_ok=True)
     cpp = "// Generated from config/platform.json; do not edit.\n#pragma once\n#include <cstdint>\nnamespace kv32 {\n"
     for key in keys:
         cpp += f"inline constexpr uint32_t {key.upper()} = 0x{values[key]:08x}u;\n"

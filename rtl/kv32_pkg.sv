@@ -1,5 +1,4 @@
 package kv32_pkg;
-  // Generated from config/platform.json into the external build directory.
   `include "kv32_config.svh"
 
   typedef enum logic [2:0] {

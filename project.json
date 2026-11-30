@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "name": "kv32",
+  "sources": [
+    "rtl/kv32_pkg.sv",
+    "rtl/kv32_csr.sv",
+    "rtl/kv32_core.sv",
+    "rtl/kv32_pma.sv",
+    "rtl/kv32_mmio.sv",
+    "rtl/kv32_platform.sv"
+  ],
+  "includeDirs": ["config"],
+  "defines": {"SYNTHESIS": "1"},
+  "top": "kv32_platform",
+  "topParameters": {},
+  "compilationUnitMode": "single"
+}

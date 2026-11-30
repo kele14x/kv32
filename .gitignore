@@ -3,3 +3,4 @@
 /*.pre-review-backup.md
 __pycache__/
 *.pyc
+/config/kv32_config.svh
