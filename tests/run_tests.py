@@ -159,15 +159,16 @@ def csr_normalize(address, candidate):
     return candidate
 
 
-def validate_timings(timings):
+def validate_timings(timings, initial_start=2):
     previous = None
     for index, timing in enumerate(timings):
         check(set(timing) == TIMING_KEYS, f"timing field set at event {index}")
         check(all(type(value) is int and 0 <= value < 1 << 64 for value in timing.values()),
               "invalid unsigned timing metadata")
         cycle, epoch, start = (timing[key] for key in ("cycle", "epoch", "epoch_start_cycle"))
-        check(2 <= start < cycle and (start == 2 if epoch == 0 else start > 2),
-              "epoch_start_cycle must identify the last reset rising edge (initially 2)")
+        check(initial_start <= start < cycle and
+              (start == initial_start if epoch == 0 else start > initial_start),
+              "epoch_start_cycle must identify the last reset rising edge (initially --reset-cycles)")
         if previous is None:
             check(epoch in (0, 1), "first trace epoch is not reachable by the one-reset bench")
         else:
@@ -680,7 +681,7 @@ class Reference:
 
 
 def reference(cfg, image, fault=None, fault_addr=None, reset_after=None, event_limit=2000, prefix=False,
-              timings=None, irq_start=None, irq_end=None, reset_at=None):
+              timings=None, irq_start=None, irq_end=None, reset_at=None, initial_epoch_start=2):
     # reset_at: {"events", "accepted", "completed", "timing"} 描述 --reset-at-cycle 时 bench 观测到的
     # 激励点。状态只随“请求接受/请求完成/事件”三类动作单调推进，因此三元组在顺序模型中唯一定位
     # 复位位置：到达该三元组后的下一个动作（接受请求或产生事件）被复位取代；若三元组表示请求
@@ -697,12 +698,13 @@ def reference(cfg, image, fault=None, fault_addr=None, reset_after=None, event_l
     pc, order, epoch = cfg.reset_pc, 0, 0
     counter_checks = {key: 0 for key in ("timed_events", "mcycle_reads", "minstret_reads", "counter_writes")}
     bank = CSRBank(cfg, counter_checks)
-    peripheral = PlatformModel(cfg, irq_start=irq_start, irq_end=irq_end)
-    epoch_start = 2
+    peripheral = PlatformModel(cfg, initial_epoch_start, irq_start=irq_start, irq_end=irq_end)
+    epoch_start = initial_epoch_start
     irq_boundaries = []
+    preempted = []
     prior_tx, prior_frames = [], []
     if timings is not None:
-        validate_timings(timings)
+        validate_timings(timings, initial_epoch_start)
     if reset_at is not None:
         check(reset_after is None, "reset_after 与 reset_at 互斥")
         check(reset_at["accepted"] in (reset_at["completed"], reset_at["completed"] + 1),
@@ -714,7 +716,8 @@ def reference(cfg, image, fault=None, fault_addr=None, reset_after=None, event_l
         details = {"observed": sorted(peripheral.observed), "tx_bytes": peripheral.tx_bytes,
                    "frames": peripheral.frames, "busy_reads": peripheral.busy_reads,
                    "backpressure": peripheral.backpressure, "irq_boundaries": irq_boundaries,
-                   "all_tx_bytes": prior_tx + peripheral.tx_bytes, "reset_epoch_frames": prior_frames}
+                   "all_tx_bytes": prior_tx + peripheral.tx_bytes, "reset_epoch_frames": prior_frames,
+                   "irq_preempted_by_reset": bool(preempted)}
         return Reference(events, requests, counts, outcome, counter_checks, details)
 
     def read(address):
@@ -782,6 +785,12 @@ def reference(cfg, image, fault=None, fault_addr=None, reset_after=None, event_l
                 pending = peripheral.pending(boundary) & bank.values[0x304]
                 cause = next((cause for cause in REQUIRED_IRQ_CAUSES if pending & (1 << (cause & 31))), None)
                 if cause is not None:
+                    if timing is not None and timing is (reset_at or {}).get("timing"):
+                        # 复位沿不晚于本应的 TRAP 沿：中断事件被复位取代，不计入 IRQ boundary。
+                        check(at_reset_point() and timing["cycle"] <= boundary + 1,
+                              f"复位点与 IRQ boundary={boundary} 不一致")
+                        preempted.append(boundary)
+                        raise Trap(cause, 0)
                     check(timing is not None and timing["cycle"] == boundary + 1,
                           f"漏报/延迟IRQ：boundary={boundary}，预期cause={cause:#x}、event={boundary + 1}")
                     irq_boundaries.append({"boundary": boundary, "cause": cause, "pc": pc, "pending": pending})
@@ -1050,20 +1059,15 @@ def single_fixture(cfg, instruction, setup=None, probe=None, initial=None, obser
 
 
 def compare_events(actual, expected):
+    # 取指异常没有已译码的访存操作：mem_* 描述符按“未使用字段为零”（§10.1）严格比对。
     check(len(actual) == len(expected), f"event count {len(actual)} != {len(expected)}")
     for index, (observed, wanted) in enumerate(zip(actual, expected)):
-        target = dict(wanted)
-        if wanted["event_kind"] == 1 and not wanted["event_insn_valid"]:
-            descriptor = observed["event_mem_valid"]
-            check(descriptor in (0, 1), "invalid fetch-fault memory descriptor")
-            target["event_mem_valid"] = descriptor
-            target["event_mem_addr"] = wanted["event_pc_before"] if descriptor else 0
-        for key, value in target.items():
+        for key, value in wanted.items():
             check(observed[key] == value,
                   f"event {index} pc={wanted['event_pc_before']:#010x} {key}: {observed[key]} != {value}")
 
 
-def read_trace(path, cycles):
+def read_trace(path, cycles, initial_start=2):
     events, timings = [], []
     last_cycle = 0
     for line_number, line in enumerate(path.read_text().splitlines(), 1):
@@ -1089,15 +1093,16 @@ def read_trace(path, cycles):
         expected_order = previous["event_order"] + 1 if previous and previous["epoch"] == item["epoch"] else 0
         check(item["event_order"] == expected_order, "event_order is not contiguous within reset epoch")
         events.append(item)
-    validate_timings(timings)
+    validate_timings(timings, initial_start)
     return events, timings
 
 
 class Runner:
-    def __init__(self, sim, build_dir, cfg, timeout):
+    def __init__(self, sim, build_dir, cfg, timeout, random_seeds=()):
         self.sim = sim
         self.cfg = cfg
         self.timeout = timeout
+        self.random_seeds = tuple(random_seeds)
         self.run_dir = Path(tempfile.mkdtemp(prefix="rv32ia-", dir=build_dir))
         self.results = []
         self.traces = {}
@@ -1140,7 +1145,8 @@ class Runner:
             check(report["stallcycles"] == report["req_stall_cycles"] + report["rsp_stall_cycles"],
                   "stall cycles double counted")
             check(report["stallcycles"] <= report["cycles"], "impossible stall cycle total")
-            events, timings = read_trace(trace, report["cycles"])
+            check(type(report.get("reset_cycles")) is int and report["reset_cycles"] >= 2, "缺少 reset_cycles 摘要")
+            events, timings = read_trace(trace, report["cycles"], report["reset_cycles"])
             check(report["retirements"] == sum(e["event_kind"] == 0 for e in events), "retirement accounting")
             check(report["exceptions"] == sum(e["event_kind"] == 1 for e in events), "exception accounting")
             check(report["interrupts"] == sum(e["event_kind"] == 2 for e in events), "interrupt accounting")
@@ -1213,6 +1219,10 @@ class Runner:
                   "UART独立引脚解码/成功写入序列与固件期望不符")
             check(report["uart_frame_errors"] == report["uart_aborted_frames"] == report["uart_pending"] == 0,
                   "UART帧错误、reset中止或固件结束时仍有未完成帧")
+            # 逐帧时序：引脚解码到的每个起始位下降沿必须恰好落在 oracle 预测的 TX 完成沿；
+            # 结合 C++ 监视器的逐拍电平检查，数据位/停止位边界精确到时钟。
+            check(report["uart_frame_starts"] == [f["start"] for f in checks["reset_epoch_frames"] + checks["frames"]],
+                  "UART 帧起始沿与 oracle 预测不符")
             if checks["frames"]:
                 check(self.timings[name][-1]["cycle"] > checks["frames"][-1]["end"], "tohost早于完整UART帧")
             if irq_causes is not None:
@@ -1263,18 +1273,25 @@ class Runner:
             result["error"] = str(error)
 
     def robust_case(self, name, image, seed, req, rsp, reset_at_cycle=None, rand_init=None,
-                    uart_expected=(), same_as=None):
-        options = ["--seed", str(seed), "--max-cycles", "100000", "--req-stall", str(req), "--rsp-stall", str(rsp)]
+                    uart_expected=(), same_as=None, irq_start=None, irq_end=None, reset_cycles=2,
+                    bus_noise=False, tag=None):
+        options = ["--seed", str(seed), "--max-cycles", "100000", "--req-stall", str(req), "--rsp-stall", str(rsp),
+                   "--reset-cycles", str(reset_cycles), "--bus-noise", str(int(bus_noise))]
         if reset_at_cycle is not None:
             options += ["--reset-at-cycle", str(reset_at_cycle)]
         if rand_init is not None:
             options += ["--rand-init", str(rand_init)]
+        if irq_start is not None:
+            options += ["--irq-start", str(irq_start), "--irq-end", str(irq_end)]
         result, report, events = self.invoke(name, image.elf, options)
+        result["robust_tag"] = tag
         if report is None:
             return
         try:
             check(report["seed"] == seed and report["req_stall"] == req and report["rsp_stall"] == rsp and
                   report["reset_at_cycle"] == reset_at_cycle and report["rand_init"] == rand_init and
+                  report["reset_cycles"] == reset_cycles and report["bus_noise"] == bus_noise and
+                  report["irq_start"] == irq_start and report["irq_end"] == irq_end and
                   report["reset_after_request"] is None and report["fault"] is None,
                   "simulator changed requested robust options")
             point = report["reset_point"]
@@ -1289,7 +1306,8 @@ class Runner:
                 reset_at = {"events": point["events"], "accepted": point["accepted"],
                             "completed": point["completed"], "timing": timing}
                 result["reset_state"] = point["state"]
-            expected = reference(self.cfg, image, reset_at=reset_at, timings=self.timings[name])
+            expected = reference(self.cfg, image, reset_at=reset_at, timings=self.timings[name],
+                                 irq_start=irq_start, irq_end=irq_end, initial_epoch_start=reset_cycles)
             check(expected.outcome in ("pass", "fail"), "robust fixture oracle did not terminate")
             check(report["outcome"] == expected.outcome, f"unexpected simulator outcome {report['outcome']}")
             check(result["returncode"] == (0 if expected.outcome == "pass" else 1), "unexpected exit status")
@@ -1302,16 +1320,19 @@ class Runner:
             frames = checks["reset_epoch_frames"]
             aborted = int(reset_at_cycle is not None and bool(frames) and reset_at_cycle <= frames[-1]["end"])
             decoded = [f["byte"] for f in (frames[:-1] if aborted else frames)] + checks["tx_bytes"]
+            starts = [f["start"] for f in (frames[:-1] if aborted else frames) + checks["frames"]]
             check(checks["tx_bytes"] == list(uart_expected), "复位后固件 UART 输出与期望不符")
             check(report["uart_tx_bytes"] == checks["all_tx_bytes"], "UART 成功写入序列与 oracle 不符")
             check(report["uart_decoded_bytes"] == decoded, "UART 引脚解码序列与 oracle 不符")
+            check(report["uart_frame_starts"] == starts, "UART 帧起始沿与 oracle 预测不符")
             check(report["uart_aborted_frames"] == aborted and report["uart_frame_errors"] == 0 and
                   not report["uart_pending"], "UART 中止帧/帧错误/残留帧与 oracle 不符")
             result["uart_aborted"] = aborted
+            result["irq_preempted"] = checks["irq_preempted_by_reset"]
             if same_as is not None:
                 check(events == self.traces.get(same_as) and
                       report["cycles"] == self.summaries.get(same_as, {}).get("cycles"),
-                      "随机初值改变了架构 trace 或周期数（存在漏复位状态）")
+                      "随机初值/总线噪声改变了架构 trace 或周期数（漏复位或依赖了 don't-care 信号）")
             result["status"] = "pass"
         except (AssertionError, KeyError, ValueError, TypeError) as error:
             result["error"] = str(error)
@@ -1321,14 +1342,21 @@ class Runner:
         states = {state: sum(item.get("reset_state") == state for item in valid) for state in ROBUST_RESET_STATES}
         aborted = sum(item.get("uart_aborted", 0) for item in valid)
         rand_cases = sum("_rand_init_" in item["name"] for item in valid)
+        tags = {tag: sum(item.get("robust_tag") == tag for item in valid) for tag in ROBUST_REQUIRED_TAGS}
+        preempted = sum(bool(item.get("irq_preempted")) for item in valid)
         missing = [state for state, count in states.items() if not count]
         if not aborted:
             missing.append("uart_frame_abort")
+        if not preempted:
+            missing.append("irq_preempted_by_reset")
         if rand_cases < 4 * len(ROBUST_RAND_INIT_SEEDS):
             missing.append(f"rand_init: {rand_cases}/{4 * len(ROBUST_RAND_INIT_SEEDS)}")
-        return {"scope": "--reset-at-cycle 复位状态分类与 --rand-init 结果，仅统计 oracle 逐字段通过的用例",
-                "reset_state_counts": states, "uart_aborted_frames": aborted,
+        missing += [f"{tag}: {tags[tag]}/{count}" for tag, count in ROBUST_REQUIRED_TAGS.items() if tags[tag] < count]
+        return {"scope": "--reset-at-cycle 复位状态分类、--rand-init、--bus-noise、长复位、复位+中断与扩展随机程序，仅统计 oracle 逐字段通过的用例",
+                "reset_state_counts": states, "uart_aborted_frames": aborted, "irq_preempted_by_reset": preempted,
                 "rand_init_cases": rand_cases, "rand_init_seeds": list(ROBUST_RAND_INIT_SEEDS),
+                "tag_counts": tags, "required_tag_counts": ROBUST_REQUIRED_TAGS,
+                "random_seeds": list(self.random_seeds),
                 "reset_cases": sum(item.get("reset_state") is not None for item in valid), "missing": missing}
 
     def coverage(self):
@@ -1799,12 +1827,19 @@ def rv32i_faults(runner, cfg):
                     expected_outcome="fail", trap=(pc, 2, 0))
 
 
-def random_fixture(cfg, seed, batch):
+BASELINE_RANDOM_REGISTERS = tuple(range(9))
+# 扩展随机寄存器池：除 fixture 保留的 x20(基址)、x22-x24(临时/分支探针)、x29-x31(expect/finish) 外全部可用。
+EXTENDED_RANDOM_REGISTERS = tuple(r for r in range(32) if r not in (20, 22, 23, 24, 29, 30, 31))
+
+
+def random_fixture(cfg, seed, batch, registers=BASELINE_RANDOM_REGISTERS):
     rng = random.Random((seed << 8) | batch)
     code = Code(cfg.text)
-    values = [0] + [rng.getrandbits(32) for _ in range(8)]
-    for register in range(1, 9):
-        code.li(register, values[register])
+    values = [0] * 32
+    for register in registers:
+        if register:
+            values[register] = rng.getrandbits(32)
+            code.li(register, values[register])
     base = cfg.data + 32
     code.li(20, base)
     initial = {cfg.data + 4 * index: rng.getrandbits(32) for index in range(16)}
@@ -1812,7 +1847,7 @@ def random_fixture(cfg, seed, batch):
     operations = list(OP_REG) + list(OP_IMM) + list(LOADS) + list(STORES) + list(BRANCHES)
     rng.shuffle(operations)
     for name in operations:
-        rs1, rs2, rd = (rng.randrange(9) for _ in range(3))
+        rs1, rs2, rd = (rng.choice(registers) for _ in range(3))
         if name in OP_REG or name in OP_IMM:
             if name in OP_REG:
                 instruction = alu_register(name, rd, rs1, rs2)
@@ -2486,18 +2521,7 @@ def platform_interrupts(runner, cfg):
     code.finish(cfg)
     platform_pair(runner, cfg, "irq_timer", fixture(cfg, code, handler=irq_handler(cfg)), irq_causes=(0x80000007,))
     for tag in ("irq_external", "irq_priority"):
-        code = Code(cfg.text)
-        if tag == "irq_priority":
-            mmio_write(code, cfg.msip_addr, 1)
-            mmio_write(code, cfg.mtimecmp_addr, 0)
-            mmio_write(code, cfg.mtimecmp_addr + 4, 0)
-        csr_set(code, 0x304, 0x888 if tag == "irq_priority" else 0x800)
-        csr_set(code, 0x300, 8)
-        code.emit(csr_instruction("CSRRS", 4, 0x344))
-        code.expect(cfg, 4, 0x800)
-        code.expect(cfg, 24, 3 if tag == "irq_priority" else 1)
-        code.finish(cfg)
-        platform_pair(runner, cfg, tag, fixture(cfg, code, handler=irq_handler(cfg)), irq_start=3, irq_end=90000,
+        platform_pair(runner, cfg, tag, irq_level_fixture(cfg, tag), irq_start=3, irq_end=90000,
                       irq_causes=REQUIRED_IRQ_CAUSES if tag == "irq_priority" else (0x8000000B,))
 
 
@@ -3259,15 +3283,21 @@ def reset_store_fixture(cfg):
 ROBUST_RESET_STATES = ("boundary", "decode_execute", "ram_request_wait", "ram_outstanding",
                        "mmio_request_wait", "mmio_outstanding", "response_to_event", "amo_between_phases")
 ROBUST_RAND_INIT_SEEDS = (1, 0x5EED, 0x7FFFFFFF)
+# 扩展随机程序默认种子（始终运行）；--random-seed 追加的种子只增加用例，不改变门槛。
+ROBUST_DEFAULT_RANDOM_SEEDS = (0x1234, 0xBEEF)
+ROBUST_REQUIRED_TAGS = {"random_ext": 6, "noise": 9, "long_reset": 3, "irq_reset": 10}
 
 
-def robust_reset_cycles(cfg, events, timings, uart=False):
+def robust_reset_cycles(cfg, events, timings, uart=False, first=3):
     """从无复位基线的真实 bench 时序挑选复位沿，覆盖总线/流水各状态；只是激励选择，不是期望值。
     轮询循环中同一 PC 只取前两次出现，使用例数不随 UART 分频增长。"""
     final = timings[-1]["cycle"]
     picks = set()
     occurrences = {}
     for e, t in zip(events[:-1], timings[:-1]):
+        if e["event_kind"] == 2:
+            # 中断入口：BOUNDARY 判定沿与 TRAP 沿上复位，中断应被复位取代。
+            picks.update((t["cycle"] - 1, t["cycle"]))
         occurrences[e["event_pc_before"]] = occurrences.get(e["event_pc_before"], 0) + 1
         if occurrences[e["event_pc_before"]] > 2:
             continue
@@ -3281,31 +3311,80 @@ def robust_reset_cycles(cfg, events, timings, uart=False):
         for e, t in zip(events, timings):
             if e["event_mem_addr"] == cfg.uart_tx_addr and e["event_mem_wmask"]:
                 picks.add(t["mem_complete_cycle"] + 5 * cfg.uart_div)
-    return sorted(c for c in picks if 3 <= c < final)
+    return sorted(c for c in picks if first <= c < final)
+
+
+def irq_level_fixture(cfg, tag):
+    code = Code(cfg.text)
+    if tag == "irq_priority":
+        mmio_write(code, cfg.msip_addr, 1)
+        mmio_write(code, cfg.mtimecmp_addr, 0)
+        mmio_write(code, cfg.mtimecmp_addr + 4, 0)
+    csr_set(code, 0x304, 0x888 if tag == "irq_priority" else 0x800)
+    csr_set(code, 0x300, 8)
+    code.emit(csr_instruction("CSRRS", 4, 0x344))
+    code.expect(cfg, 4, 0x800)
+    code.expect(cfg, 24, 3 if tag == "irq_priority" else 1)
+    code.finish(cfg)
+    return fixture(cfg, code, handler=irq_handler(cfg))
 
 
 def robust_suite(runner, cfg):
-    """任意时刻复位与随机初值回归；名称前缀 robust_ 不属于 967 用例基线清单。"""
+    """任意时刻复位、随机初值、总线噪声、长复位、复位+中断与扩展随机程序；
+    名称前缀 robust_ 不属于 967 用例基线清单。"""
     amo_image, _ = atomic_reset_fixture(cfg, True)
-    fixtures = (("store", reset_store_fixture(cfg), 48, 11, 23, (), False),
-                ("amo", amo_image, 61, 7, 19, (), False),
-                ("uart", uart_fixture(cfg, b"KV!"), 5, 3, 0, tuple(b"KV!"), True))
-    for label, image, seed, req, rsp, payload, uart in fixtures:
+    boot = boot_fixture(cfg)
+    irq_image = irq_level_fixture(cfg, "irq_priority")
+    irq = {"irq_start": 3, "irq_end": 90000}
+    fixtures = (("store", reset_store_fixture(cfg), 48, 11, 23, (), False, {}, None),
+                ("amo", amo_image, 61, 7, 19, (), False, {}, None),
+                ("uart", uart_fixture(cfg, b"KV!"), 5, 3, 0, tuple(b"KV!"), True, {}, None),
+                ("irq", irq_image, 13, 5, 9, (), False, irq, "irq_reset"))
+    for label, image, seed, req, rsp, payload, uart, extra, tag in fixtures:
         base = f"robust_{label}_baseline"
-        runner.robust_case(base, image, seed, req, rsp, uart_expected=payload)
+        runner.robust_case(base, image, seed, req, rsp, uart_expected=payload, tag=tag, **extra)
         if runner.results[-1]["status"] != "pass":
             continue
-        for cycle in robust_reset_cycles(cfg, runner.traces[base], runner.timings[base], uart):
+        cycles = robust_reset_cycles(cfg, runner.traces[base], runner.timings[base], uart)
+        if tag == "irq_reset":
+            # 保留中断入口附近（±3 拍）全部复位沿，其余均匀抽样，控制用例数。
+            irq_edges = [t["cycle"] for e, t in zip(runner.traces[base], runner.timings[base]) if e["event_kind"] == 2]
+            near = [c for c in cycles if any(abs(c - edge) <= 3 for edge in irq_edges)]
+            far = [c for c in cycles if c not in near]
+            cycles = sorted(near + far[::max(1, len(far) // 24)])
+        for cycle in cycles:
             runner.robust_case(f"robust_{label}_reset_{cycle}", image, seed, req, rsp,
-                               reset_at_cycle=cycle, uart_expected=payload)
+                               reset_at_cycle=cycle, uart_expected=payload, tag=tag, **extra)
         for rand_seed in ROBUST_RAND_INIT_SEEDS:
             runner.robust_case(f"robust_{label}_rand_init_{rand_seed}", image, seed, req, rsp,
-                               rand_init=rand_seed, uart_expected=payload, same_as=base)
-    boot = boot_fixture(cfg)
+                               rand_init=rand_seed, uart_expected=payload, same_as=base, tag=tag, **extra)
+        runner.robust_case(f"robust_{label}_noise", image, seed, req, rsp, bus_noise=True,
+                           uart_expected=payload, same_as=base, tag="noise", **extra)
     runner.robust_case("robust_boot_baseline", boot, 42, 31, 31)
     for rand_seed in ROBUST_RAND_INIT_SEEDS:
         runner.robust_case(f"robust_boot_rand_init_{rand_seed}", boot, 42, 31, 31,
                            rand_init=rand_seed, same_as="robust_boot_baseline")
+    runner.robust_case("robust_boot_noise", boot, 42, 31, 31, bus_noise=True,
+                       same_as="robust_boot_baseline", tag="noise")
+    # 复位保持超过两拍：初始复位 7 拍；运行中复位 5 拍并落在不同总线状态。
+    runner.robust_case("robust_boot_long_reset", boot, 42, 31, 31, reset_cycles=7, tag="long_reset")
+    base = "robust_store_long_reset_baseline"
+    store = reset_store_fixture(cfg)
+    runner.robust_case(base, store, 48, 11, 23, reset_cycles=5, tag="long_reset")
+    if runner.results[-1]["status"] == "pass":
+        cycles = robust_reset_cycles(cfg, runner.traces[base], runner.timings[base], first=6)
+        for cycle in cycles[::max(1, len(cycles) // 8)]:
+            runner.robust_case(f"robust_store_long_reset_{cycle}", store, 48, 11, 23, reset_cycles=5,
+                               reset_at_cycle=cycle, tag="long_reset")
+    # 扩展随机程序：x0-x31 中除 fixture 保留寄存器外全部参与；含总线噪声复跑。
+    for seed in ROBUST_DEFAULT_RANDOM_SEEDS + runner.random_seeds:
+        for batch in range(2):
+            image = random_fixture(cfg, seed, batch, EXTENDED_RANDOM_REGISTERS)
+            base = f"robust_random_ext_{seed}_{batch}"
+            runner.robust_case(base, image, seed, 11, 23, tag="random_ext")
+            runner.robust_case(base + "_noise", image, seed, 11, 23, bus_noise=True, same_as=base, tag="noise")
+        base = f"robust_atomic_random_{seed}"
+        runner.robust_case(base, atomic_random_fixture(cfg, seed), seed, 23, 59, tag="random_ext")
 
 
 def reset_model_selftest(cfg):
@@ -3658,6 +3737,13 @@ def fixture_selftest(cfg):
     model_selftest(cfg)
     atomic_model_selftest(cfg)
     reset_points = reset_model_selftest(cfg)
+    for seed in ROBUST_DEFAULT_RANDOM_SEEDS:
+        for batch in range(2):
+            image = random_fixture(cfg, seed, batch, EXTENDED_RANDOM_REGISTERS)
+            check(image.elf == random_fixture(cfg, seed, batch, EXTENDED_RANDOM_REGISTERS).elf,
+                  "扩展随机 fixture 不可复现")
+            check(reference(cfg, image).outcome == "pass", "扩展随机 fixture 静态 oracle 未通过")
+        check(reference(cfg, atomic_random_fixture(cfg, seed)).outcome == "pass", "原子随机 fixture 未通过")
     audit = FixtureAudit(cfg)
     run_suite(audit, cfg)
     inventory = baseline_inventory(audit.results)
@@ -3692,7 +3778,11 @@ def main():
     parser.add_argument("--build-dir", type=Path)
     parser.add_argument("--self-test", action="store_true", help="仅内存fixture及oracle自检，不运行RTL或写文件")
     parser.add_argument("--timeout", type=float, default=30.0, help="external process timeout in seconds per case")
+    parser.add_argument("--random-seed", type=lambda text: int(text, 0), action="append", default=[],
+                        help="追加扩展随机程序种子（可重复；十进制或 0x 十六进制），用例名含种子以便复现")
     args = parser.parse_args()
+    if any(not 0 <= seed < 1 << 32 for seed in args.random_seed):
+        parser.error("--random-seed must be in 0..0xFFFFFFFF")
     if args.self_test:
         try:
             cfg = Config.load()
@@ -3719,7 +3809,8 @@ def main():
     except platform_config.ConfigError as error:
         parser.error(f"{generated_config}: {error}")
     build_dir.mkdir(parents=True, exist_ok=True)
-    runner = Runner(sim, build_dir, cfg, args.timeout)
+    extra_seeds = tuple(dict.fromkeys(seed for seed in args.random_seed if seed not in ROBUST_DEFAULT_RANDOM_SEEDS))
+    runner = Runner(sim, build_dir, cfg, args.timeout, extra_seeds)
     fatal = None
     try:
         run_suite(runner, cfg)
@@ -3786,6 +3877,7 @@ def main():
             "validated_counts": csr_coverage["counter_checks"],
         },
         "random_seeds": list(RANDOM_SEEDS), "random_batches_per_seed": 2,
+        "extended_random_seeds": list(ROBUST_DEFAULT_RANDOM_SEEDS + extra_seeds),
         "fixture_limits": {"text_bytes": TEXT_BYTES, "code_words": (TEXT_BYTES - 0x200) // 4,
                            "reference_event_limit": 2000, "sim_max_cycles_per_case": 100000,
                            "random_scratch_bytes": 64},
@@ -3796,7 +3888,7 @@ def main():
                         "覆盖率基于真实validated traces，不宣称穷尽操作数、路径或架构合规性",
                         "bench必须提供cycle/epoch/epoch_start_cycle；模型不观测RTL内部counter，不忽略动态CSR字段",
                         "运行时构建与RTL回归由外部main负责；本runner不构建，工具版本及assertion-enabled构建须外部提供",
-                        "fetch fault允许无memory descriptor或故障PC上的FETCH descriptor"],
+                        "fetch fault事件严格要求mem_*描述符全零（无已译码访存操作）"],
         "cases": runner.results, "passed": len(runner.results) - failed, "failed": failed, "exit_status": status,
     }
     text = json.dumps(results, indent=2, sort_keys=True) + "\n"

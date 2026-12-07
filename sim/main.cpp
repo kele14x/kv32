@@ -48,8 +48,9 @@ uint64_t number(const std::string& text) {
 
 struct Options {
     std::string elf, trace, summary, fault;
-    uint64_t seed = 1, max_cycles = 1000000;
+    uint64_t seed = 1, max_cycles = 1000000, reset_cycles = 2;
     uint32_t req_stall = 0, rsp_stall = 0;
+    bool bus_noise = false;
     std::optional<uint32_t> fault_addr;
     std::optional<uint64_t> reset_after_request, reset_at_cycle, irq_start, irq_end, rand_init;
 };
@@ -81,11 +82,16 @@ Options parse(int argc, char** argv) {
             require(*o.reset_after_request > 0, "--reset-after-request must be positive");
         } else if (key == "--reset-at-cycle") {
             o.reset_at_cycle = number(value);
-            require(*o.reset_at_cycle > 2, "--reset-at-cycle must follow the initial two reset edges");
         } else if (key == "--rand-init") {
             o.rand_init = number(value);
             require(*o.rand_init > 0 && *o.rand_init <= uint64_t(INT_MAX),
                     "--rand-init seed must be in 1..INT_MAX");
+        } else if (key == "--reset-cycles") {
+            o.reset_cycles = number(value);
+            require(o.reset_cycles >= 2 && o.reset_cycles <= 1000, "--reset-cycles must be in 2..1000");
+        } else if (key == "--bus-noise") {
+            require(value == "0" || value == "1", "--bus-noise must be 0 or 1");
+            o.bus_noise = value == "1";
         } else if (key == "--irq-start") o.irq_start = number(value);
         else if (key == "--irq-end") o.irq_end = number(value);
         else if (key == "--req-stall" || key == "--rsp-stall" || key == "--fault-addr") {
@@ -100,6 +106,8 @@ Options parse(int argc, char** argv) {
     require(!o.fault_addr || !o.fault.empty(), "--fault-addr requires --fault");
     require(!(o.reset_after_request && o.reset_at_cycle),
             "--reset-after-request and --reset-at-cycle are mutually exclusive");
+    require(!o.reset_at_cycle || *o.reset_at_cycle > o.reset_cycles,
+            "--reset-at-cycle must follow the initial reset edges");
     require(o.irq_start.has_value() == o.irq_end.has_value(),
             "--irq-start and --irq-end must be specified together");
     if (o.irq_start) require(*o.irq_start > 0 && *o.irq_start < *o.irq_end,
@@ -271,6 +279,7 @@ struct Counters {
     uint64_t req_stall_cycles = 0, rsp_stall_cycles = 0, stallcycles = 0, outstanding_requests = 0;
     uint64_t uart_completed_frames = 0, uart_frame_errors = 0, uart_aborted_frames = 0;
     std::vector<uint8_t> uart_tx_bytes, uart_decoded_bytes;
+    std::vector<uint64_t> uart_frame_starts;
     std::vector<UartWrite> uart_writes;
     std::optional<ResetPoint> reset_point;
     bool uart_pending = false;
@@ -279,7 +288,7 @@ struct Counters {
 
 class UartDecoder {
     Counters& c_;
-    bool previous_ = true, active_ = false, bad_ = false;
+    bool previous_ = true, active_ = false, bad_ = false, level_ = true;
     uint64_t start_cycle_ = 0;
     uint8_t byte_ = 0;
 
@@ -311,6 +320,11 @@ public:
         }
         if (active_) {
             const uint64_t age = cycle - start_cycle_;
+            // 逐拍检查：每个位周期第一拍确定电平，其余各拍必须保持，保证位边界精确到时钟。
+            if (age < 10 * bit_cycles) {
+                if (age % bit_cycles == 0) level_ = tx;
+                else check(tx == level_);
+            }
             if (age == midpoint) check(!tx);
             for (unsigned bit = 0; bit < 8; ++bit) {
                 if (age == (bit + 1) * bit_cycles + midpoint && tx)
@@ -319,13 +333,17 @@ public:
             if (age == 9 * bit_cycles + midpoint) check(tx);
             if (age == 10 * bit_cycles) {
                 ++c_.uart_completed_frames;
-                if (!bad_) c_.uart_decoded_bytes.push_back(byte_);
+                if (!bad_) {
+                    c_.uart_decoded_bytes.push_back(byte_);
+                    c_.uart_frame_starts.push_back(start_cycle_);
+                }
                 active_ = false;
             }
         }
         if (!active_ && previous_ && !tx) {
             active_ = true;
             bad_ = false;
+            level_ = false;
             start_cycle_ = cycle;
             byte_ = 0;
         }
@@ -428,6 +446,7 @@ class Simulator {
     std::FILE* trace_;
     std::vector<uint8_t> ram_;
     Random random_;
+    Random noise_;  // 独立随机源：噪声不改变 stall 序列，保证与无噪声运行逐拍可比
     UartDecoder uart_;
     Vkv32_sim_top top_;
     std::optional<Request> ram_held_, mon_held_;
@@ -854,7 +873,7 @@ class Simulator {
         top_.rsp_valid = 0;
         top_.rsp_rdata = 0;
         top_.rsp_error = 0;
-        for (unsigned i = 0; i < 2; ++i) {
+        for (uint64_t i = 0; i < o_.reset_cycles; ++i) {
             if (c_.cycles == o_.max_cycles) return false;
             falling();
             evaluate();
@@ -869,7 +888,8 @@ class Simulator {
 
 public:
     Simulator(const Options& o, Counters& c, std::FILE* trace, std::vector<uint8_t> ram)
-        : o_(o), c_(c), trace_(trace), ram_(std::move(ram)), random_(o.seed), uart_(c) {
+        : o_(o), c_(c), trace_(trace), ram_(std::move(ram)), random_(o.seed),
+          noise_(o.seed ^ UINT64_C(0x6e6f697365)), uart_(c) {
         top_.irq_meip = 0;
         c_.tohost_value = word(ram_, kv32::TEST_TOHOST);
     }
@@ -890,10 +910,13 @@ public:
             top_.rst = 0;
             const uint64_t edge = c_.cycles + 1;
             top_.irq_meip = o_.irq_start && *o_.irq_start <= edge && edge < *o_.irq_end;
-            top_.req_ready = 0;
+            // --bus-noise：无 RAM 请求时 ready 随机（必须被忽略），无响应时 rdata/error 随机
+            // （rsp_valid=0 时属于 don't-care）。有效响应仍遵守 §4.3 的字节通道约定。
+            top_.req_ready = o_.bus_noise && noise_.delay(1);
             top_.rsp_valid = pending_RAM_ && pending_RAM_->delay == 0;
-            top_.rsp_rdata = top_.rsp_valid ? pending_RAM_->data : 0;
-            top_.rsp_error = top_.rsp_valid && pending_RAM_->error;
+            top_.rsp_rdata = top_.rsp_valid ? pending_RAM_->data :
+                o_.bus_noise ? uint32_t(noise_.delay(UINT32_MAX)) : 0;
+            top_.rsp_error = top_.rsp_valid ? pending_RAM_->error : o_.bus_noise && noise_.delay(1);
             evaluate();
             if (ram_held_) require(top_.req_valid && ram_request() == *ram_held_,
                                    "RAM request changed under backpressure");
@@ -992,6 +1015,8 @@ std::string summary(const Options& o, const Counters& c, const std::string& outc
         << (o.reset_after_request ? std::to_string(*o.reset_after_request) : "null")
         << ",\"reset_at_cycle\":" << (o.reset_at_cycle ? std::to_string(*o.reset_at_cycle) : "null")
         << ",\"rand_init\":" << (o.rand_init ? std::to_string(*o.rand_init) : "null")
+        << ",\"reset_cycles\":" << o.reset_cycles
+        << ",\"bus_noise\":" << (o.bus_noise ? "true" : "false")
         << ",\"irq_start\":" << (o.irq_start ? std::to_string(*o.irq_start) : "null")
         << ",\"irq_end\":" << (o.irq_end ? std::to_string(*o.irq_end) : "null")
         << ",\"uart_div\":" << kv32::UART_DIV;
@@ -1040,6 +1065,12 @@ std::string summary(const Options& o, const Counters& c, const std::string& outc
     };
     bytes("uart_tx_bytes", c.uart_tx_bytes);
     bytes("uart_decoded_bytes", c.uart_decoded_bytes);
+    out << ",\"uart_frame_starts\":[";
+    for (size_t i = 0; i < c.uart_frame_starts.size(); ++i) {
+        if (i) out << ',';
+        out << c.uart_frame_starts[i];
+    }
+    out << ']';
     out << ",\"uart_writes\":[";
     for (size_t i = 0; i < c.uart_writes.size(); ++i) {
         if (i) out << ',';
@@ -1057,7 +1088,7 @@ int main(int argc, char** argv) {
         std::cout << "Usage: kv32_sim --elf PATH [--seed N] [--max-cycles N] [--req-stall N] "
                      "[--rsp-stall N] [--trace PATH] [--summary PATH] [--fault fetch|load|store] "
                      "[--fault-addr N] [--reset-after-request N | --reset-at-cycle N] [--rand-init SEED] "
-                      "[--irq-start N --irq-end N] [+verilator+...]\n"
+                      "[--reset-cycles N] [--bus-noise 0|1] [--irq-start N --irq-end N] [+verilator+...]\n"
                       "Integers: unsigned decimal or 0x hexadecimal. Defaults: seed=1, max-cycles=1000000, "
                       "stalls=0. RAM stall limits select 0..N extra clocks per transaction using SplitMix64.\n"
                       "TEST_TOHOST is the generated fixed RAM address, not an ELF symbol: 1=PASS, "
@@ -1070,6 +1101,9 @@ int main(int argc, char** argv) {
                       "summary.reset_point 记录复位时的事件/请求计数与总线状态。\n"
                       "--rand-init SEED 以随机初值构造模型（等价 +verilator+rand+reset+2），"
                       "用于发现漏复位的寄存器；+verilator+ 运行时参数原样透传。\n"
+                      "--reset-cycles N（2..1000，默认 2）设置初始及运行中复位保持的上升沿数。\n"
+                      "--bus-noise 1 在无 RAM 请求时随机驱动 ready、无响应时随机驱动 rdata/error，"
+                      "不改变 stall 序列，架构 trace 与周期数应与无噪声运行一致。\n"
                       "--irq-start/--irq-end 必须配套且 0<start<end；按全局上升沿 E 在 [start,end) 驱动 MEIP，"
                       "复位沿强制为 0，陷阱不隐式清除电平。\n";
         return 0;
