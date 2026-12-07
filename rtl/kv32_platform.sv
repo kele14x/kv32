@@ -1,5 +1,15 @@
 // 统一核心、PMA、机器中断与本地 MMIO；RAM 保留原生外部接口。
-module kv32_platform (
+//
+// 外部 RAM 复位约束（规范 §2.2）：ram_* 接口必须与本平台在同一复位下复位，
+// 且复位期间及复位后不得再呈现复位前已接受请求的响应。平台在 rst 期间以及
+// pending_q 为 0 时屏蔽 ram_rsp_valid，但复位后一旦向 RAM 发出新请求，迟到的旧
+// 响应与新响应无法区分（接口没有事务 ID）。不满足该约束的 RAM/桥接器需要在外部
+// 自行丢弃复位前的响应。
+//
+// TRACE_EN=0 关闭验证事件载荷（trace 恒为零），用于不需要 trace 的综合集成。
+module kv32_platform #(
+  parameter bit TRACE_EN = 1'b1
+) (
   input logic clk, rst, irq_meip,
   output logic ram_req_valid,
   input logic ram_req_ready,
@@ -45,7 +55,7 @@ module kv32_platform (
   assign mon_rsp_ready = rsp_ready;
   assign mon_rsp = rsp;
 
-  kv32_core core (
+  kv32_core #(.TRACE_EN(TRACE_EN)) core (
     .clk, .rst, .irq_msip, .irq_mtip, .irq_meip,
     .req_valid, .req_ready, .req, .rsp_valid, .rsp_ready, .rsp,
     .pma_valid, .pma, .pma_allow, .event_valid, .trace

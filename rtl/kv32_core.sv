@@ -1,4 +1,8 @@
-module kv32_core (
+// TRACE_EN=0 时 trace 端口恒为零，内部 trace 寄存器无负载，综合可整体裁剪；
+// event_valid 保留（1 位）。仿真断言检查内部 trace_q，不受该参数影响。
+module kv32_core #(
+  parameter bit TRACE_EN = 1'b1
+) (
   input  logic clk,
   input  logic rst,
   input  logic irq_msip,
@@ -78,7 +82,7 @@ module kv32_core (
   assign req_fire = req_valid && req_ready;
   assign rsp_fire = rsp_valid && rsp_ready;
   assign event_valid = !rst && event_valid_q;
-  assign trace = trace_q;
+  assign trace = TRACE_EN ? trace_q : trace_t'('0);
   assign effective_addr = is_atomic ? rs1_data_q : (rs1_data_q + immediate_q);
   assign control_target = (op_q == OP_JALR)
                         ? (effective_addr & 32'hfffffffe)
@@ -949,49 +953,49 @@ module kv32_core (
           else $fatal(1, "非法 CSR 访问必须无显式写入地进入异常");
       end
       if (sim_previous_state_q == ST_COMMIT) begin
-        assert (event_valid && (trace.kind == EVENT_RETIRE))
+        assert (event_valid && (trace_q.kind == EVENT_RETIRE))
           else $fatal(1, "COMMIT did not emit a retirement event");
-        if (trace.rd_write) begin
-          assert (gpr_q[trace.rd_addr] == trace.rd_data)
+        if (trace_q.rd_write) begin
+          assert (gpr_q[trace_q.rd_addr] == trace_q.rd_data)
             else $fatal(1, "退休 trace 与实际 GPR 写回值不一致");
         end
       end
       if (sim_previous_state_q == ST_TRAP) begin
         assert (event_valid
-                && (trace.kind == (trap_interrupt_q ? EVENT_INTERRUPT : EVENT_EXCEPTION))
-                && !trace.rd_write && (trace.rd_addr == 5'b0) && (trace.rd_data == 32'b0)
-                && (trace.mem_rmask == 4'b0) && (trace.mem_wmask == 4'b0)
-                && (trace.mem_rdata == 32'b0) && (trace.mem_wdata == 32'b0)
-                && !trace.csr_valid && (trace.csr_addr == 12'b0)
-                && !trace.csr_read && !trace.csr_write
-                && (trace.csr_rdata == 32'b0) && (trace.csr_wdata == 32'b0))
+                && (trace_q.kind == (trap_interrupt_q ? EVENT_INTERRUPT : EVENT_EXCEPTION))
+                && !trace_q.rd_write && (trace_q.rd_addr == 5'b0) && (trace_q.rd_data == 32'b0)
+                && (trace_q.mem_rmask == 4'b0) && (trace_q.mem_wmask == 4'b0)
+                && (trace_q.mem_rdata == 32'b0) && (trace_q.mem_wdata == 32'b0)
+                && !trace_q.csr_valid && (trace_q.csr_addr == 12'b0)
+                && !trace_q.csr_read && !trace_q.csr_write
+                && (trace_q.csr_rdata == 32'b0) && (trace_q.csr_wdata == 32'b0))
           else $fatal(1, "TRAP 事件类型或副作用不正确，同步异常不得退休");
       end
-      if (event_valid && (trace.kind == EVENT_INTERRUPT)) begin
+      if (event_valid && (trace_q.kind == EVENT_INTERRUPT)) begin
         assert ((sim_previous_state_q == ST_TRAP)
-                && !trace.insn_valid && (trace.insn == 32'b0)
-                && (trace.rs1_addr == 5'b0) && (trace.rs2_addr == 5'b0)
-                && (trace.rs1_data == 32'b0) && (trace.rs2_data == 32'b0)
-                && !trace.rd_write && (trace.rd_addr == 5'b0) && (trace.rd_data == 32'b0)
-                && !trace.mem_valid && (trace.mem_kind == 3'b0)
-                && (trace.mem_addr == 32'b0)
-                && (trace.mem_rmask == 4'b0) && (trace.mem_wmask == 4'b0)
-                && (trace.mem_rdata == 32'b0) && (trace.mem_wdata == 32'b0)
-                && !trace.csr_valid && (trace.csr_addr == 12'b0)
-                && !trace.csr_read && !trace.csr_write
-                && (trace.csr_rdata == 32'b0) && (trace.csr_wdata == 32'b0))
+                && !trace_q.insn_valid && (trace_q.insn == 32'b0)
+                && (trace_q.rs1_addr == 5'b0) && (trace_q.rs2_addr == 5'b0)
+                && (trace_q.rs1_data == 32'b0) && (trace_q.rs2_data == 32'b0)
+                && !trace_q.rd_write && (trace_q.rd_addr == 5'b0) && (trace_q.rd_data == 32'b0)
+                && !trace_q.mem_valid && (trace_q.mem_kind == 3'b0)
+                && (trace_q.mem_addr == 32'b0)
+                && (trace_q.mem_rmask == 4'b0) && (trace_q.mem_wmask == 4'b0)
+                && (trace_q.mem_rdata == 32'b0) && (trace_q.mem_wdata == 32'b0)
+                && !trace_q.csr_valid && (trace_q.csr_addr == 12'b0)
+                && !trace_q.csr_read && !trace_q.csr_write
+                && (trace_q.csr_rdata == 32'b0) && (trace_q.csr_wdata == 32'b0))
           else $fatal(1, "中断事件不得携带指令、寄存器、访存或显式 CSR 字段");
-        assert ((trace.trap_cause == 32'h8000000b)
-                || (trace.trap_cause == 32'h80000003)
-                || (trace.trap_cause == 32'h80000007))
+        assert ((trace_q.trap_cause == 32'h8000000b)
+                || (trace_q.trap_cause == 32'h80000003)
+                || (trace_q.trap_cause == 32'h80000007))
           else $fatal(1, "中断原因必须为 MEI、MSI 或 MTI");
-        assert ((trace.trap_tval == 32'b0) && (trace.mtval == 32'b0)
-                && (trace.mepc == trace.pc_before) && (trace.mcause == trace.trap_cause))
+        assert ((trace_q.trap_tval == 32'b0) && (trace_q.mtval == 32'b0)
+                && (trace_q.mepc == trace_q.pc_before) && (trace_q.mcause == trace_q.trap_cause))
           else $fatal(1, "中断入口必须保存恢复 PC、锁存原因并清零 mtval");
       end
       if ((sim_previous_state_q == ST_COMMIT) || (sim_previous_state_q == ST_TRAP)) begin
-        assert ((trace.mstatus == post_mstatus) && (trace.mepc == post_mepc)
-                && (trace.mcause == post_mcause) && (trace.mtval == post_mtval))
+        assert ((trace_q.mstatus == post_mstatus) && (trace_q.mepc == post_mepc)
+                && (trace_q.mcause == post_mcause) && (trace_q.mtval == post_mtval))
           else $fatal(1, "事件快照与 bank 边沿后状态不一致");
       end
       assert (gpr_q[0] == 32'b0)

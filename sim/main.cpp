@@ -51,7 +51,7 @@ struct Options {
     uint64_t seed = 1, max_cycles = 1000000;
     uint32_t req_stall = 0, rsp_stall = 0;
     std::optional<uint32_t> fault_addr;
-    std::optional<uint64_t> reset_after_request, irq_start, irq_end;
+    std::optional<uint64_t> reset_after_request, reset_at_cycle, irq_start, irq_end, rand_init;
 };
 
 Options parse(int argc, char** argv) {
@@ -59,6 +59,8 @@ Options parse(int argc, char** argv) {
     std::set<std::string> seen;
     for (int i = 1; i < argc; ++i) {
         const std::string key = argv[i];
+        // Verilator runtime options are single tokens; Verilated::commandArgs consumes them.
+        if (key.rfind("+verilator+", 0) == 0) continue;
         require(seen.insert(key).second, "duplicate option: " + key);
         require(i + 1 < argc, "missing value for " + key);
         const std::string value = argv[++i];
@@ -77,6 +79,13 @@ Options parse(int argc, char** argv) {
         } else if (key == "--reset-after-request") {
             o.reset_after_request = number(value);
             require(*o.reset_after_request > 0, "--reset-after-request must be positive");
+        } else if (key == "--reset-at-cycle") {
+            o.reset_at_cycle = number(value);
+            require(*o.reset_at_cycle > 2, "--reset-at-cycle must follow the initial two reset edges");
+        } else if (key == "--rand-init") {
+            o.rand_init = number(value);
+            require(*o.rand_init > 0 && *o.rand_init <= uint64_t(INT_MAX),
+                    "--rand-init seed must be in 1..INT_MAX");
         } else if (key == "--irq-start") o.irq_start = number(value);
         else if (key == "--irq-end") o.irq_end = number(value);
         else if (key == "--req-stall" || key == "--rsp-stall" || key == "--fault-addr") {
@@ -89,6 +98,8 @@ Options parse(int argc, char** argv) {
     }
     require(!o.elf.empty(), "--elf PATH is required");
     require(!o.fault_addr || !o.fault.empty(), "--fault-addr requires --fault");
+    require(!(o.reset_after_request && o.reset_at_cycle),
+            "--reset-after-request and --reset-at-cycle are mutually exclusive");
     require(o.irq_start.has_value() == o.irq_end.has_value(),
             "--irq-start and --irq-end must be specified together");
     if (o.irq_start) require(*o.irq_start > 0 && *o.irq_start < *o.irq_end,
@@ -243,6 +254,16 @@ struct UartWrite {
     uint64_t complete_cycle;
 };
 
+// Bench-observed state at a --reset-at-cycle edge. Counts come from the bus/event
+// monitor, never from RTL internals; the oracle replays the same stimulus point.
+struct ResetPoint {
+    uint64_t cycle = 0, events = 0, accepted = 0, completed = 0, epoch_start_cycle = 0;
+    uint64_t fetch_accept_cycle = 0, mem_accept_cycle = 0, mem_complete_cycle = 0;
+    uint64_t mem_write_accept_cycle = 0, mem_write_complete_cycle = 0;
+    std::string state;
+    bool uart_active = false;
+};
+
 struct Counters {
     uint64_t cycles = 0, retirements = 0, exceptions = 0, interrupts = 0;
     uint64_t accepted_requests = 0, completed_responses = 0, successful_stores = 0;
@@ -251,6 +272,7 @@ struct Counters {
     uint64_t uart_completed_frames = 0, uart_frame_errors = 0, uart_aborted_frames = 0;
     std::vector<uint8_t> uart_tx_bytes, uart_decoded_bytes;
     std::vector<UartWrite> uart_writes;
+    std::optional<ResetPoint> reset_point;
     bool uart_pending = false;
     uint32_t tohost_value = 0;
 };
@@ -776,9 +798,31 @@ class Simulator {
         fetched_pc_ = fetched_insn_ = 0;
         fetch_accept_cycle_ = mem_accept_cycle_ = mem_complete_cycle_ = 0;
         mem_write_accept_cycle_ = mem_write_complete_cycle_ = 0;
-        if (!outcome.empty() && o_.reset_after_request)
+        if (!outcome.empty() && (o_.reset_after_request || o_.reset_at_cycle))
             require(c_.resets == 1, "program ended before requested midflight reset");
         return outcome;
+    }
+
+    void record_reset_point() {
+        ResetPoint p;
+        p.cycle = c_.cycles + 1;
+        p.events = order_;
+        p.accepted = c_.accepted_requests;
+        p.completed = c_.completed_responses;
+        p.epoch_start_cycle = epoch_start_cycle_;
+        p.fetch_accept_cycle = fetch_accept_cycle_;
+        p.mem_accept_cycle = mem_accept_cycle_;
+        p.mem_complete_cycle = mem_complete_cycle_;
+        p.mem_write_accept_cycle = mem_write_accept_cycle_;
+        p.mem_write_complete_cycle = mem_write_complete_cycle_;
+        p.uart_active = c_.uart_pending;
+        if (mon_pending_) p.state = mon_pending_->ram ? "ram_outstanding" : "mmio_outstanding";
+        else if (data_phase_ == DataPhase::AMOReadComplete) p.state = "amo_between_phases";
+        else if (mon_held_) p.state = is_ram(*mon_held_) ? "ram_request_wait" : "mmio_request_wait";
+        else if (effect_ || response_error_) p.state = "response_to_event";
+        else if (fetched_) p.state = "decode_execute";
+        else p.state = "boundary";
+        c_.reset_point = p;
     }
 
     bool reset(bool runtime) {
@@ -834,6 +878,10 @@ public:
     std::string run() {
         if (!reset(false)) return "timeout";
         while (c_.cycles < o_.max_cycles) {
+            if (o_.reset_at_cycle && c_.resets == 0 && c_.cycles + 1 == *o_.reset_at_cycle) {
+                record_reset_point();
+                reset_pending_ = true;
+            }
             if (reset_pending_) {
                 if (!reset(true)) return "timeout";
                 continue;
@@ -942,6 +990,8 @@ std::string summary(const Options& o, const Counters& c, const std::string& outc
         << (o.fault_addr ? std::to_string(*o.fault_addr) : "null")
         << ",\"reset_after_request\":"
         << (o.reset_after_request ? std::to_string(*o.reset_after_request) : "null")
+        << ",\"reset_at_cycle\":" << (o.reset_at_cycle ? std::to_string(*o.reset_at_cycle) : "null")
+        << ",\"rand_init\":" << (o.rand_init ? std::to_string(*o.rand_init) : "null")
         << ",\"irq_start\":" << (o.irq_start ? std::to_string(*o.irq_start) : "null")
         << ",\"irq_end\":" << (o.irq_end ? std::to_string(*o.irq_end) : "null")
         << ",\"uart_div\":" << kv32::UART_DIV;
@@ -967,6 +1017,19 @@ std::string summary(const Options& o, const Counters& c, const std::string& outc
     KV32_COUNT(uart_aborted_frames);
 #undef KV32_COUNT
     out << ",\"uart_pending\":" << (c.uart_pending ? "true" : "false");
+    out << ",\"reset_point\":";
+    if (c.reset_point) {
+        const auto& p = *c.reset_point;
+        out << "{\"cycle\":" << p.cycle << ",\"events\":" << p.events << ",\"accepted\":" << p.accepted
+            << ",\"completed\":" << p.completed << ",\"epoch_start_cycle\":" << p.epoch_start_cycle
+            << ",\"fetch_accept_cycle\":" << p.fetch_accept_cycle
+            << ",\"mem_accept_cycle\":" << p.mem_accept_cycle
+            << ",\"mem_complete_cycle\":" << p.mem_complete_cycle
+            << ",\"mem_write_accept_cycle\":" << p.mem_write_accept_cycle
+            << ",\"mem_write_complete_cycle\":" << p.mem_write_complete_cycle
+            << ",\"state\":" << quote(p.state) << ",\"uart_active\":" << (p.uart_active ? "true" : "false")
+            << '}';
+    } else out << "null";
     const auto bytes = [&](const char* name, const std::vector<uint8_t>& values) {
         out << ",\"" << name << "\":[";
         for (size_t i = 0; i < values.size(); ++i) {
@@ -993,7 +1056,8 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::string(argv[1]) == "--help") {
         std::cout << "Usage: kv32_sim --elf PATH [--seed N] [--max-cycles N] [--req-stall N] "
                      "[--rsp-stall N] [--trace PATH] [--summary PATH] [--fault fetch|load|store] "
-                      "[--fault-addr N] [--reset-after-request N] [--irq-start N --irq-end N]\n"
+                     "[--fault-addr N] [--reset-after-request N | --reset-at-cycle N] [--rand-init SEED] "
+                      "[--irq-start N --irq-end N] [+verilator+...]\n"
                       "Integers: unsigned decimal or 0x hexadecimal. Defaults: seed=1, max-cycles=1000000, "
                       "stalls=0. RAM stall limits select 0..N extra clocks per transaction using SplitMix64.\n"
                       "TEST_TOHOST is the generated fixed RAM address, not an ELF symbol: 1=PASS, "
@@ -1002,6 +1066,10 @@ int main(int argc, char** argv) {
                       "--fault 仅向 RAM 注入错误；--fault-addr 可为任意地址过滤器，非 RAM 地址不会命中；省略地址影响全部同类 RAM 请求。\n"
                       "--reset-after-request 按 MON 全总线接受总数计数，在第 N 个请求响应前复位一次；"
                       "取消 RAM/MMIO 请求，保留 RAM，清平台硬件与未完成解码帧。\n"
+                      "--reset-at-cycle N 在全局上升沿 N 起复位一次（与 --reset-after-request 互斥），"
+                      "summary.reset_point 记录复位时的事件/请求计数与总线状态。\n"
+                      "--rand-init SEED 以随机初值构造模型（等价 +verilator+rand+reset+2），"
+                      "用于发现漏复位的寄存器；+verilator+ 运行时参数原样透传。\n"
                       "--irq-start/--irq-end 必须配套且 0<start<end；按全局上升沿 E 在 [start,end) 驱动 MEIP，"
                       "复位沿强制为 0，陷阱不隐式清除电平。\n";
         return 0;
@@ -1020,6 +1088,11 @@ int main(int argc, char** argv) {
         auto ram = load_elf(options.elf);
         Verilated::commandArgs(argc, argv);
         Verilated::assertOn(true);
+        if (options.rand_init) {
+            // 未复位寄存器在构造时取随机初值；依赖 --x-initial unique（Verilator 默认）。
+            Verilated::randReset(2);
+            Verilated::randSeed(int(*options.rand_init));
+        }
         Simulator simulator(options, counters, trace.get(), std::move(ram));
         outcome = simulator.run();
         status = outcome == "pass" ? 0 : outcome == "fail" ? 1 : 3;

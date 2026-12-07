@@ -1,6 +1,6 @@
 # KV32 — Milestone 1 Design Specification
 
-**Status:** proposed implementation baseline, ready for review before RTL.
+**Status:** implementation baseline. RTL for checkpoints A–E (RV32I, Zicsr/M-mode, interrupt platform, A extension) exists and passes the in-repository Verilator regression; Sail/ACT4 differential testing, synthesis and FPGA gate F remain open. This document remains the design contract; implementation evidence lives in the regression results, not here.
 
 This document makes the previously agreed recommendations concrete. It specifies a single-hart, multicycle, machine-mode RV32IA core and its minimal simulation platform. It is a design contract, not evidence of implemented or verified hardware.
 
@@ -72,6 +72,7 @@ The core has a native memory port, a side-effect-free PMA query interface, three
 - CSR and peripheral reset values are defined in their tables below. Interrupt-pending CSR values reflect their inputs, not a promised core-local zero.
 - Reset does not clear or reload RAM. The simulation loader or FPGA initialization mechanism installs the boot image before reset is released.
 - A transaction accepted before reset may already have produced an effect. Reset is not a rollback operation. The coherent platform reset must prevent any stale response or delayed uncommitted operation from appearing in the new execution epoch.
+- `kv32_platform` keeps RAM behind its native external port and has no transaction IDs. It masks RAM responses while reset is asserted and while no RAM request is pending, but it cannot distinguish a late pre-reset response from the response to a new post-reset request. The external RAM (or bridge) must therefore be reset with the platform and must never present a response for a request accepted before reset; otherwise it must discard such responses itself.
 - The board wrapper owns reset synchronization and synchronization of asynchronous interrupt sources. No asynchronous input enters core control directly.
 
 ## 3. Physical memory map and boot image
@@ -497,7 +498,7 @@ An enabled level left pending can immediately retrap after MRET. This is expecte
 
 - `mtime` increments once per platform clock when not in reset; it is independent of `mcountinhibit`.
 - A successful write to either time half replaces that half, preserves the other pre-edge half, and suppresses the time increment on that edge.
-- A read returns a snapshot captured when the platform presents its response. Hold that snapshot under response backpressure; different half reads are not jointly atomic.
+- A read returns a snapshot of the register value visible in the cycle in which the request is accepted (the pre-edge value at the acceptance edge, before that edge's `mtime` increment). The response is presented from the following cycle and holds that snapshot under response backpressure; different half reads are not jointly atomic.
 - `irq_mtip = unsigned(mtime >= mtimecmp)`, based on registered values after the latest edge.
 - Updating either compare half is immediate at successful response; there is no hidden 64-bit latch or atomic pair.
 - Use the RV32 safe compare-update sequence: write low=`0xFFFFFFFF`, then desired high, then desired low.
@@ -606,7 +607,7 @@ With eventually completing RAM accesses, an uninterrupted, fault-free constraine
 
 ### 10.1 Architectural event interface
 
-Produce a one-cycle event for each retired instruction, synchronous exception or interrupt entry. This is a KV32 trace contract, **not a claim of RVFI compliance**. A future RVFI adapter may consume it.
+Produce a one-cycle event for each retired instruction, synchronous exception or interrupt entry. This is a KV32 trace contract, **not a claim of RVFI compliance**. A future RVFI adapter may consume it. The `TRACE_EN` parameter of `kv32_platform`/`kv32_core` (default 1) may be set to 0 in integrations that do not consume the trace; the payload is then tied to zero so synthesis can remove it, while `event_valid` and simulation assertions are unchanged.
 
 | Field/group | Meaning |
 |---|---|
@@ -731,4 +732,4 @@ The design checks used the following primary sources at the selected release. Re
 - CSR conventions: https://raw.githubusercontent.com/riscv/riscv-isa-manual/20250508/src/priv-csrs.adoc
 - Counter extension boundary: https://raw.githubusercontent.com/riscv/riscv-isa-manual/20250508/src/counters.adoc
 
-**Completion boundary:** this deliverable defines the proposed contracts and acceptance criteria. No RTL, firmware, tests, synthesis or FPGA results are supplied or claimed by this document.
+**Completion boundary:** this document defines the contracts and acceptance criteria. It does not itself constitute evidence of RTL correctness, synthesis or FPGA results; such claims must cite recorded regression, synthesis or board results.
