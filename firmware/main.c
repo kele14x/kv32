@@ -27,7 +27,9 @@ static volatile uint32_t atomic_cell = 0;
 static volatile uint32_t ecall_seen;
 static volatile uint32_t timer_seen;
 static volatile uint32_t soft_seen;
+#ifndef KV32_NO_EXT_IRQ
 static volatile uint32_t ext_seen;
+#endif
 
 static void uart_putc(char c) {
     while (!(UART_STATUS & 1u)) { }
@@ -96,13 +98,18 @@ __attribute__((naked)) void kv32_trap_handler(void) {
         "sw    t0, 0(t1)\n"
         "mret\n"
         ".Lext:\n"
+#ifdef KV32_NO_EXT_IRQ
+        "mret\n"
+#else
         "la    t1, ext_seen\n"
         "lw    t0, 0(t1)\n"
         "addi  t0, t0, 1\n"
         "sw    t0, 0(t1)\n"
         "li    t0, 0x800\n"
         "csrc  mie, t0\n"
-        "mret\n");
+        "mret\n"
+#endif
+        );
 }
 
 // Constrained LR/SC loop (spec 9.5): add `delta` to *cell atomically and
@@ -182,11 +189,17 @@ int main(void) {
 
     // 6. External interrupt: the bench drives irq_meip in a fixed cycle window
     //    (see tests/run_tests.py firmware case). Wait for it with MEIE enabled.
+    //    Define KV32_NO_EXT_IRQ for boards without an external interrupt source;
+    //    the step is then skipped and reported as such.
+#ifdef KV32_NO_EXT_IRQ
+    uart_puts("ext irq skipped (no board source)\n");
+#else
     CSR_SET(mie, 0x800u);
     for (unsigned spin = 0; spin < 4000000u && !ext_seen; spin++) { }
     if (ext_seen != 1) return 60;
     CSR_CLEAR(mstatus, 0x8u);
     uart_puts("ext irq ok\n");
+#endif
 
     uart_puts("PASS\n");
     // Let the final UART frame finish before reporting tohost: the bench stops

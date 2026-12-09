@@ -12,6 +12,11 @@ LDFLAGS := $(TARGET) -nostdlib -fuse-ld=lld -Wl,-T,link.ld -Wl,--build-id=none \
            -Wl,-z,noexecstack
 
 OUT ?= build
+# Board variant: no external interrupt source on the DE25-Nano wiring.
+BOARD ?= 0
+ifeq ($(BOARD),1)
+CFLAGS_EXTRA := -DKV32_NO_EXT_IRQ
+endif
 
 .PHONY: all clean audit
 all: $(OUT)/kv32-firmware.elf audit
@@ -23,7 +28,7 @@ $(OUT)/start.o: start.S | $(OUT)
 	$(CC) $(TARGET) -c start.S -o $@
 
 $(OUT)/main.o: main.c | $(OUT)
-	$(CC) $(CFLAGS) -c main.c -o $@
+	$(CC) $(CFLAGS) $(CFLAGS_EXTRA) -c main.c -o $@
 
 $(OUT)/kv32-firmware.elf: $(OUT)/start.o $(OUT)/main.o link.ld
 	$(CC) $(LDFLAGS) $(OUT)/start.o $(OUT)/main.o -o $@

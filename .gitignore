@@ -5,3 +5,6 @@ __pycache__/
 *.pyc
 /config/kv32_config.svh
 firmware/build/
+fpga/de25_nano/generated/
+fpga/de25_nano/firmware.hex
+fpga/de25_nano/output_files/

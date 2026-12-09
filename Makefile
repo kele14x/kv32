@@ -22,7 +22,7 @@ VFLAGS := --assert -Wall --top-module kv32_sim_top -I$(GEN_DIR)
 VERILATOR_ROOT_DIR := $(shell $(VERILATOR) --getenv VERILATOR_ROOT)
 MAIN_CHECK_FLAGS := -std=c++17 -fsyntax-only -Wall -Wextra -Werror -I$(GEN_DIR) -I$(OBJ_DIR) -isystem $(VERILATOR_ROOT_DIR)/include -isystem $(VERILATOR_ROOT_DIR)/include/vltstd
 
-.PHONY: all help configure viewer-config lint build test peripheral-test sail-diff arch-test-elfs arch-test firmware
+.PHONY: all help configure viewer-config lint build test peripheral-test ram-test sail-diff arch-test-elfs arch-test firmware syn-check fpga-prep
 all: test
 
 help:
@@ -46,7 +46,11 @@ peripheral-test: configure
 	$(VERILATOR) --binary --timing --assert -Wall --top-module kv32_mmio_tb -I$(GEN_DIR) --Mdir "$(BUILD_DIR)/mmio_tb" -CFLAGS "-std=c++20" -MAKEFLAGS "CXX=$(CXX)" $(ROOT)/rtl/kv32_pkg.sv $(ROOT)/rtl/kv32_mmio.sv $(ROOT)/sim/kv32_mmio_tb.sv
 	"$(BUILD_DIR)/mmio_tb/Vkv32_mmio_tb"
 
-test: build peripheral-test firmware
+ram-test: configure
+	$(VERILATOR) --binary --timing --assert -Wall -Wno-UNUSEDPARAM -Wno-DECLFILENAME --top-module kv32_ram_tb -I$(GEN_DIR) --Mdir "$(BUILD_DIR)/ram_tb" -CFLAGS "-std=c++20" -MAKEFLAGS "CXX=$(CXX)" $(ROOT)/rtl/kv32_pkg.sv $(ROOT)/rtl/kv32_ram.sv $(ROOT)/sim/kv32_ram_tb.sv
+	"$(BUILD_DIR)/ram_tb/Vkv32_ram_tb"
+
+test: build peripheral-test ram-test firmware
 	$(PYTHON) "$(ROOT)/tests/run_tests.py" --sim "$(OBJ_DIR)/kv32_sim" --build-dir "$(BUILD_DIR)"
 	@printf 'Results: see the per-run JSON path above.\nTools: %s\n' "$(BUILD_DIR)/tool_versions.json"
 
@@ -57,7 +61,31 @@ sail-diff:
 
 # ---- Bare-metal boot firmware (LLVM + lld) ----
 firmware:
-	PATH="$(LLD_BIN_DIR):$(PATH)" $(MAKE) -C "$(ROOT)/firmware" LLVM_PREFIX="$(LLVM_PREFIX)"
+	PATH="$(LLD_BIN_DIR):$(PATH)" $(MAKE) -C "$(ROOT)/firmware" LLVM_PREFIX="$(LLVM_PREFIX)" BOARD=0
+
+# ---- Synthesis preparation (Gate F: DE25-Nano / Quartus Pro) ----
+# Generic synthesis check via sv2v + yosys (Docker image local/eda-tools:arm64
+# or a native yosys): no latches, TRACE_EN pruning, cell/FF counts.
+SYN_OUT ?= $(BUILD_DIR)/syn
+DOCKER_IMAGE ?= local/eda-tools:arm64
+syn-check: configure
+	mkdir -p "$(SYN_OUT)"
+	sv2v -DSYNTHESIS -I"$(GEN_DIR)" $(ROOT)/rtl/kv32_pkg.sv $(ROOT)/rtl/kv32_csr.sv $(ROOT)/rtl/kv32_core.sv $(ROOT)/rtl/kv32_pma.sv $(ROOT)/rtl/kv32_mmio.sv $(ROOT)/rtl/kv32_platform.sv $(ROOT)/rtl/kv32_ram.sv > "$(SYN_OUT)/kv32.v"
+	docker run --rm -v "$(SYN_OUT):/w" $(DOCKER_IMAGE) sh -c 'for t in 1 0; do /opt/eda/yosys/bin/yosys -q -p "read_verilog /w/kv32.v; chparam -set TRACE_EN $$t kv32_platform; synth -top kv32_platform -flatten; tee -o /w/flat-$$t.txt stat; check -assert" > /w/flat-$$t.log 2>&1 || exit 1; done'
+	@! grep -qi dlatch "$(SYN_OUT)"/flat-*.txt || { echo "SYN FAIL: latches inferred"; exit 1; }
+	@printf 'synthesis check ok (no latches); reports: %s/flat-{1,0}.txt\n' "$(SYN_OUT)"
+
+fpga-prep:
+	$(PYTHON) "$(ROOT)/fpga/de25_nano/build.py" --prep-only --board --llvm-prefix "$(LLVM_PREFIX)"
+
+# Restore the bench firmware variant after fpga-prep (board variant skips MEI).
+firmware-bench:
+	PATH="$(LLD_BIN_DIR):$(PATH)" $(MAKE) -C "$(ROOT)/firmware" LLVM_PREFIX="$(LLVM_PREFIX)" BOARD=0 -B
+
+# NOTE: on this machine, newly linked binaries under /tmp are killed by an
+# endpoint-security policy (SIGKILL); build under the workspace instead:
+#   make test BUILD_DIR=/Users/kele/Workspaces/kv32-deps/build
+# (any directory outside /tmp that the policy allows works).
 
 # ---- ACT4 architectural tests (riscv-arch-test + Sail) ----
 # External dependencies live outside the source tree; versions are recorded in

@@ -1,0 +1,59 @@
+# SPDX-License-Identifier: Apache-2.0
+# KV32 M1 on Terasic DE25-Nano (Agilex 5 SoC FPGA).
+# Quartus Prime Pro 25.1+ required (Agilex 5 support).
+#
+# Pin assignments from the Terasic DE25-Nano user manual (rev B):
+#   CLOCK1_50 PIN_V16, KEY[0] PIN_C8, KEY[1] PIN_C11,
+#   LEDR[0..7] PIN_DF35 DJ32 DN22 DP23 DN25 DP25 DJ27 DP30.
+# UART_TX is routed to GPIO header pin GPIO0_D0 (verify against the board
+# schematic before first programming; adjust here if a different header pin
+# is wired to the USB-UART adapter).
+
+set_global_assignment -name FAMILY "Agilex 5"
+set_global_assignment -name DEVICE A5EB013BB23B
+set_global_assignment -name TOP_LEVEL_ENTITY kv32_de25_top
+set_global_assignment -name PROJECT_OUTPUT_DIRECTORY output_files
+
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/kv32_pkg.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/kv32_csr.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/kv32_core.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/kv32_pma.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/kv32_mmio.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/kv32_platform.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/kv32_ram.sv
+set_global_assignment -name SYSTEMVERILOG_FILE kv32_de25_top.sv
+set_global_assignment -name SEARCH_PATH ../../config
+set_global_assignment -name SEARCH_PATH generated
+set_global_assignment -name SDC_FILE kv32_de25.sdc
+
+# SYNTHESIS define strips simulation-only assertions (project.json parity).
+set_global_assignment -name VERILOG_MACRO "SYNTHESIS=1"
+
+# Clock
+set_location_assignment PIN_V16 -to CLOCK1_50
+set_instance_assignment -name IO_STANDARD "1.2 V" -to CLOCK1_50
+
+# Keys (active-low)
+set_location_assignment PIN_C8 -to KEY[0]
+set_location_assignment PIN_C11 -to KEY[1]
+set_instance_assignment -name IO_STANDARD "1.2 V" -to KEY[0]
+set_instance_assignment -name IO_STANDARD "1.2 V" -to KEY[1]
+
+# LEDs (active-low)
+set_location_assignment PIN_DF35 -to LEDR[0]
+set_location_assignment PIN_DJ32 -to LEDR[1]
+set_location_assignment PIN_DN22 -to LEDR[2]
+set_location_assignment PIN_DP23 -to LEDR[3]
+set_location_assignment PIN_DN25 -to LEDR[4]
+set_location_assignment PIN_DP25 -to LEDR[5]
+set_location_assignment PIN_DJ27 -to LEDR[6]
+set_location_assignment PIN_DP30 -to LEDR[7]
+set_instance_assignment -name IO_STANDARD "1.2 V" -to LEDR[*]
+
+# UART TX to GPIO header (VERIFY pin against schematic before programming)
+set_location_assignment PIN_AF12 -to UART_TX
+set_instance_assignment -name IO_STANDARD "3.3-V LVTTL" -to UART_TX
+
+set_global_assignment -name STRATIXV_CONFIGURATION_SCHEME "ACTIVE SERIAL X4"
+set_global_assignment -name MIN_CORE_JUNCTION_TEMP 0
+set_global_assignment -name MAX_CORE_JUNCTION_TEMP 85
