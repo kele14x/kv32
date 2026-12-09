@@ -1,0 +1,29 @@
+{
+  "_comment": "Reviewed spec-permitted implementation differences between KV32 and Sail 0.16 (spec 10.2: document every excluded field/case; never silently mask mismatches). A listed case must fail ONLY with the stated divergence class; any other mismatch in it, or an unlisted failure, fails the run. Each entry cites the KV32 spec section that makes the behavior legal.",
+  "deviations": [
+    {
+      "cases": ["csr_masks_5_zero", "csr_masks_5_stalled", "csr_masks_6_zero", "csr_masks_6_stalled"],
+      "class": "mcause-wlrl",
+      "signature": "x3:",
+      "reason": "mcause is WLRL. KV32 spec 7.1 canonicalizes software writes of illegal codes (interrupt->3); Sail keeps every written value. Same deviation as ACT Sm_mcause-00 (arch-test/kv32-rv32ia/known-deviations.json). These cases write 0x80000003/0x80000005 and read back; only the read-back GPR differs.",
+      "spec": "KV32-M1-Design-Spec.md 7.1",
+      "reviewed": "2026-12-09"
+    },
+    {
+      "cases": ["atomic_overlap_byte_zero", "atomic_overlap_byte_stalled", "atomic_overlap_half_zero", "atomic_overlap_half_stalled", "atomic_overlap_byte_lane1_zero", "atomic_overlap_byte_lane1_stalled", "atomic_overlap_byte_lane2_zero", "atomic_overlap_byte_lane2_stalled", "atomic_trap_loss_zero", "atomic_trap_loss_stalled", "atomic_illegal_loss_zero", "atomic_illegal_loss_stalled", "atomic_handler_lr_zero", "atomic_handler_lr_stalled"],
+      "class": "lrsc-invalidation",
+      "signature": "KV32 0x1 vs Sail 0x0",
+      "reason": "KV32 spec 9.2 clears the LR reservation on overlapping same-hart stores, trap entry and MRET (stronger than the ISA minimum, deliberately chosen so SC has no spurious failures). Sail 0.16 with invalidate_on_same_hart_store=true still keeps the reservation across trap/MRET in these sequences, so the following SC succeeds on Sail and fails on KV32. Both behaviors are permitted (RsrvEventual); KV32's choice is verified by the directed RTL regression (atomic_overlap_*, atomic_trap_loss, atomic_mret_loss, atomic_handler_lr).",
+      "spec": "KV32-M1-Design-Spec.md 9.2, 9.5",
+      "reviewed": "2026-12-09"
+    },
+    {
+      "cases": ["atomic_mret_loss_zero", "atomic_mret_loss_stalled"],
+      "class": "lrsc-invalidation",
+      "signature": "Sail trace exhausted",
+      "reason": "Same reservation-clearing choice: after MRET the KV32 SC fails and the fixture takes its failure path, while Sail's SC succeeds and the fixture ends earlier, exhausting the Sail trace. Divergence class identical to lrsc-invalidation above.",
+      "spec": "KV32-M1-Design-Spec.md 9.2",
+      "reviewed": "2026-12-09"
+    }
+  ]
+}

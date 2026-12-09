@@ -51,6 +51,29 @@ Optional: `EXTENSIONS=I`, `DEPS_DIR=...`, `BUILD_DIR=...`.
 A test passes only when the tohost store reports pass AND the pin-decoded UART
 console contains the ACT `TEST PASSED` line.
 
+## Sail differential test (`make sail-diff`)
+
+`tests/run_sail_diff.py` replays the regression fixtures of the latest
+`make test` in the same BUILD_DIR on Sail 0.16 and compares architectural
+events (pc/insn, GPR write-back, RAM effects, trap cause/tval) — events, not
+cycles (spec 10.2). The Sail config is derived from `kv32-rv32ia/sail.json`
+with the regression RAM size; deny regions model the KV32 PMA so unmapped
+accesses fault identically. A small mtvec-init stub is prepended to each ELF
+because Sail resets mtvec to 0 (KV32: MTVEC_RESET, spec 7.1).
+
+Every excluded field and skipped case class is listed in the script's
+EXCLUSIONS and in each results.json: counters/mtime/mip (tick-model
+differences), mstatus reset value, UART (no Sail model), MTIE-enabled and
+mstatus/mip-branching programs, runtime resets/faults/IRQ windows.
+`tests/sail_diff_deviations.json` records reviewed spec-permitted divergences
+(mcause WLRL canonicalization; LR/SC reservation clearing on trap/MRET,
+spec 9.2). A listed case must fail only with its stated signature; any other
+failure — or a listed case passing — fails the run.
+
+Result (2026-12-09, regression run of 1883 cases): 1813 comparable cases,
+**1154 pass, 639 documented skips, 20 known deviations, 0 unexpected
+failures; 117,746 events compared.**
+
 ## Results (2026-12-08)
 
 97 selected tests: I 39, Sm 27, InterruptsSm 8, Exceptions 6, Zaamo 9,

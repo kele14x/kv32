@@ -22,7 +22,7 @@ VFLAGS := --assert -Wall --top-module kv32_sim_top -I$(GEN_DIR)
 VERILATOR_ROOT_DIR := $(shell $(VERILATOR) --getenv VERILATOR_ROOT)
 MAIN_CHECK_FLAGS := -std=c++17 -fsyntax-only -Wall -Wextra -Werror -I$(GEN_DIR) -I$(OBJ_DIR) -isystem $(VERILATOR_ROOT_DIR)/include -isystem $(VERILATOR_ROOT_DIR)/include/vltstd
 
-.PHONY: all help configure viewer-config lint build test peripheral-test arch-test-elfs arch-test
+.PHONY: all help configure viewer-config lint build test peripheral-test sail-diff arch-test-elfs arch-test
 all: test
 
 help:
@@ -49,6 +49,11 @@ peripheral-test: configure
 test: build peripheral-test
 	$(PYTHON) "$(ROOT)/tests/run_tests.py" --sim "$(OBJ_DIR)/kv32_sim" --build-dir "$(BUILD_DIR)"
 	@printf 'Results: see the per-run JSON path above.\nTools: %s\n' "$(BUILD_DIR)/tool_versions.json"
+
+# Sail differential test over the regression fixtures of the last `make test`
+# in this BUILD_DIR. Requires kv32-deps/sail-0.16 (see arch-test/README.md).
+sail-diff:
+	$(PYTHON) "$(ROOT)/tests/run_sail_diff.py" --results "$$(ls -t "$(BUILD_DIR)"/rv32ia-*/results.json | head -1)" --sail "$(SAIL_DIR)/bin/sail_riscv_sim" --build-dir "$(BUILD_DIR)"
 
 # ---- ACT4 architectural tests (riscv-arch-test + Sail) ----
 # External dependencies live outside the source tree; versions are recorded in
