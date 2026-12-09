@@ -1,0 +1,14 @@
+{
+  "ram_base": "0x80000000",
+  "ram_bytes": "0x01000000",
+  "reset_pc": "0x80000000",
+  "mtvec_reset": "0x80000100",
+  "test_tohost": "0x80001000",
+  "clock_hz": 10000000,
+  "msip_addr": "0x02000000",
+  "mtimecmp_addr": "0x02004000",
+  "mtime_addr": "0x0200BFF8",
+  "uart_tx_addr": "0x10000000",
+  "uart_status_addr": "0x10000004",
+  "uart_div": 2
+}

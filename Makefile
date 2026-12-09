@@ -22,7 +22,7 @@ VFLAGS := --assert -Wall --top-module kv32_sim_top -I$(GEN_DIR)
 VERILATOR_ROOT_DIR := $(shell $(VERILATOR) --getenv VERILATOR_ROOT)
 MAIN_CHECK_FLAGS := -std=c++17 -fsyntax-only -Wall -Wextra -Werror -I$(GEN_DIR) -I$(OBJ_DIR) -isystem $(VERILATOR_ROOT_DIR)/include -isystem $(VERILATOR_ROOT_DIR)/include/vltstd
 
-.PHONY: all help configure viewer-config lint build test peripheral-test
+.PHONY: all help configure viewer-config lint build test peripheral-test arch-test-elfs arch-test
 all: test
 
 help:
@@ -49,3 +49,24 @@ peripheral-test: configure
 test: build peripheral-test
 	$(PYTHON) "$(ROOT)/tests/run_tests.py" --sim "$(OBJ_DIR)/kv32_sim" --build-dir "$(BUILD_DIR)"
 	@printf 'Results: see the per-run JSON path above.\nTools: %s\n' "$(BUILD_DIR)/tool_versions.json"
+
+# ---- ACT4 architectural tests (riscv-arch-test + Sail) ----
+# External dependencies live outside the source tree; versions are recorded in
+# arch-test/README.md and in each results.json.
+DEPS_DIR ?= $(abspath $(ROOT)/../kv32-deps)
+ARCH_TEST_DIR ?= $(DEPS_DIR)/riscv-arch-test
+SAIL_DIR ?= $(DEPS_DIR)/sail-0.16
+LLVM_PREFIX ?= /opt/homebrew/opt/llvm
+LLD_BIN_DIR ?= /opt/homebrew/bin
+ACT_CONFIG := $(ROOT)/arch-test/kv32-rv32ia
+ACT_BUILD_DIR ?= $(BUILD_DIR)-act
+ACT_WORKDIR ?= $(ACT_BUILD_DIR)/act-work
+ACT_PATH := $(LLVM_PREFIX)/bin:$(SAIL_DIR)/bin:$(LLD_BIN_DIR):$(PATH)
+EXTENSIONS ?=
+
+arch-test-elfs:
+	cd "$(ARCH_TEST_DIR)" && PATH="$(ACT_PATH)" $(MAKE) CONFIG_FILES="$(ACT_CONFIG)/test_config.yaml" WORKDIR="$(ACT_WORKDIR)" $(if $(EXTENSIONS),EXTENSIONS=$(EXTENSIONS))
+
+arch-test: arch-test-elfs
+	$(MAKE) build PLATFORM_CONFIG="$(ACT_CONFIG)/platform.json" BUILD_DIR="$(ACT_BUILD_DIR)"
+	PATH="$(ACT_PATH)" $(PYTHON) "$(ROOT)/tests/run_arch_tests.py" --sim "$(ACT_BUILD_DIR)/obj/kv32_sim" --elf-dir "$(ACT_WORKDIR)/kv32-rv32ia/elfs" --build-dir "$(ACT_BUILD_DIR)" --act-dir "$(ARCH_TEST_DIR)" --sail "$(SAIL_DIR)/bin/sail_riscv_sim"

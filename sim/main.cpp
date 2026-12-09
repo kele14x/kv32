@@ -46,6 +46,8 @@ uint64_t number(const std::string& text) {
     return value;
 }
 
+bool ram_span(uint32_t address, uint64_t length);
+
 struct Options {
     std::string elf, trace, summary, fault;
     uint64_t seed = 1, max_cycles = 1000000, reset_cycles = 2;
@@ -53,6 +55,8 @@ struct Options {
     bool bus_noise = false;
     std::optional<uint32_t> fault_addr;
     std::optional<uint64_t> reset_after_request, reset_at_cycle, irq_start, irq_end, rand_init;
+    uint32_t tohost = kv32::TEST_TOHOST;
+    std::optional<uint32_t> irq_ctrl;
 };
 
 Options parse(int argc, char** argv) {
@@ -94,6 +98,13 @@ Options parse(int argc, char** argv) {
             o.bus_noise = value == "1";
         } else if (key == "--irq-start") o.irq_start = number(value);
         else if (key == "--irq-end") o.irq_end = number(value);
+        else if (key == "--tohost" || key == "--irq-ctrl") {
+            const uint64_t n = number(value);
+            require(n <= UINT32_MAX && (n & 3) == 0 && ram_span(uint32_t(n), 4),
+                    key + " must be an aligned RAM word");
+            if (key == "--tohost") o.tohost = uint32_t(n);
+            else o.irq_ctrl = uint32_t(n);
+        }
         else if (key == "--req-stall" || key == "--rsp-stall" || key == "--fault-addr") {
             const uint64_t n = number(value);
             require(n <= UINT32_MAX, key + " exceeds uint32");
@@ -110,6 +121,8 @@ Options parse(int argc, char** argv) {
             "--reset-at-cycle must follow the initial reset edges");
     require(o.irq_start.has_value() == o.irq_end.has_value(),
             "--irq-start and --irq-end must be specified together");
+    require(!(o.irq_ctrl && o.irq_start), "--irq-ctrl and --irq-start/--irq-end are mutually exclusive");
+    require(!o.irq_ctrl || *o.irq_ctrl != o.tohost, "--irq-ctrl must differ from the tohost word");
     if (o.irq_start) require(*o.irq_start > 0 && *o.irq_start < *o.irq_end,
                             "IRQ interval must satisfy 0 < start < end");
     std::set<std::filesystem::path> paths;
@@ -460,7 +473,7 @@ class Simulator {
     uint64_t request_delay_ = 0, order_ = 0, epoch_start_cycle_ = 0;
     uint64_t fetch_accept_cycle_ = 0, mem_accept_cycle_ = 0, mem_complete_cycle_ = 0;
     uint64_t mem_write_accept_cycle_ = 0, mem_write_complete_cycle_ = 0;
-    bool reset_pending_ = false, fetched_ = false, response_error_ = false;
+    bool reset_pending_ = false, fetched_ = false, response_error_ = false, irq_level_ = false;
     uint32_t fetched_pc_ = 0, fetched_insn_ = 0;
 
     void evaluate() {
@@ -622,8 +635,9 @@ class Simulator {
                     for (unsigned lane = 0; lane < 4; ++lane) {
                         if (r.strobe & (1u << lane)) ram_[offset + lane] = uint8_t(r.data >> (lane * 8));
                     }
-                    c_.tohost_value = word(ram_, kv32::TEST_TOHOST);
-                    if (base == kv32::TEST_TOHOST) tohost = c_.tohost_value;
+                    c_.tohost_value = word(ram_, o_.tohost);
+                    if (base == o_.tohost) tohost = c_.tohost_value;
+                    if (o_.irq_ctrl && base == *o_.irq_ctrl) irq_level_ = word(ram_, base) & 1;
                 } else if (r.addr == kv32::UART_TX_ADDR) {
                     const uint8_t byte = uint8_t(r.data);
                     c_.uart_tx_bytes.push_back(byte);
@@ -867,6 +881,7 @@ class Simulator {
         request_delay_ = order_ = 0;
         c_.outstanding_requests = 0;
         reset_pending_ = false;
+        irq_level_ = false;
         top_.rst = 1;
         top_.irq_meip = 0;
         top_.req_ready = 0;
@@ -891,7 +906,7 @@ public:
         : o_(o), c_(c), trace_(trace), ram_(std::move(ram)), random_(o.seed),
           noise_(o.seed ^ UINT64_C(0x6e6f697365)), uart_(c) {
         top_.irq_meip = 0;
-        c_.tohost_value = word(ram_, kv32::TEST_TOHOST);
+        c_.tohost_value = word(ram_, o_.tohost);
     }
     ~Simulator() { top_.final(); }
 
@@ -909,7 +924,8 @@ public:
             falling();
             top_.rst = 0;
             const uint64_t edge = c_.cycles + 1;
-            top_.irq_meip = o_.irq_start && *o_.irq_start <= edge && edge < *o_.irq_end;
+            top_.irq_meip = o_.irq_ctrl ? irq_level_ :
+                (o_.irq_start && *o_.irq_start <= edge && edge < *o_.irq_end);
             // --bus-noise：无 RAM 请求时 ready 随机（必须被忽略），无响应时 rdata/error 随机
             // （rsp_valid=0 时属于 don't-care）。有效响应仍遵守 §4.3 的字节通道约定。
             top_.req_ready = o_.bus_noise && noise_.delay(1);
@@ -1008,7 +1024,7 @@ std::string summary(const Options& o, const Counters& c, const std::string& outc
         << ",\"elf\":" << quote(o.elf) << ",\"seed\":" << o.seed
         << ",\"max_cycles\":" << o.max_cycles << ",\"req_stall\":" << o.req_stall
         << ",\"rsp_stall\":" << o.rsp_stall << ",\"clock_hz\":" << kv32::CLOCK_HZ
-        << ",\"test_tohost\":" << kv32::TEST_TOHOST << ",\"fault\":"
+        << ",\"test_tohost\":" << o.tohost << ",\"fault\":"
         << (o.fault.empty() ? "null" : quote(o.fault)) << ",\"fault_addr\":"
         << (o.fault_addr ? std::to_string(*o.fault_addr) : "null")
         << ",\"reset_after_request\":"
@@ -1088,7 +1104,8 @@ int main(int argc, char** argv) {
         std::cout << "Usage: kv32_sim --elf PATH [--seed N] [--max-cycles N] [--req-stall N] "
                      "[--rsp-stall N] [--trace PATH] [--summary PATH] [--fault fetch|load|store] "
                      "[--fault-addr N] [--reset-after-request N | --reset-at-cycle N] [--rand-init SEED] "
-                      "[--reset-cycles N] [--bus-noise 0|1] [--irq-start N --irq-end N] [+verilator+...]\n"
+                      "[--reset-cycles N] [--bus-noise 0|1] [--irq-start N --irq-end N | --irq-ctrl ADDR] "
+                      "[--tohost ADDR] [+verilator+...]\n"
                       "Integers: unsigned decimal or 0x hexadecimal. Defaults: seed=1, max-cycles=1000000, "
                       "stalls=0. RAM stall limits select 0..N extra clocks per transaction using SplitMix64.\n"
                       "TEST_TOHOST is the generated fixed RAM address, not an ELF symbol: 1=PASS, "
@@ -1104,6 +1121,8 @@ int main(int argc, char** argv) {
                       "--reset-cycles N（2..1000，默认 2）设置初始及运行中复位保持的上升沿数。\n"
                       "--bus-noise 1 在无 RAM 请求时随机驱动 ready、无响应时随机驱动 rdata/error，"
                       "不改变 stall 序列，架构 trace 与周期数应与无噪声运行一致。\n"
+                      "--tohost ADDR 覆盖 TEST_TOHOST（须为 RAM 内对齐字）；--irq-ctrl ADDR 指定一个 RAM 字，"
+                      "成功写入后其 bit0 自下一拍起驱动 irq_meip（复位清零，与 --irq-start 互斥），供 ACT 宏触发外部中断。\n"
                       "--irq-start/--irq-end 必须配套且 0<start<end；按全局上升沿 E 在 [start,end) 驱动 MEIP，"
                       "复位沿强制为 0，陷阱不隐式清除电平。\n";
         return 0;

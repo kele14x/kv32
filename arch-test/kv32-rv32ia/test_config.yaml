@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: Apache-2.0
+# ACT4 framework configuration for KV32 M1 (RV32IA + Zicsr, M-mode only).
+# compiler/objdump/Sail are resolved from PATH; `make arch-test-elfs` puts the
+# pinned LLVM and Sail binaries first on PATH.
+name: kv32-rv32ia
+compiler_exe: clang
+objdump_exe: llvm-objdump
+ref_model_exe: sail_riscv_sim
+udb_config: kv32-rv32ia.yaml
+linker_script: link.ld
+dut_include_dir: .

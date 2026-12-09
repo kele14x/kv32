@@ -1,0 +1,11 @@
+{
+  "_comment": "Known ACT deviations (spec 10.5: record unsupported/out-of-scope cases, never silently drop failures). Each entry must name the exact ELF and give a reviewed reason. The runner reports these as known-deviation and still records the full failure output; any other failure, or a listed test unexpectedly passing, fails the run.",
+  "deviations": [
+    {
+      "test": "Sm_mcause-00.elf",
+      "reason": "mcause is WLRL. KV32 spec 7.1 canonicalizes software writes of illegal exception/interrupt codes (exception->0, interrupt->3); Sail 0.16 keeps every written value. Both behaviors are permitted for WLRL fields; ACT4/Sail has no configuration knob for this implementation choice. Verified with a minimal program on both models: write 8 -> KV32 reads 0, Sail reads 8. All legal-code bins in the same test pass.",
+      "reviewed": "2026-12-08",
+      "spec": "KV32-M1-Design-Spec.md 7.1"
+    }
+  ]
+}
