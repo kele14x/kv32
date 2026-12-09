@@ -4,3 +4,4 @@
 __pycache__/
 *.pyc
 /config/kv32_config.svh
+firmware/build/

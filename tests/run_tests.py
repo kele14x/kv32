@@ -1337,6 +1337,43 @@ class Runner:
         except (AssertionError, KeyError, ValueError, TypeError) as error:
             result["error"] = str(error)
 
+    def firmware_case(self, name, elf_path, irq_start, irq_end, uart_expected, seed=1, req=0, rsp=0):
+        """Run a cross-compiled bare-metal ELF (spec 10.4 Boot/software row).
+
+        The Python oracle does not model compiled C; correctness is judged by
+        the firmware's own checks reported through tohost, the pin-decoded UART
+        transcript, and the bench-level protocol/IRQ accounting in invoke().
+        """
+        options = ["--seed", str(seed), "--max-cycles", "5000000", "--req-stall", str(req),
+                   "--rsp-stall", str(rsp), "--irq-start", str(irq_start), "--irq-end", str(irq_end)]
+        result, report, events = self.invoke(name, Path(elf_path).read_bytes(), options)
+        result["platform_tag"] = "firmware_boot"
+        if report is None:
+            return
+        try:
+            check(report["outcome"] == "pass", f"firmware outcome {report['outcome']}")
+            check(result["returncode"] == 0, "firmware exit status")
+            text = bytes(report["uart_decoded_bytes"]).decode(errors="replace")
+            check(text.rstrip("\n") == uart_expected.rstrip("\n"),
+                  "firmware UART transcript differs from expectation")
+            check(report["uart_tx_bytes"] == report["uart_decoded_bytes"] and
+                  report["uart_frame_errors"] == 0 and report["uart_aborted_frames"] == 0,
+                  "firmware UART waveform/decode mismatch")
+            causes = sorted(e["event_trap_cause"] for e in events if e["event_kind"] == 2)
+            check(causes == [0x80000003, 0x80000007, 0x8000000B],
+                  "firmware must take exactly one MSI, MTI and MEI")
+            check(sum(e["event_kind"] == 1 and e["event_trap_cause"] == 11 for e in events) == 1,
+                  "firmware must take exactly one M-ECALL")
+            check(any(e["event_kind"] == 0 and e["event_mem_kind"] == 3 for e in events) and
+                  any(e["event_kind"] == 0 and e["event_mem_kind"] == 4 and e["event_mem_wmask"] == 15
+                      for e in events),
+                  "firmware must execute successful LR and SC")
+            check(not any(e["event_kind"] == 1 and e["event_trap_cause"] != 11 for e in events),
+                  "firmware took an unexpected synchronous fault")
+            result["status"] = "pass"
+        except (AssertionError, KeyError, ValueError) as error:
+            result["error"] = str(error)
+
     def robust_coverage(self):
         valid = [item for item in self.results if item["name"].startswith("robust_") and item["status"] == "pass"]
         states = {state: sum(item.get("reset_state") == state for item in valid) for state in ROBUST_RESET_STATES}
@@ -3562,11 +3599,30 @@ def run_suite(runner, cfg):
     atomic_suite(runner, cfg)
     if not getattr(runner, "fixture_only", False):
         robust_suite(runner, cfg)
+        firmware_suite(runner, cfg)
+
+
+FIRMWARE_ELF = ROOT / "firmware" / "build" / "kv32-firmware.elf"
+FIRMWARE_TRANSCRIPT = ("KV32 M1 firmware\nbss/stack ok\necall ok\natomic ok: 0x0000012c\n"
+                       "soft irq ok\ntimer irq ok\next irq ok\nPASS\n")
+
+
+def firmware_suite(runner, cfg):
+    """Cross-compiled boot firmware (spec 10.4 Boot/software); needs `make firmware`."""
+    if not FIRMWARE_ELF.is_file():
+        runner.results.append({"name": "firmware_boot", "status": "fail",
+                               "error": "firmware/build/kv32-firmware.elf missing; run `make firmware` first"})
+        return
+    # MEIP window opens after the firmware's local checks; exact cycles are not
+    # load-bearing because the firmware waits for the interrupt with MEIE set.
+    runner.firmware_case("firmware_boot", FIRMWARE_ELF, 100000, 4000000, FIRMWARE_TRANSCRIPT)
+    runner.firmware_case("firmware_boot_stalled", FIRMWARE_ELF, 100000, 4000000, FIRMWARE_TRANSCRIPT,
+                         seed=7, req=13, rsp=29)
 
 
 def baseline_inventory(results):
     names = sorted(item["name"] for item in results
-                   if not item["name"].startswith(("platform_", "cli_irq_", "required_", "atomic_", "robust_")))
+                   if not item["name"].startswith(("platform_", "cli_irq_", "required_", "atomic_", "robust_", "firmware_")))
     digest = hashlib.sha256("\n".join(names).encode()).hexdigest()
     return {"name": "required_baseline_inventory", "status": "pass" if len(names) == BASELINE_CASES and
             digest == BASELINE_INVENTORY_SHA256 else "fail", "case_count": len(names),
