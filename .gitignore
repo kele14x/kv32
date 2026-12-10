@@ -1,3 +1,5 @@
+# Third-party dependencies and external build output (see arch-test/README.md)
+/deps/
 /backups/
 /kv32-checkpoint-*.zip
 /*.pre-review-backup.md

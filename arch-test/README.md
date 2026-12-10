@@ -4,14 +4,14 @@ Runs the official RISC-V Architectural Certification Tests (ACT4) against the
 KV32 Verilator simulator. Expected results come from the Sail reference model,
 so this is evidence independent of the in-repository Python oracle.
 
-## Pinned external dependencies (outside the source tree)
+## Pinned external dependencies (git-ignored)
 
-Default location `../kv32-deps` (override with `DEPS_DIR`):
+Default location `deps/` at the repository root (override with `DEPS_DIR`):
 
 | Item | Version / revision | Location |
 |---|---|---|
-| riscv-arch-test | `59bd6c22195d387e6036d31d61b3d0d1d6d8803e` (act4 branch) | `kv32-deps/riscv-arch-test` |
-| Sail RISC-V model | 0.16, macOS arm64 release (sha256 `4684b20d263785ce9cbb4956d526c559582958ea3f14fb73e76a8ac2d6f82eaf`) | `kv32-deps/sail-0.16/bin/sail_riscv_sim` |
+| riscv-arch-test | `59bd6c22195d387e6036d31d61b3d0d1d6d8803e` (act4 branch) | `deps/riscv-arch-test` |
+| Sail RISC-V model | 0.16, macOS arm64 release (sha256 `4684b20d263785ce9cbb4956d526c559582958ea3f14fb73e76a8ac2d6f82eaf`) | `deps/sail-0.16/bin/sail_riscv_sim` |
 | LLVM/Clang + lld | Homebrew 23.1.7 | `/opt/homebrew/opt/llvm`, `/opt/homebrew/bin/ld.lld` |
 | Ruby / uv / Bundler | per arch-test `.mise.toml` (Ruby 3.4.13, uv 0.13.10, Bundler 4.1.1), managed by mise | `~/.local/share/mise` |
 

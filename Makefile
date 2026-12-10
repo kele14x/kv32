@@ -1,4 +1,4 @@
-# RV32IA execution milestone; build products stay outside the source tree.
+# RV32IA execution milestone; build products stay out of git.
 PYTHON ?= python3
 VERILATOR ?= verilator
 # 尊重环境变量或命令行指定的 CXX；只替换 make 内置的默认值。
@@ -55,7 +55,7 @@ test: build peripheral-test ram-test firmware
 	@printf 'Results: see the per-run JSON path above.\nTools: %s\n' "$(BUILD_DIR)/tool_versions.json"
 
 # Sail differential test over the regression fixtures of the last `make test`
-# in this BUILD_DIR. Requires kv32-deps/sail-0.16 (see arch-test/README.md).
+# in this BUILD_DIR. Requires deps/sail-0.16 (see arch-test/README.md).
 sail-diff:
 	$(PYTHON) "$(ROOT)/tests/run_sail_diff.py" --results "$$(ls -t "$(BUILD_DIR)"/rv32ia-*/results.json | head -1)" --sail "$(SAIL_DIR)/bin/sail_riscv_sim" --build-dir "$(BUILD_DIR)"
 
@@ -84,13 +84,13 @@ firmware-bench:
 
 # NOTE: on this machine, newly linked binaries under /tmp are killed by an
 # endpoint-security policy (SIGKILL); build under the workspace instead:
-#   make test BUILD_DIR=/Users/kele/Workspaces/kv32-deps/build
+#   make test BUILD_DIR=/Users/kele/Workspaces/kv32/deps/build
 # (any directory outside /tmp that the policy allows works).
 
 # ---- ACT4 architectural tests (riscv-arch-test + Sail) ----
-# External dependencies live outside the source tree; versions are recorded in
+# External dependencies live in deps/ (git-ignored); versions are recorded in
 # arch-test/README.md and in each results.json.
-DEPS_DIR ?= $(abspath $(ROOT)/../kv32-deps)
+DEPS_DIR ?= $(ROOT)/deps
 ARCH_TEST_DIR ?= $(DEPS_DIR)/riscv-arch-test
 SAIL_DIR ?= $(DEPS_DIR)/sail-0.16
 LLVM_PREFIX ?= /opt/homebrew/opt/llvm
