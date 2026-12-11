@@ -22,11 +22,11 @@ VFLAGS := --assert -Wall --top-module kv32_sim_top -I$(GEN_DIR)
 VERILATOR_ROOT_DIR := $(shell $(VERILATOR) --getenv VERILATOR_ROOT)
 MAIN_CHECK_FLAGS := -std=c++17 -fsyntax-only -Wall -Wextra -Werror -I$(GEN_DIR) -I$(OBJ_DIR) -isystem $(VERILATOR_ROOT_DIR)/include -isystem $(VERILATOR_ROOT_DIR)/include/vltstd
 
-.PHONY: all help configure viewer-config lint build test peripheral-test ram-test sail-diff arch-test-elfs arch-test firmware syn-check fpga-prep
+.PHONY: all help configure viewer-config lint build test peripheral-test ram-test sail-diff arch-test-elfs arch-test riscv-tests-fetch riscv-tests-elfs riscv-tests firmware syn-check fpga-prep
 all: test
 
 help:
-	@printf '%s\n' 'make viewer-config: refresh the in-tree RTL viewer header (Python only)' 'make lint: strict RTL lint with assertions' 'make build: build the Verilator simulator' 'make test: run RV32IA, CSR, interrupt, MMIO and UART regressions' 'make peripheral-test: direct peripheral backpressure, reset and UART waveform tests' 'Optional BUILD_DIR=/absolute/external/path; default is $(BUILD_DIR)' 'Optional PLATFORM_CONFIG=/path/to/platform.json; default is config/platform.json' 'misa advertises I+A. Synthesizable RAM, synthesis validation, Sail/ACT4 and FPGA integration remain pending.'
+	@printf '%s\n' 'make viewer-config: refresh the in-tree RTL viewer header (Python only)' 'make lint: strict RTL lint with assertions' 'make build: build the Verilator simulator' 'make test: run RV32IA, CSR, interrupt, MMIO and UART regressions' 'make peripheral-test: direct peripheral backpressure, reset and UART waveform tests' 'make riscv-tests-fetch: clone the pinned upstream ISA suite into deps/' 'make riscv-tests: build and run upstream RV32I/A and applicable machine tests' 'Optional BUILD_DIR=/absolute/external/path; default is $(BUILD_DIR)' 'Optional PLATFORM_CONFIG=/path/to/platform.json; default is config/platform.json' 'misa advertises I+A. Synthesizable RAM, synthesis validation, Sail/ACT4 and FPGA integration remain pending.'
 
 viewer-config:
 	$(PYTHON) "$(ROOT)/tools/configure.py" --viewer --config "$(PLATFORM_CONFIG)"
@@ -107,3 +107,19 @@ arch-test-elfs:
 arch-test: arch-test-elfs
 	$(MAKE) build PLATFORM_CONFIG="$(ACT_CONFIG)/platform.json" BUILD_DIR="$(ACT_BUILD_DIR)"
 	PATH="$(ACT_PATH)" $(PYTHON) "$(ROOT)/tests/run_arch_tests.py" --sim "$(ACT_BUILD_DIR)/obj/kv32_sim" --elf-dir "$(ACT_WORKDIR)/kv32-rv32ia/elfs" --build-dir "$(ACT_BUILD_DIR)" --act-dir "$(ARCH_TEST_DIR)" --sail "$(SAIL_DIR)/bin/sail_riscv_sim"
+
+RISCV_TESTS_DIR ?= $(DEPS_DIR)/riscv-tests
+RISCV_TESTS_ARGS ?=
+
+riscv-tests-fetch:
+	@test ! -e "$(RISCV_TESTS_DIR)" || { printf '%s\n' 'riscv-tests checkout already exists; leaving it unchanged.'; exit 1; }
+	mkdir -p "$(dir $(RISCV_TESTS_DIR))"
+	git clone --no-checkout https://github.com/riscv-software-src/riscv-tests.git "$(RISCV_TESTS_DIR)"
+	git -C "$(RISCV_TESTS_DIR)" checkout 61d7d4863db26c864aeeb84c8381b614b762085e
+	git -C "$(RISCV_TESTS_DIR)" submodule update --init env
+
+riscv-tests-elfs:
+	$(PYTHON) "$(ROOT)/tests/run_riscv_tests.py" build --riscv-tests-dir "$(RISCV_TESTS_DIR)" --build-dir "$(BUILD_DIR)" --clang "$(LLVM_PREFIX)/bin/clang" --lld "$(LLD_BIN_DIR)/ld.lld" --nm "$(LLVM_PREFIX)/bin/llvm-nm"
+
+riscv-tests: build riscv-tests-elfs
+	$(PYTHON) "$(ROOT)/tests/run_riscv_tests.py" run --manifest "$(BUILD_DIR)/riscv-tests/manifest.json" --sim "$(OBJ_DIR)/kv32_sim" --build-dir "$(BUILD_DIR)" $(RISCV_TESTS_ARGS)

@@ -87,3 +87,43 @@ Sail 0.16 preserves every written value and ACT4 has no knob for this choice.
 Both behaviors are legal; verified with a minimal program on both models.
 The full failure output is retained in each results.json. Any other failure —
 or this test starting to pass — fails the run.
+
+## Upstream riscv-tests (`make riscv-tests`)
+
+This separate smoke/regression suite supplements ACT4 and Sail differential
+checks; it is not architectural certification. The pinned riscv-tests revision
+is `61d7d4863db26c864aeeb84c8381b614b762085e`, with riscv-test-env submodule
+`6de71edb142be36319e380ce782c3d1830c65d68`.
+
+```sh
+make riscv-tests-fetch                     # once; never overwrites an existing checkout
+make riscv-tests BUILD_DIR="$HOME/kv32-build"
+make riscv-tests BUILD_DIR="$HOME/kv32-build" RISCV_TESTS_ARGS="--seed 7 --req-stall 3 --rsp-stall 5"
+```
+
+`RISCV_TESTS_DIR` defaults to `deps/riscv-tests`; `LLVM_PREFIX` and `LLD_BIN_DIR`
+select Clang/llvm-nm and lld. `BUILD_DIR` must be outside the source tree;
+a non-temporary path avoids this machine's executable policy on `/tmp`.
+`make riscv-tests-elfs` only compiles; `RISCV_TESTS_ARGS="--filter rv32ua"`
+limits execution to matching test names.
+
+The runner builds physical (`-p-`) RV32I, RV32A and applicable machine tests
+with the unmodified upstream `env/p` and linker script, using RV32IA+Zicsr,
+ILP32 and no linker relaxation (`gp` holds the upstream test number).
+It obtains each ELF's `tohost` address from llvm-nm. Pass requires simulator
+exit 0, a passing summary, and a retired `tohost=1` store; no UART output is
+required. Other nonzero values, simulator errors, assertions and timeouts fail.
+
+The build manifest and per-run JSON retain dependency/tool versions, commands,
+pass/fail counts and explicit skip reasons. The five excluded tests require
+Zifencei, successful misaligned data accesses, debug triggers, user counter
+aliases or PMP. Other ISA/virtual-memory groups are not selected. All programs
+execute in KV32's machine-only mode; upstream feature checks skip U/S-dependent
+branches. `scall` uses the environment's ECALL interception and does not execute
+its local handler's `mepc` checks.
+
+Verified on 2026-12-11: **64 pass, 5 documented skips, 0 failures**, both
+without stalls and with seed 7 / request stalls 3 / response stalls 5.
+The existing `make test` regression also passed all 1,885 cases.
+
+Runner unit tests: `python3 -m unittest discover -s tests -p 'test_riscv_tests.py'`.
