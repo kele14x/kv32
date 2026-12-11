@@ -1,12 +1,13 @@
-// 统一核心、PMA、机器中断与本地 MMIO；RAM 保留原生外部接口。
+// Integrate the core, PMA, machine interrupts and local MMIO; retain the native external RAM interface.
 //
-// 外部 RAM 复位约束（规范 §2.2）：ram_* 接口必须与本平台在同一复位下复位，
-// 且复位期间及复位后不得再呈现复位前已接受请求的响应。平台在 rst 期间以及
-// pending_q 为 0 时屏蔽 ram_rsp_valid，但复位后一旦向 RAM 发出新请求，迟到的旧
-// 响应与新响应无法区分（接口没有事务 ID）。不满足该约束的 RAM/桥接器需要在外部
-// 自行丢弃复位前的响应。
+// External RAM reset contract (specification §2.2): reset the ram_* interface with
+// the same reset as this platform. During and after reset, it must not present
+// responses to requests accepted before reset. The platform masks ram_rsp_valid
+// during rst and when pending_q is 0, but once a new RAM request is issued after
+// reset, a late old response is indistinguishable from a new one (no transaction
+// IDs). RAM/bridges that do not meet this contract must discard pre-reset responses externally.
 //
-// TRACE_EN=0 关闭验证事件载荷（trace 恒为零），用于不需要 trace 的综合集成。
+// TRACE_EN=0 disables verification event payloads (trace stays zero) for synthesis integrations without trace.
 module kv32_platform #(
   parameter bit TRACE_EN = 1'b1
 ) (
@@ -67,7 +68,7 @@ module kv32_platform #(
     .irq_msip, .irq_mtip, .uart_tx
   );
 
-  // 接受请求后锁存路由，不能依赖后续请求载荷选择响应来源。
+  // Latch the route when a request is accepted; do not select the response source from later request payloads.
   always_ff @(posedge clk) begin
     if (rst) begin
       pending_q <= 1'b0;
@@ -86,15 +87,15 @@ module kv32_platform #(
   always_ff @(posedge clk) begin
     if (!rst) begin
       assert (!(ram_req_valid && mmio_req_valid))
-        else $fatal(1, "单个请求不得发送到两个目标");
+        else $fatal(1, "A single request must not be sent to two targets");
       assert (!(ram_rsp_ready && mmio_rsp_ready))
-        else $fatal(1, "单个响应不得同时消费两个目标");
+        else $fatal(1, "A single response handshake must not consume responses from both targets");
       assert (!req_valid || !pending_q)
-        else $fatal(1, "前一事务尚未完成时不得发起新请求");
+        else $fatal(1, "A new request must not start before the previous transaction completes");
       assert (!ram_rsp_valid || (pending_q && pending_ram_q))
-        else $fatal(1, "RAM 返回无对应请求的响应");
+        else $fatal(1, "RAM returned a response without a matching request");
       assert (!mmio_rsp_valid || (pending_q && !pending_ram_q))
-        else $fatal(1, "MMIO 返回无对应请求的响应");
+        else $fatal(1, "MMIO returned a response without a matching request");
     end
   end
 `endif

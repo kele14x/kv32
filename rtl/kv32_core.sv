@@ -1,5 +1,6 @@
-// TRACE_EN=0 时 trace 端口恒为零，内部 trace 寄存器无负载，综合可整体裁剪；
-// event_valid 保留（1 位）。仿真断言检查内部 trace_q，不受该参数影响。
+// With TRACE_EN=0, the trace port stays zero and internal trace registers have no loads,
+// so synthesis can prune them entirely; event_valid (1 bit) remains.
+// Simulation assertions check internal trace_q and are unaffected by this parameter.
 module kv32_core #(
   parameter bit TRACE_EN = 1'b1
 ) (
@@ -117,7 +118,7 @@ module kv32_core #(
   assign trap_enter = !rst && (state_q == ST_TRAP);
   assign mret = retire && (op_q == OP_MRET);
 
-  // CSR 旧值不经过执行结果寄存器，写回与 trace 在 COMMIT 边沿采样同一旧值。
+  // The old CSR value bypasses the execution result register; writeback and trace sample it on the COMMIT edge.
   assign commit_wb = is_csr ? csr_rdata : result_q;
 
   always_comb begin
@@ -146,7 +147,7 @@ module kv32_core #(
     end
   end
 
-  // write 是访问意图；bank 仅在合法退休时写入，并独占 CSR 与计数器状态。
+  // write expresses access intent; the bank writes only on legal retirement and exclusively owns CSR and counter state.
   kv32_csr u_csr (
     .clk,
     .rst,
@@ -480,7 +481,7 @@ module kv32_core #(
       event_trace.rs2_addr = rs2_addr_q;
       event_trace.rs1_data = rs1_data_q;
       event_trace.rs2_data = rs2_data_q;
-      // 同边沿的 CSR 写入、MRET 与陷阱入口快照统一取自 bank 的组合下一状态。
+      // Same-edge snapshots for CSR writes, MRET and trap entry all use the bank's combinational next state.
       event_trace.mstatus = post_mstatus;
       event_trace.mepc = post_mepc;
       event_trace.mcause = post_mcause;
@@ -575,7 +576,7 @@ module kv32_core #(
           trap_cause_q <= '0;
           trap_tval_q <= '0;
           trap_interrupt_q <= 1'b0;
-          // 仅在边界先接收中断，保存下一待执行 PC；不启动取指或 PMA 检查。
+          // Accept interrupts only at the boundary, before fetch or PMA checks, saving the next PC to execute.
           if (irq_eligible) begin
             trap_interrupt_q <= 1'b1;
             trap_cause_q <= irq_cause;
@@ -897,7 +898,7 @@ module kv32_core #(
       end
       if (sim_response_error_q) begin
         assert (trap_enter && !trap_interrupt_q && !retire)
-          else $fatal(1, "总线响应错误必须进入同步异常，不得退休或被中断替代");
+          else $fatal(1, "A bus response error must enter a synchronous exception, without retirement or replacement by an interrupt");
       end
       if (sim_atomic_response_error_q) begin
         assert (trap_enter && !trap_interrupt_q && !retire
@@ -950,14 +951,14 @@ module kv32_core #(
         assert (trap_enter && !trap_interrupt_q && !retire && !mret
                 && !csr_valid && !csr_write
                 && (trap_cause_q == 32'd2) && (trap_tval_q == 32'b0))
-          else $fatal(1, "非法 CSR 访问必须无显式写入地进入异常");
+          else $fatal(1, "An illegal CSR access must enter an exception without explicit writes");
       end
       if (sim_previous_state_q == ST_COMMIT) begin
         assert (event_valid && (trace_q.kind == EVENT_RETIRE))
           else $fatal(1, "COMMIT did not emit a retirement event");
         if (trace_q.rd_write) begin
           assert (gpr_q[trace_q.rd_addr] == trace_q.rd_data)
-            else $fatal(1, "退休 trace 与实际 GPR 写回值不一致");
+            else $fatal(1, "Retirement trace disagrees with the actual GPR writeback value");
         end
       end
       if (sim_previous_state_q == ST_TRAP) begin
@@ -969,7 +970,7 @@ module kv32_core #(
                 && !trace_q.csr_valid && (trace_q.csr_addr == 12'b0)
                 && !trace_q.csr_read && !trace_q.csr_write
                 && (trace_q.csr_rdata == 32'b0) && (trace_q.csr_wdata == 32'b0))
-          else $fatal(1, "TRAP 事件类型或副作用不正确，同步异常不得退休");
+          else $fatal(1, "Incorrect TRAP event kind or side effects; synchronous exceptions must not retire");
       end
       if (event_valid && (trace_q.kind == EVENT_INTERRUPT)) begin
         assert ((sim_previous_state_q == ST_TRAP)
@@ -984,25 +985,25 @@ module kv32_core #(
                 && !trace_q.csr_valid && (trace_q.csr_addr == 12'b0)
                 && !trace_q.csr_read && !trace_q.csr_write
                 && (trace_q.csr_rdata == 32'b0) && (trace_q.csr_wdata == 32'b0))
-          else $fatal(1, "中断事件不得携带指令、寄存器、访存或显式 CSR 字段");
+          else $fatal(1, "Interrupt events must not carry instruction, register, memory access or explicit CSR fields");
         assert ((trace_q.trap_cause == 32'h8000000b)
                 || (trace_q.trap_cause == 32'h80000003)
                 || (trace_q.trap_cause == 32'h80000007))
-          else $fatal(1, "中断原因必须为 MEI、MSI 或 MTI");
+          else $fatal(1, "Interrupt cause must be MEI, MSI or MTI");
         assert ((trace_q.trap_tval == 32'b0) && (trace_q.mtval == 32'b0)
                 && (trace_q.mepc == trace_q.pc_before) && (trace_q.mcause == trace_q.trap_cause))
-          else $fatal(1, "中断入口必须保存恢复 PC、锁存原因并清零 mtval");
+          else $fatal(1, "Interrupt entry must save the resume PC, latch the cause and clear mtval");
       end
       if ((sim_previous_state_q == ST_COMMIT) || (sim_previous_state_q == ST_TRAP)) begin
         assert ((trace_q.mstatus == post_mstatus) && (trace_q.mepc == post_mepc)
                 && (trace_q.mcause == post_mcause) && (trace_q.mtval == post_mtval))
-          else $fatal(1, "事件快照与 bank 边沿后状态不一致");
+          else $fatal(1, "Event snapshot disagrees with the bank's post-edge state");
       end
       assert (gpr_q[0] == 32'b0)
         else $fatal(1, "x0 changed");
       assert ((pc_q[1:0] == 2'b00) && (csr_mepc[1:0] == 2'b00)
               && (csr_mtvec[1:0] == 2'b00))
-        else $fatal(1, "架构 PC、bank mepc 或 mtvec 未按字对齐");
+        else $fatal(1, "Architectural PC, bank mepc or mtvec is not word-aligned");
       assert (!rsp_valid || sim_outstanding_q)
         else $fatal(1, "Response without an outstanding request");
       assert (!req_valid || !sim_outstanding_q)
@@ -1046,30 +1047,30 @@ module kv32_core #(
       end
       if ((state_q == ST_BOUNDARY) && irq_eligible) begin
         assert (!req_valid && !pma_valid)
-          else $fatal(1, "边界中断必须先于下一次取指及 PMA 检查");
+          else $fatal(1, "A boundary interrupt must precede the next fetch and PMA check");
       end
       if (state_q == ST_TRAP) begin
         assert (!retire && !mret && !csr_valid && !csr_write)
-          else $fatal(1, "陷阱入口不得退休或执行显式 CSR 写入");
+          else $fatal(1, "Trap entry must not retire or perform explicit CSR writes");
         if (trap_interrupt_q) begin
           assert ((sim_previous_state_q == ST_BOUNDARY) && !sim_instruction_pending_q)
-            else $fatal(1, "中断只能从无在途指令的边界进入，不得打断总线等待");
+            else $fatal(1, "Interrupts may enter only at a boundary with no in-flight instruction, never interrupting a bus wait");
         end
       end
       if (csr_valid) begin
         assert (inst_valid_q && !req_valid && !rsp_ready && !pma_valid && !trap_enter)
-          else $fatal(1, "CSR 访问伴随非法总线或异常活动");
+          else $fatal(1, "CSR access coincides with illegal bus or exception activity");
         if (is_csr_imm) begin
           assert ((rs1_addr_q == 5'b0) && (rs2_addr_q == 5'b0)
                   && (rs1_data_q == 32'b0) && (rs2_data_q == 32'b0))
-            else $fatal(1, "立即数 CSR 不得报告 GPR 源操作数");
+            else $fatal(1, "Immediate CSR instructions must not report GPR source operands");
         end
         if ((op_q == OP_CSRRW) || (op_q == OP_CSRRWI)) begin
           assert (csr_write && (csr_read == (rd_addr_q != 5'd0)))
-            else $fatal(1, "CSRRW 读写意图不符合编码");
+            else $fatal(1, "CSRRW read/write intent disagrees with the encoding");
         end else begin
           assert (csr_read && (csr_write == (inst_word_q[19:15] != 5'd0)))
-            else $fatal(1, "CSRRS/CSRRC 写抑制必须只取决于源编码");
+            else $fatal(1, "CSRRS/CSRRC write suppression must depend only on the source encoding");
         end
       end
       if (state_q == ST_COMMIT) begin
@@ -1116,12 +1117,12 @@ module kv32_core #(
                   && (!event_trace.rd_write || (event_trace.rd_data == csr_rdata))
                   && (csr_read || (event_trace.csr_rdata == 32'b0))
                   && (csr_write || (event_trace.csr_wdata == 32'b0)))
-            else $fatal(1, "非法 CSR 退休或 CSR trace 副作用不一致");
+            else $fatal(1, "Illegal CSR retirement or inconsistent CSR trace side effects");
         end
         if (op_q == OP_MRET) begin
           assert (mret && !csr_valid && !event_trace.csr_valid && !event_trace.rd_write
                   && (next_pc_q == csr_mepc))
-            else $fatal(1, "MRET 目标或退休副作用不正确");
+            else $fatal(1, "Incorrect MRET target or retirement side effects");
         end
       end
     end

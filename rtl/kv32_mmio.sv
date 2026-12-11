@@ -131,8 +131,9 @@ module kv32_mmio (
         selected_q <= selected;
         write_q <= req.write;
         wdata_q <= req.wdata;
-        // 在请求接受沿锁存 PREEDGE 寄存器值；同沿 rsp_valid 首次变为 1，最早下一沿握手。
-        // 快照不是该沿 mtime 自增后的值，且在响应背压期间保持不变。
+        // Latch PREEDGE register values on the request acceptance edge; rsp_valid first
+        // becomes 1 after that edge, so the earliest handshake is on the next edge.
+        // The snapshot excludes that edge's mtime increment and stays stable under response backpressure.
         rsp_q <= '{rdata: (access_legal && !req.write) ? read_data : 32'b0,
                    error: !access_legal};
       end else if (rsp_valid && rsp_ready) begin

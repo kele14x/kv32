@@ -51,10 +51,10 @@ module kv32_csr (
   assign post_mcause = mcause_d;
   assign post_mtval = mtval_d;
 
-  // 待决位直接反映同步电平；CSR 写入与陷阱入口都不会清除中断源。
+  // Pending bits directly reflect synchronous levels; neither CSR writes nor trap entry clear interrupt sources.
   assign mip_live = {20'b0, irq_meip, 3'b0, irq_mtip, 3'b0, irq_msip, 3'b0};
   assign irq_pending = mie_q & mip_live & 32'h00000888;
-  // 提交后的寄存状态直接用于下一指令边界，无需额外延迟或旁路。
+  // Committed register state is used directly at the next instruction boundary, without extra delay or bypass.
   assign irq_eligible = mstatus_q[3] && (irq_pending != 32'b0);
 
   always_comb begin
@@ -187,11 +187,11 @@ module kv32_csr (
   always_ff @(posedge clk) begin
     if (!rst) begin
       assert ($onehot0({trap_enter, mret, csr_commit}))
-        else $fatal(1, "异常入口、MRET 与 CSR 提交写必须互斥");
+        else $fatal(1, "Exception entry, MRET and committed CSR writes must be mutually exclusive");
       assert (!trap_enter || !retire)
-        else $fatal(1, "异常入口不得同时退休指令");
+        else $fatal(1, "Exception entry must not coincide with instruction retirement");
       assert (!mret || retire)
-        else $fatal(1, "MRET 必须同时退休");
+        else $fatal(1, "MRET must coincide with retirement");
     end
   end
 `endif

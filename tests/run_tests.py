@@ -96,7 +96,7 @@ if not REQUIRED_FAULT_RESERVATION_CASES <= REQUIRED_ATOMIC_CASES:
     raise AssertionError("fault-entry reservation probes must remain fixed atomic coverage gates")
 BASELINE_ATOMIC_ILLEGAL = {"lr": 0x100030AF, "malformed_lr": 0x101020AF,
                            "sc": 0x180010AF, "amoadd": 0x280020AF}
-# 覆盖门槛独立于编码器和oracle表，删除操作不得使40条RV32I要求自动缩小。
+# Coverage gates are independent of encoder/oracle tables; deleting an operation must not shrink the 40-instruction RV32I requirement.
 REQUIRED_RV32I = tuple(sorted("""
     LUI AUIPC JAL JALR BEQ BNE BLT BGE BLTU BGEU
     LB LH LW LBU LHU SB SH SW
@@ -196,7 +196,7 @@ class PlatformModel:
     def __init__(self, cfg, epoch_start=2, irq_start=None, irq_end=None):
         check((irq_start is None and irq_end is None) or
               (type(irq_start) is int and type(irq_end) is int and 0 < irq_start < irq_end),
-              "外部IRQ必须成对配置且0 < start < end")
+              "external IRQ endpoints must be configured together with 0 < start < end")
         self.cfg = cfg
         self.clock, self.time = epoch_start, 0
         self.compare, self.msip = MASK64, 0
@@ -208,7 +208,7 @@ class PlatformModel:
         self.backpressure = 0
 
     def pretime(self, edge):
-        check(type(edge) is int and edge > self.clock, "mtime读取必须提供真实且晚于anchor的edge")
+        check(type(edge) is int and edge > self.clock, "mtime reads require an actual edge later than the anchor")
         return (self.time + edge - self.clock - 1) & MASK64
 
     def pending(self, edge):
@@ -233,10 +233,10 @@ class PlatformModel:
         return name is not None and width == 4
 
     def transfer(self, kind, address, width, value, timing):
-        require_timing(timing is not None, "访问live MMIO必须提供真实MON接受/完成时序")
+        require_timing(timing is not None, "live MMIO accesses require actual MON acceptance/completion timing")
         accept, complete = timing["mem_accept_cycle"], timing["mem_complete_cycle"]
-        check(self.clock < accept < complete <= timing["cycle"], "MMIO请求/完成edge无效")
-        check(self.permits(kind, address, width), "oracle不允许非法MMIO进入总线")
+        check(self.clock < accept < complete <= timing["cycle"], "invalid MMIO request/completion edges")
+        check(self.permits(kind, address, width), "oracle must not allow illegal MMIO accesses onto the bus")
         name = self.register(address)
         self.observed.add(name + ("_write" if kind == "store" else "_read"))
         if kind == "load":
@@ -260,7 +260,7 @@ class PlatformModel:
             else:
                 self.time, self.clock = updated, complete
         else:
-            check(accept > self.busy_end, "UART busy期间错误接受TXDATA")
+            check(accept > self.busy_end, "TXDATA incorrectly accepted while UART was busy")
             if self.frames and timing["fetch_accept_cycle"] < self.busy_end and accept == self.busy_end + 1:
                 self.backpressure += 1
             self.busy_end = complete + 10 * self.cfg.uart_div
@@ -284,7 +284,7 @@ class CSRBank:
     def increment(self, address, amount):
         low, high = self.counters[address]
         if amount is None or low is None:
-            # 无bench时间的预计算保留未知值，不能拿RTL读数补全或假装已验证。
+            # Precomputation without bench timing retains unknowns; never fill them with RTL reads or claim validation.
             self.counters[address] = [None, None]
         else:
             total = low + amount
@@ -296,7 +296,7 @@ class CSRBank:
         if timing is not None:
             check(timing["epoch"] == epoch, "bench timing epoch differs from reference reset epoch")
             previous = self.previous_cycle if self.previous_cycle is not None else timing["epoch_start_cycle"]
-            # 前一event/reset的post状态到本event的pre状态，不包含当前edge。
+            # From the previous event/reset post-edge state to this event's pre-edge state, excluding the current edge.
             gap = timing["cycle"] - previous - 1
             check(gap >= 0, "counter timing precedes previous event/reset edge")
             self.previous_cycle = timing["cycle"]
@@ -375,9 +375,9 @@ class Config:
 
     @classmethod
     def load(cls, path=None):
-        # 与 configure.py 共用同一套平台 + harness 校验规则，避免构建通过而回归拒绝。
+        # Share platform/harness validation with configure.py so regression accepts configurations that build successfully.
         values = platform_config.load_validated(path or platform_config.DEFAULT_PATH, harness=True)
-        check(set(values) == set(cls.__dataclass_fields__), "Config 字段与共享配置键不一致")
+        check(set(values) == set(cls.__dataclass_fields__), "Config fields differ from shared configuration keys")
         return cls(**values)
 
     @property
@@ -682,10 +682,11 @@ class Reference:
 
 def reference(cfg, image, fault=None, fault_addr=None, reset_after=None, event_limit=2000, prefix=False,
               timings=None, irq_start=None, irq_end=None, reset_at=None, initial_epoch_start=2):
-    # reset_at: {"events", "accepted", "completed", "timing"} 描述 --reset-at-cycle 时 bench 观测到的
-    # 激励点。状态只随“请求接受/请求完成/事件”三类动作单调推进，因此三元组在顺序模型中唯一定位
-    # 复位位置：到达该三元组后的下一个动作（接受请求或产生事件）被复位取代；若三元组表示请求
-    # 已接受未完成（accepted == completed + 1），则该请求被取消。timing 为被中断指令的部分时序。
+    # reset_at: {"events", "accepted", "completed", "timing"} describes the stimulus point observed by
+    # the bench at --reset-at-cycle. State advances monotonically only on request acceptance/completion or events,
+    # so the triplet uniquely locates reset in the sequential model: reset replaces the next action (request acceptance
+    # or event). An accepted but incomplete request (accepted == completed + 1) is cancelled; timing is partial
+    # timing for the interrupted instruction.
     ram = bytearray(image.ram)
     events = []
     requests = []
@@ -706,9 +707,9 @@ def reference(cfg, image, fault=None, fault_addr=None, reset_after=None, event_l
     if timings is not None:
         validate_timings(timings, initial_epoch_start)
     if reset_at is not None:
-        check(reset_after is None, "reset_after 与 reset_at 互斥")
+        check(reset_after is None, "reset_after and reset_at are mutually exclusive")
         check(reset_at["accepted"] in (reset_at["completed"], reset_at["completed"] + 1),
-              "复位点最多只能有一个未完成请求")
+              "at most one request may be outstanding at the reset point")
 
     def result(outcome):
         if timings is not None:
@@ -742,7 +743,7 @@ def reference(cfg, image, fault=None, fault_addr=None, reset_after=None, event_l
 
     def bus(kind, address, instruction_pc, value=0):
         if at_reset_point():
-            # 请求尚未被接受即复位：不计接受、不计取消。
+            # Reset before request acceptance: count neither acceptance nor cancellation.
             counts["resets"] += 1
             raise ResetEpoch()
         counts["accepted_requests"] += 1
@@ -769,7 +770,7 @@ def reference(cfg, image, fault=None, fault_addr=None, reset_after=None, event_l
         fetched = data_requested = write_requested = False
         timing = timings[len(events)] if timings is not None and len(events) < len(timings) else None
         if reset_at is not None and counts["resets"] == 0 and len(events) == reset_at["events"]:
-            timing = reset_at["timing"]  # 被复位中断、不会产生事件的指令只有部分时序
+            timing = reset_at["timing"]  # Partial timing for an instruction interrupted by reset, producing no event
         boundary = (bank.previous_cycle if bank.previous_cycle is not None else epoch_start) + 1
 
         def prepare_edge():
@@ -781,18 +782,18 @@ def reference(cfg, image, fault=None, fault_addr=None, reset_after=None, event_l
 
         try:
             if bank.values[0x300] & 8 and bank.values[0x304] & 0x888:
-                require_timing(timings is not None, "启用IRQ的boundary预测必须提供真实bench时间")
+                require_timing(timings is not None, "boundary prediction with IRQs enabled requires actual bench timing")
                 pending = peripheral.pending(boundary) & bank.values[0x304]
                 cause = next((cause for cause in REQUIRED_IRQ_CAUSES if pending & (1 << (cause & 31))), None)
                 if cause is not None:
                     if timing is not None and timing is (reset_at or {}).get("timing"):
-                        # 复位沿不晚于本应的 TRAP 沿：中断事件被复位取代，不计入 IRQ boundary。
+                        # Reset at or before the expected TRAP edge replaces the interrupt event; do not count an IRQ boundary.
                         check(at_reset_point() and timing["cycle"] <= boundary + 1,
-                              f"复位点与 IRQ boundary={boundary} 不一致")
+                              f"reset point inconsistent with IRQ boundary={boundary}")
                         preempted.append(boundary)
                         raise Trap(cause, 0)
                     check(timing is not None and timing["cycle"] == boundary + 1,
-                          f"漏报/延迟IRQ：boundary={boundary}，预期cause={cause:#x}、event={boundary + 1}")
+                          f"missing/delayed IRQ: boundary={boundary}, expected cause={cause:#x}, event={boundary + 1}")
                     irq_boundaries.append({"boundary": boundary, "cause": cause, "pc": pc, "pending": pending})
                     raise Trap(cause, 0)
             if not cfg.contains(pc):
@@ -813,8 +814,8 @@ def reference(cfg, image, fault=None, fault_addr=None, reset_after=None, event_l
                 funct3 = (insn >> 12) & 7
                 read_intent = name not in ("CSRRW", "CSRRWI") or rd != 0
                 write_intent = name in ("CSRRW", "CSRRWI") or rs1 != 0
-                # 与译码阶段一致：先锁存 GPR 源；访问不合法时仍保留源 trace，
-                # 但绝不读取/写入 CSR bank，也不产生显式 CSR 或目的寄存器效果。
+                # Match decode: latch the GPR source first; illegal accesses retain the source trace,
+                # but must not read/write the CSR bank or produce explicit CSR or destination-register effects.
                 source = rs1 if funct3 & 4 else registers[rs1]
                 if not funct3 & 4:
                     event.update(event_rs1_addr=rs1, event_rs1_data=source)
@@ -822,7 +823,7 @@ def reference(cfg, image, fault=None, fault_addr=None, reset_after=None, event_l
                     raise Trap(2, 0)
                 prepare_edge()
                 if address == 0x344:
-                    require_timing(timing is not None, "CSR mip访问需要COMMIT preedge真实时间")
+                    require_timing(timing is not None, "CSR mip accesses require actual COMMIT pre-edge timing")
                     bank.values[0x344] = peripheral.pending(timing["cycle"])
                 old = bank.read(address) if read_intent else 0
                 event.update(event_csr_valid=1, event_csr_addr=address, event_csr_read=int(read_intent),
@@ -952,8 +953,8 @@ def reference(cfg, image, fault=None, fault_addr=None, reset_after=None, event_l
             next_pc = bank.values[0x305]
             event.update(event_kind=2 if is_irq else 1, event_trap_cause=trap.cause, event_trap_tval=trap.tval)
         if at_reset_point():
-            # 复位落在最后一次响应之后、COMMIT/TRAP 边沿之前：已成功的 RAM 写入保留，
-            # 该指令不退休也不进入陷阱，其余架构状态随复位清除。
+            # Reset after the final response but before COMMIT/TRAP preserves successful RAM writes;
+            # the instruction neither retires nor traps, and reset clears all other architectural state.
             kind = ("retirements", "exceptions", "interrupts")[event["event_kind"]]
             counts[kind] -= 1
             counts["resets"] += 1
@@ -963,13 +964,13 @@ def reference(cfg, image, fault=None, fault_addr=None, reset_after=None, event_l
         if timing is not None:
             fetch_edge = timing["fetch_accept_cycle"]
             check((boundary < fetch_edge < timing["cycle"]) if fetched else fetch_edge == 0,
-                  f"event {len(events)} fetch接受时序与独立boundary/PMA预测不符")
+                  f"event {len(events)} fetch acceptance timing differs from independent boundary/PMA prediction")
             check(bool(timing["mem_accept_cycle"]) == data_requested,
-                  f"event {len(events)} data请求时序与独立译码/PMA预测不符")
+                  f"event {len(events)} data request timing differs from independent decode/PMA prediction")
             check(bool(timing["mem_write_accept_cycle"]) == write_requested,
                   f"event {len(events)} second AMO write differs from independent phase prediction")
             if event["event_kind"] == 2:
-                check(all(timing[key] == 0 for key in BUS_TIMING_KEYS), "IRQ不得携带任何总线时序")
+                check(all(timing[key] == 0 for key in BUS_TIMING_KEYS), "IRQ must not carry any bus timing")
         bank.finish(event["event_kind"] == 0)
         event.update(bank.snapshot())
         event["event_pc_after"] = next_pc
@@ -1059,7 +1060,7 @@ def single_fixture(cfg, instruction, setup=None, probe=None, initial=None, obser
 
 
 def compare_events(actual, expected):
-    # 取指异常没有已译码的访存操作：mem_* 描述符按“未使用字段为零”（§10.1）严格比对。
+    # Fetch faults have no decoded memory operation: compare mem_* descriptors strictly under the unused-fields-are-zero rule (§10.1).
     check(len(actual) == len(expected), f"event count {len(actual)} != {len(expected)}")
     for index, (observed, wanted) in enumerate(zip(actual, expected)):
         for key, value in wanted.items():
@@ -1145,21 +1146,21 @@ class Runner:
             check(report["stallcycles"] == report["req_stall_cycles"] + report["rsp_stall_cycles"],
                   "stall cycles double counted")
             check(report["stallcycles"] <= report["cycles"], "impossible stall cycle total")
-            check(type(report.get("reset_cycles")) is int and report["reset_cycles"] >= 2, "缺少 reset_cycles 摘要")
+            check(type(report.get("reset_cycles")) is int and report["reset_cycles"] >= 2, "missing reset_cycles summary")
             events, timings = read_trace(trace, report["cycles"], report["reset_cycles"])
             check(report["retirements"] == sum(e["event_kind"] == 0 for e in events), "retirement accounting")
             check(report["exceptions"] == sum(e["event_kind"] == 1 for e in events), "exception accounting")
             check(report["interrupts"] == sum(e["event_kind"] == 2 for e in events), "interrupt accounting")
             for key in ("irq_start", "irq_end"):
-                check(key in report and (report[key] is None or type(report[key]) is int), "缺少IRQ配置摘要")
+                check(key in report and (report[key] is None or type(report[key]) is int), "missing IRQ configuration summary")
             check((report["irq_start"] is None and report["irq_end"] is None) or
                   (type(report["irq_start"]) is int and type(report["irq_end"]) is int and
-                   0 < report["irq_start"] < report["irq_end"]), "IRQ配置摘要无效")
+                   0 < report["irq_start"] < report["irq_end"]), "invalid IRQ configuration summary")
             for key in ("uart_tx_bytes", "uart_decoded_bytes"):
                 check(type(report.get(key)) is list and
-                      all(type(byte) is int and 0 <= byte <= 255 for byte in report[key]), "缺少UART字节数组")
+                      all(type(byte) is int and 0 <= byte <= 255 for byte in report[key]), "missing UART byte array")
             for key in ("uart_frame_errors", "uart_aborted_frames", "uart_pending"):
-                check(type(report.get(key)) in (int, bool) and report[key] >= 0, "缺少UART状态摘要")
+                check(type(report.get(key)) in (int, bool) and report[key] >= 0, "missing UART status summary")
             check(report["resets"] <= 1 and all(t["epoch"] <= report["resets"] for t in timings),
                   "trace reset epochs exceed bench reset count")
             self.traces[name], self.timings[name], self.summaries[name] = events, timings, report
@@ -1212,41 +1213,41 @@ class Runner:
                 check_fault_reservation_probe(self.cfg, events, expected.requests, self.timings[name])
             result["counter_checks"] = expected.counter_checks
             result["platform_checks"] = expected.platform_checks
-            check(report["irq_start"] == irq_start and report["irq_end"] == irq_end, "bench改变了IRQ schedule")
+            check(report["irq_start"] == irq_start and report["irq_end"] == irq_end, "bench changed the IRQ schedule")
             checks = expected.platform_checks
-            check(checks["tx_bytes"] == list(uart_expected), "固件发送内容与固定UART期望不符")
+            check(checks["tx_bytes"] == list(uart_expected), "firmware transmission differs from the fixed UART expectation")
             check(report["uart_tx_bytes"] == report["uart_decoded_bytes"] == list(uart_expected),
-                  "UART独立引脚解码/成功写入序列与固件期望不符")
+                  "independent UART pin decoding/successful write sequence differs from firmware expectations")
             check(report["uart_frame_errors"] == report["uart_aborted_frames"] == report["uart_pending"] == 0,
-                  "UART帧错误、reset中止或固件结束时仍有未完成帧")
-            # 逐帧时序：引脚解码到的每个起始位下降沿必须恰好落在 oracle 预测的 TX 完成沿；
-            # 结合 C++ 监视器的逐拍电平检查，数据位/停止位边界精确到时钟。
+                  "UART frame error, reset abort, or incomplete frame at firmware completion")
+            # Each pin-decoded start-bit falling edge must exactly match the oracle-predicted TX completion edge;
+            # combined with the C++ monitor's per-cycle level checks, data/stop-bit boundaries are clock-exact.
             check(report["uart_frame_starts"] == [f["start"] for f in checks["reset_epoch_frames"] + checks["frames"]],
-                  "UART 帧起始沿与 oracle 预测不符")
+                  "UART frame start edges differ from oracle predictions")
             if checks["frames"]:
-                check(self.timings[name][-1]["cycle"] > checks["frames"][-1]["end"], "tohost早于完整UART帧")
+                check(self.timings[name][-1]["cycle"] > checks["frames"][-1]["end"], "tohost precedes full UART frame completion")
             if irq_causes is not None:
                 check([e["event_trap_cause"] for e in events if e["event_kind"] == 2] == list(irq_causes),
-                      "IRQ次数/优先级与固件固定期望不符")
+                      "IRQ count/priority differs from fixed firmware expectations")
             if require_busy:
-                check(checks["busy_reads"] > 0, "未实际观察UART busy STATUS")
+                check(checks["busy_reads"] > 0, "UART busy STATUS was not actually observed")
             if require_backpressure:
-                check(checks["backpressure"] > 0, "未实际覆盖UART busy期间的下一TX请求")
+                check(checks["backpressure"] > 0, "next TX request while UART was busy was not actually covered")
             if wait_address is not None:
                 waits = [(index, t) for index, (e, t) in enumerate(zip(events, self.timings[name]))
                          if e["event_mem_valid"] and e["event_mem_addr"] == wait_address and
                          t["fetch_accept_cycle"] < irq_start < t["mem_complete_cycle"]]
-                check(bool(waits), "外部IRQ没有实际落在指定访存指令等待窗口")
+                check(bool(waits), "external IRQ did not actually fall within the specified memory instruction wait window")
                 index, timing = waits[0]
                 if wait_address != self.cfg.uart_tx_addr:
-                    check(timing["mem_accept_cycle"] < irq_start, "RAM IRQ必须发生在已接受的pending请求期间")
+                    check(timing["mem_accept_cycle"] < irq_start, "RAM IRQ must occur during an accepted, pending request")
                 check(events[index + 1]["event_kind"] == 2 if not synchronous_first else
-                      events[index]["event_kind"] == 1, "pending访存/同步异常优先级不符")
+                      events[index]["event_kind"] == 1, "pending memory access/synchronous exception priority mismatch")
             if atomic_window is not None:
                 atomic_irq_window(events, self.timings[name], *atomic_window, irq_start)
             if synchronous_first:
                 kinds = [e["event_kind"] for e in events if e["event_kind"]]
-                check(kinds[:2] == [1, 2], "同步access fault必须先于等待期间到来的IRQ")
+                check(kinds[:2] == [1, 2], "synchronous access fault must precede the IRQ arriving during the wait")
             for key, value in expected.counts.items():
                 check(report[key] == value, f"summary {key}: {report[key]} != {value}")
             last = events[-1]
@@ -1297,10 +1298,10 @@ class Runner:
             point = report["reset_point"]
             reset_at = None
             if reset_at_cycle is None:
-                check(point is None and report["resets"] == 0, "未请求复位却出现复位点")
+                check(point is None and report["resets"] == 0, "reset point appeared without a reset request")
             else:
                 check(type(point) is dict and point["cycle"] == reset_at_cycle and report["resets"] == 1 and
-                      point["state"] in ROBUST_RESET_STATES, "复位点摘要缺失或无效")
+                      point["state"] in ROBUST_RESET_STATES, "missing or invalid reset point summary")
                 timing = {key: point[key] for key in BUS_TIMING_KEYS}
                 timing.update(cycle=point["cycle"], epoch=0, epoch_start_cycle=point["epoch_start_cycle"])
                 reset_at = {"events": point["events"], "accepted": point["accepted"],
@@ -1314,25 +1315,25 @@ class Runner:
             compare_events(events, expected.events)
             for key, value in expected.counts.items():
                 check(report[key] == value, f"summary {key}: {report[key]} != {value}")
-            # UART：成功写入跨纪元累计；复位只可能中止 epoch 0 的最后一帧。
-            # 解码器在采样沿 N 复位，帧在 end 沿才算完成，故 N <= end 即为中止。
+            # UART: accumulate successful writes across epochs; reset can abort only the last frame of epoch 0.
+            # The decoder resets at sampling edge N and completes a frame at end, so N <= end means an abort.
             checks = expected.platform_checks
             frames = checks["reset_epoch_frames"]
             aborted = int(reset_at_cycle is not None and bool(frames) and reset_at_cycle <= frames[-1]["end"])
             decoded = [f["byte"] for f in (frames[:-1] if aborted else frames)] + checks["tx_bytes"]
             starts = [f["start"] for f in (frames[:-1] if aborted else frames) + checks["frames"]]
-            check(checks["tx_bytes"] == list(uart_expected), "复位后固件 UART 输出与期望不符")
-            check(report["uart_tx_bytes"] == checks["all_tx_bytes"], "UART 成功写入序列与 oracle 不符")
-            check(report["uart_decoded_bytes"] == decoded, "UART 引脚解码序列与 oracle 不符")
-            check(report["uart_frame_starts"] == starts, "UART 帧起始沿与 oracle 预测不符")
+            check(checks["tx_bytes"] == list(uart_expected), "post-reset firmware UART output differs from expectations")
+            check(report["uart_tx_bytes"] == checks["all_tx_bytes"], "UART successful write sequence differs from oracle")
+            check(report["uart_decoded_bytes"] == decoded, "UART pin-decoded sequence differs from oracle")
+            check(report["uart_frame_starts"] == starts, "UART frame start edges differ from oracle predictions")
             check(report["uart_aborted_frames"] == aborted and report["uart_frame_errors"] == 0 and
-                  not report["uart_pending"], "UART 中止帧/帧错误/残留帧与 oracle 不符")
+                  not report["uart_pending"], "UART aborted/error/pending frames differ from oracle")
             result["uart_aborted"] = aborted
             result["irq_preempted"] = checks["irq_preempted_by_reset"]
             if same_as is not None:
                 check(events == self.traces.get(same_as) and
                       report["cycles"] == self.summaries.get(same_as, {}).get("cycles"),
-                      "随机初值/总线噪声改变了架构 trace 或周期数（漏复位或依赖了 don't-care 信号）")
+                      "random initialization/bus noise changed the architectural trace or cycle count (missing reset or dependence on don't-care signals)")
             result["status"] = "pass"
         except (AssertionError, KeyError, ValueError, TypeError) as error:
             result["error"] = str(error)
@@ -1389,7 +1390,7 @@ class Runner:
         if rand_cases < 4 * len(ROBUST_RAND_INIT_SEEDS):
             missing.append(f"rand_init: {rand_cases}/{4 * len(ROBUST_RAND_INIT_SEEDS)}")
         missing += [f"{tag}: {tags[tag]}/{count}" for tag, count in ROBUST_REQUIRED_TAGS.items() if tags[tag] < count]
-        return {"scope": "--reset-at-cycle 复位状态分类、--rand-init、--bus-noise、长复位、复位+中断与扩展随机程序，仅统计 oracle 逐字段通过的用例",
+        return {"scope": "--reset-at-cycle reset-state classification, --rand-init, --bus-noise, long resets, reset+interrupts and extended random programs; count only cases passing field-by-field oracle checks",
                 "reset_state_counts": states, "uart_aborted_frames": aborted, "irq_preempted_by_reset": preempted,
                 "rand_init_cases": rand_cases, "rand_init_seeds": list(ROBUST_RAND_INIT_SEEDS),
                 "tag_counts": tags, "required_tag_counts": ROBUST_REQUIRED_TAGS,
@@ -1451,7 +1452,7 @@ class Runner:
                         absent.add(address)
         observed = sorted(name for name, count in retired.items() if count)
         return {
-            "scope": "仅统计与独立oracle逐字段匹配且用例通过的真实trace；六Zicsr及MRET独立固定门槛",
+            "scope": "Count only actual traces matching the independent oracle field by field in passing cases; independent fixed gates for six Zicsr operations and MRET",
             "required_count": 7, "required": list(REQUIRED_CSR), "observed_count": len(observed),
             "observed": observed, "missing": sorted(set(REQUIRED_CSR) - set(observed)), "retired_counts": retired,
             "required_addresses": sorted(CSR_ADDRESSES), "observed_addresses": sorted(addresses),
@@ -1490,7 +1491,7 @@ class Runner:
                         self.cfg.uart_tx_addr, self.cfg.uart_status_addr):
             missing += [f"platform_{kind}_denied_{address:08x}" for kind in ("fetch", "lr", "sc", "amo")
                         if f"platform_{kind}_denied_{address:08x}" not in names]
-        return {"scope": "独立固定平台用例/三IRQ cause/真实MMIO读写/67个非法访问门槛，均须通过逐字段oracle",
+        return {"scope": "Independent fixed gates for platform cases, three IRQ causes, actual MMIO reads/writes and 67 illegal accesses; all must pass field-by-field oracle checks",
                 "required_cases": sorted(REQUIRED_PLATFORM_CASES), "observed_cases": sorted(tags - {None}),
                 "required_case_counts": required_counts, "observed_case_counts": observed_counts,
                 "required_irq_causes": list(REQUIRED_IRQ_CAUSES), "observed_irq_causes": sorted(causes),
@@ -1865,7 +1866,7 @@ def rv32i_faults(runner, cfg):
 
 
 BASELINE_RANDOM_REGISTERS = tuple(range(9))
-# 扩展随机寄存器池：除 fixture 保留的 x20(基址)、x22-x24(临时/分支探针)、x29-x31(expect/finish) 外全部可用。
+# Extended random register pool: all available except fixture-reserved x20 (base), x22-x24 (temporaries/branch probes), x29-x31 (expect/finish).
 EXTENDED_RANDOM_REGISTERS = tuple(r for r in range(32) if r not in (20, 22, 23, 24, 29, 30, 31))
 
 
@@ -2307,8 +2308,8 @@ def counter_reset_fixture(cfg):
 
 
 def csr_counters(runner, cfg):
-    # 零 stall 下连续 CSR 的 COMMIT 间隔为 6 周期；第二次低半写入
-    # 恰逢 pre-edge 低半 0xffffffff，必须取消整个 counter 的自动进位。
+    # Consecutive CSR COMMIT edges are 6 cycles apart with zero stalls; the second low-half write
+    # occurs with pre-edge low half 0xffffffff and must suppress the entire counter's automatic carry.
     code = Code(cfg.text)
     code.emit(csr_instruction("CSRRWI", 0, 0xB80, 7))
     code.li(1, 0xFFFFFFFA)
@@ -2599,12 +2600,12 @@ def platform_waits(runner, cfg):
         if getattr(runner, "fixture_only", False):
             continue
         if calibration not in runner.timings or runner.results[-1]["status"] != "pass":
-            runner.results.append({"name": "platform_" + tag, "status": "fail", "error": "等待窗口校准失败，未伪造cycle"})
+            runner.results.append({"name": "platform_" + tag, "status": "fail", "error": "wait-window calibration failed; no cycles fabricated"})
             continue
         pairs = zip(runner.traces[calibration], runner.timings[calibration])
         timing = next(t for e, t in pairs if e["event_mem_valid"] and e["event_mem_addr"] == cfg.data)
         start = timing["mem_accept_cycle"] + 1
-        check(start < timing["mem_complete_cycle"], "RAM长wait校准没有可用的IRQ窗口")
+        check(start < timing["mem_complete_cycle"], "RAM long-wait calibration has no usable IRQ window")
         runner.case("platform_" + tag, image, **options, irq_start=start, irq_end=90000,
                     irq_causes=(0x8000000B,), platform_tag=tag, wait_address=cfg.data, synchronous_first=fault)
     payload = b"IRQ\n"
@@ -2614,12 +2615,12 @@ def platform_waits(runner, cfg):
     if getattr(runner, "fixture_only", False):
         return
     if calibration not in runner.timings or runner.results[-1]["status"] != "pass":
-        runner.results.append({"name": "platform_uart_irq_wait", "status": "fail", "error": "UART等待窗口校准失败"})
+        runner.results.append({"name": "platform_uart_irq_wait", "status": "fail", "error": "UART wait-window calibration failed"})
         return
     writes = [t for e, t in zip(runner.traces[calibration], runner.timings[calibration])
               if e["event_mem_addr"] == cfg.uart_tx_addr and e["event_mem_wmask"]]
     start = writes[1]["fetch_accept_cycle"] + 1
-    check(start < writes[1]["mem_accept_cycle"], "UART校准未覆盖busy backpressure")
+    check(start < writes[1]["mem_accept_cycle"], "UART calibration did not cover busy backpressure")
     runner.case("platform_uart_irq_wait", image, uart_expected=payload, irq_start=start, irq_end=90000,
                 irq_causes=(0x8000000B,), platform_tag="uart_irq_wait", wait_address=cfg.uart_tx_addr,
                 require_backpressure=True)
@@ -2699,12 +2700,12 @@ def platform_edge_cases(runner, cfg):
             continue
         if runner.results[-1]["status"] != "pass":
             runner.results.append({"name": f"platform_timer_write_carry_{int(high)}", "status": "fail",
-                                   "error": "mtime完成edge校准失败"})
+                                   "error": "mtime completion-edge calibration failed"})
             continue
         cycles = {e["event_pc_before"]: t["mem_complete_cycle"]
                   for e, t in zip(runner.traces[calibration], runner.timings[calibration])}
         delta = cycles[second] - cycles[first]
-        check(1 < delta < MASK, "相邻mtime写完成edge间隔错误")
+        check(1 < delta < MASK, "incorrect interval between consecutive mtime write completion edges")
         image, _, _ = timer_carry_fixture(cfg, (MASK - delta + 1) & MASK, high)
         name = f"platform_timer_write_carry_{int(high)}"
         runner.case(name, image, platform_tag="timer_write_carry")
@@ -2712,7 +2713,7 @@ def platform_edge_cases(runner, cfg):
             observed = {e["event_pc_before"]: t["mem_complete_cycle"]
                         for e, t in zip(runner.traces[name], runner.timings[name])}
             if observed[second] - observed[first] != delta:
-                runner.results[-1].update(status="fail", error="改写数据后等待间隔改变，未实际命中preedge carry")
+                runner.results[-1].update(status="fail", error="wait interval changed after rewriting data; pre-edge carry was not actually exercised")
 
 
 def platform_suite(runner, cfg):
@@ -3302,8 +3303,8 @@ def atomic_suite(runner, cfg):
 
 def reset_store_fixture(cfg):
     code = Code(cfg.text)
-    code.emit(addi(20, 20, 0))  # reset后先观察清零，再重新初始化。
-    code.emit(addi(20, 0, 99))  # 后续请求被取消时保持非零，验证reset清除GPR。
+    code.emit(addi(20, 20, 0))  # Observe zero after reset before reinitializing.
+    code.emit(addi(20, 0, 99))  # Stay nonzero when a later request is cancelled to verify reset clears GPRs.
     code.li(1, cfg.data)
     code.emit(lw(6, 1, 4))
     code.emit(lw(2, 1))
@@ -3320,20 +3321,20 @@ def reset_store_fixture(cfg):
 ROBUST_RESET_STATES = ("boundary", "decode_execute", "ram_request_wait", "ram_outstanding",
                        "mmio_request_wait", "mmio_outstanding", "response_to_event", "amo_between_phases")
 ROBUST_RAND_INIT_SEEDS = (1, 0x5EED, 0x7FFFFFFF)
-# 扩展随机程序默认种子（始终运行）；--random-seed 追加的种子只增加用例，不改变门槛。
+# Default extended-random seeds always run; --random-seed additions add cases without changing coverage gates.
 ROBUST_DEFAULT_RANDOM_SEEDS = (0x1234, 0xBEEF)
 ROBUST_REQUIRED_TAGS = {"random_ext": 6, "noise": 9, "long_reset": 3, "irq_reset": 10}
 
 
 def robust_reset_cycles(cfg, events, timings, uart=False, first=3):
-    """从无复位基线的真实 bench 时序挑选复位沿，覆盖总线/流水各状态；只是激励选择，不是期望值。
-    轮询循环中同一 PC 只取前两次出现，使用例数不随 UART 分频增长。"""
+    """Select reset edges from actual no-reset baseline timing to cover bus/pipeline states; stimuli, not expectations.
+    Take only the first two occurrences of each PC in polling loops so case counts do not grow with the UART divider."""
     final = timings[-1]["cycle"]
     picks = set()
     occurrences = {}
     for e, t in zip(events[:-1], timings[:-1]):
         if e["event_kind"] == 2:
-            # 中断入口：BOUNDARY 判定沿与 TRAP 沿上复位，中断应被复位取代。
+            # Interrupt entry: reset on the BOUNDARY decision edge or TRAP edge must replace the interrupt.
             picks.update((t["cycle"] - 1, t["cycle"]))
         occurrences[e["event_pc_before"]] = occurrences.get(e["event_pc_before"], 0) + 1
         if occurrences[e["event_pc_before"]] > 2:
@@ -3344,7 +3345,7 @@ def robust_reset_cycles(cfg, events, timings, uart=False, first=3):
                 picks.add(t[key] + delta)
         picks.update((t["cycle"] - 1, t["cycle"] + 1))
     if uart:
-        # UART 帧中途复位：每个成功 TXDATA 写完成边沿之后若干位时间。
+        # Reset mid-UART-frame: several bit periods after each successful TXDATA write completion edge.
         for e, t in zip(events, timings):
             if e["event_mem_addr"] == cfg.uart_tx_addr and e["event_mem_wmask"]:
                 picks.add(t["mem_complete_cycle"] + 5 * cfg.uart_div)
@@ -3367,8 +3368,8 @@ def irq_level_fixture(cfg, tag):
 
 
 def robust_suite(runner, cfg):
-    """任意时刻复位、随机初值、总线噪声、长复位、复位+中断与扩展随机程序；
-    名称前缀 robust_ 不属于 967 用例基线清单。"""
+    """Arbitrary-time resets, random initialization, bus noise, long resets, reset+interrupts and extended random programs.
+    The robust_ name prefix is outside the 967-case baseline inventory."""
     amo_image, _ = atomic_reset_fixture(cfg, True)
     boot = boot_fixture(cfg)
     irq_image = irq_level_fixture(cfg, "irq_priority")
@@ -3384,7 +3385,7 @@ def robust_suite(runner, cfg):
             continue
         cycles = robust_reset_cycles(cfg, runner.traces[base], runner.timings[base], uart)
         if tag == "irq_reset":
-            # 保留中断入口附近（±3 拍）全部复位沿，其余均匀抽样，控制用例数。
+            # Keep all reset edges within ±3 cycles of interrupt entry; sample the rest uniformly to limit case counts.
             irq_edges = [t["cycle"] for e, t in zip(runner.traces[base], runner.timings[base]) if e["event_kind"] == 2]
             near = [c for c in cycles if any(abs(c - edge) <= 3 for edge in irq_edges)]
             far = [c for c in cycles if c not in near]
@@ -3403,7 +3404,7 @@ def robust_suite(runner, cfg):
                            rand_init=rand_seed, same_as="robust_boot_baseline")
     runner.robust_case("robust_boot_noise", boot, 42, 31, 31, bus_noise=True,
                        same_as="robust_boot_baseline", tag="noise")
-    # 复位保持超过两拍：初始复位 7 拍；运行中复位 5 拍并落在不同总线状态。
+    # Hold reset longer than two cycles: initial reset for 7 cycles; runtime resets for 5 cycles in different bus states.
     runner.robust_case("robust_boot_long_reset", boot, 42, 31, 31, reset_cycles=7, tag="long_reset")
     base = "robust_store_long_reset_baseline"
     store = reset_store_fixture(cfg)
@@ -3413,7 +3414,7 @@ def robust_suite(runner, cfg):
         for cycle in cycles[::max(1, len(cycles) // 8)]:
             runner.robust_case(f"robust_store_long_reset_{cycle}", store, 48, 11, 23, reset_cycles=5,
                                reset_at_cycle=cycle, tag="long_reset")
-    # 扩展随机程序：x0-x31 中除 fixture 保留寄存器外全部参与；含总线噪声复跑。
+    # Extended random programs use all x0-x31 except fixture-reserved registers; include bus-noise reruns.
     for seed in ROBUST_DEFAULT_RANDOM_SEEDS + runner.random_seeds:
         for batch in range(2):
             image = random_fixture(cfg, seed, batch, EXTENDED_RANDOM_REGISTERS)
@@ -3425,7 +3426,7 @@ def robust_suite(runner, cfg):
 
 
 def reset_model_selftest(cfg):
-    """oracle 自检：对所有可达的 (事件, 接受, 完成) 复位点都能重新启动并通过，且取消计数正确。"""
+    """Oracle self-test: restart and pass at every reachable (events, accepted, completed) reset point with exact cancellation counts."""
     image = reset_store_fixture(cfg)
     ordinary = reference(cfg, image)
     total_events, total_requests = len(ordinary.events), len(ordinary.requests)
@@ -3437,15 +3438,15 @@ def reset_model_selftest(cfg):
                     continue
                 point = {"events": events, "accepted": accepted, "completed": completed, "timing": None}
                 expected = reference(cfg, image, reset_at=point)
-                check(expected.outcome == "pass", "复位点重启后 fixture 未通过")
+                check(expected.outcome == "pass", "fixture failed after restarting at the reset point")
                 if expected.counts["resets"]:
                     reachable += 1
                     cancelled += expected.counts["cancelled_requests"]
                     check(expected.counts["cancelled_requests"] == int(accepted == completed + 1),
-                          "复位点取消计数错误")
-                    check(any(e["epoch"] == 1 for e in expected.events), "复位后没有新纪元事件")
+                          "incorrect reset-point cancellation count")
+                    check(any(e["epoch"] == 1 for e in expected.events), "no new-epoch events after reset")
     check(reachable >= total_events + total_requests and cancelled == total_requests,
-          f"可达复位点过少：{reachable}，取消 {cancelled}/{total_requests}")
+          f"too few reachable reset points: {reachable}, cancelled {cancelled}/{total_requests}")
     return reachable
 
 
@@ -3640,21 +3641,21 @@ class FixtureAudit:
 
     def case(self, name, image, seed=1, req=0, rsp=0, fault=None, fault_addr=None, reset_after=None,
              expected_outcome="pass", trap=None, same_as=None, **options):
-        check(name not in self.images, "重复fixture名称 " + name)
+        check(name not in self.images, "duplicate fixture name " + name)
         self.images[name] = hashlib.sha256(image.elf).hexdigest()
-        check(image.elf[:7] == b"\x7fELF\x01\x01\x01" and len(image.ram) == self.cfg.ram_bytes, "fixture格式错误")
+        check(image.elf[:7] == b"\x7fELF\x01\x01\x01" and len(image.ram) == self.cfg.ram_bytes, "invalid fixture format")
         if same_as is not None:
-            check(self.images[same_as] == self.images[name], "跨stall fixture不相同")
+            check(self.images[same_as] == self.images[name], "fixtures differ across stall settings")
         result = {"name": name, "status": "pass", "platform_tag": options.get("platform_tag")}
         self.results.append(result)
         try:
             expected = reference(self.cfg, image, fault, fault_addr, reset_after,
                                  irq_start=options.get("irq_start"), irq_end=options.get("irq_end"))
-            check(expected.outcome == expected_outcome, name + ": 静态fixture结果错误")
+            check(expected.outcome == expected_outcome, name + ": incorrect static fixture outcome")
             if trap is not None:
                 traps = [(e["event_pc_before"], e["event_trap_cause"], e["event_trap_tval"])
                          for e in expected.events if e["event_kind"] == 1]
-                check(traps == [trap], name + ": 静态fixture异常错误")
+                check(traps == [trap], name + ": incorrect static fixture exception")
             if name in REQUIRED_FAULT_RESERVATION_CASES:
                 check_fault_reservation_probe(self.cfg, expected.events, expected.requests)
             self.traces[name] = expected.events
@@ -3663,12 +3664,12 @@ class FixtureAudit:
             self.deferred.append({"name": name, "reason": str(error)})
 
     def reject(self, name, data):
-        check(type(data) is bytes and len(data) > 0, "非法ELF fixture为空")
+        check(type(data) is bytes and len(data) > 0, "invalid-ELF fixture is empty")
         self.results.append({"name": "elf_" + name, "status": "pass"})
 
     def watchdog(self, image):
         expected = reference(self.cfg, image, event_limit=10, prefix=True)
-        check(expected.outcome == "timeout", "watchdog fixture意外退出")
+        check(expected.outcome == "timeout", "watchdog fixture exited unexpectedly")
         self.results.append({"name": "watchdog", "status": "pass"})
 
     def invalid_cli(self, image):
@@ -3678,37 +3679,37 @@ class FixtureAudit:
 
 def model_selftest(cfg):
     model = PlatformModel(cfg, irq_start=30, irq_end=40)
-    check(model.pretime(3) == 0 and model.pretime(12) == 9, "mtime reset/clock公式错误")
+    check(model.pretime(3) == 0 and model.pretime(12) == 9, "incorrect mtime reset/clock formula")
     check(model.pending(29) == 0 and model.pending(30) == 0x800 and model.pending(40) == 0,
-          "外部level区间边界错误")
+          "incorrect external level interval boundaries")
     model.msip, model.compare = 1, 0
-    check(model.pending(31) == 0x888, "三个live source组合错误")
+    check(model.pending(31) == 0x888, "incorrect combination of three live sources")
     model.time = (7 << 32) | 0xFFFFFFFE
     unit_edges = {"mem_accept_cycle": 3, "mem_complete_cycle": 4, "cycle": 5, "fetch_accept_cycle": 0}
     model.transfer("store", cfg.mtime_addr, 4, 3, unit_edges)
     check(model.time == (7 << 32) | 3 and model.pretime(5) == (7 << 32) | 3,
-          "低half写未覆盖本edge进位/保持另一prehalf")
+          "low-half write failed to override this edge's carry/preserve the other pre-edge half")
     model.clock, model.time = 2, (7 << 32) | 0xFFFFFFFE
     model.transfer("store", cfg.mtime_addr + 4, 4, 9, unit_edges)
     check(model.time == (9 << 32) | MASK and model.pretime(6) == 10 << 32,
-          "高half写优先级/64位rollover错误")
+          "incorrect high-half write priority/64-bit rollover")
     model = PlatformModel(cfg)
     model.transfer("store", cfg.uart_tx_addr, 1, 0x123456A5, unit_edges)
     end = 4 + 10 * cfg.uart_div
     for edge, expected in ((end, 0), (end + 1, 1)):
         edges = {"mem_accept_cycle": edge, "mem_complete_cycle": edge + 1, "cycle": edge + 2}
-        check(model.transfer("load", cfg.uart_status_addr, 4, 0, edges) == expected, "UART ready preedge错误")
-    check(model.tx_bytes == [0xA5] and model.frames[0]["stop"] == 4 + 9 * cfg.uart_div, "UART帧edge错误")
+        check(model.transfer("load", cfg.uart_status_addr, 4, 0, edges) == expected, "incorrect UART ready pre-edge state")
+    check(model.tx_bytes == [0xA5] and model.frames[0]["stop"] == 4 + 9 * cfg.uart_div, "incorrect UART frame edges")
     for kind, address, width in (("load", cfg.uart_tx_addr, 4), ("store", cfg.uart_status_addr, 4),
                                  ("store", cfg.uart_tx_addr, 2), ("fetch", cfg.msip_addr, 4),
                                  ("store", cfg.msip_addr, 1), ("load", cfg.mtime_addr + 8, 4)):
-        check(not model.permits(kind, address, width), "PMA非法访问未拒绝")
+        check(not model.permits(kind, address, width), "illegal PMA access was not rejected")
     try:
         model.transfer("load", cfg.mtime_addr, 4, 0, None)
     except TimingRequired:
         pass
     else:
-        raise AssertionError("无bench timing错误放行live MMIO")
+        raise AssertionError("live MMIO incorrectly allowed without bench timing")
 
 
 def atomic_model_selftest(cfg):
@@ -3797,15 +3798,15 @@ def fixture_selftest(cfg):
         for batch in range(2):
             image = random_fixture(cfg, seed, batch, EXTENDED_RANDOM_REGISTERS)
             check(image.elf == random_fixture(cfg, seed, batch, EXTENDED_RANDOM_REGISTERS).elf,
-                  "扩展随机 fixture 不可复现")
-            check(reference(cfg, image).outcome == "pass", "扩展随机 fixture 静态 oracle 未通过")
-        check(reference(cfg, atomic_random_fixture(cfg, seed)).outcome == "pass", "原子随机 fixture 未通过")
+                  "extended random fixture is not reproducible")
+            check(reference(cfg, image).outcome == "pass", "extended random fixture failed the static oracle")
+        check(reference(cfg, atomic_random_fixture(cfg, seed)).outcome == "pass", "atomic random fixture failed")
     audit = FixtureAudit(cfg)
     run_suite(audit, cfg)
     inventory = baseline_inventory(audit.results)
-    check(inventory["status"] == "pass", "基线967用例及3个原覆盖gate必须完整保留")
+    check(inventory["status"] == "pass", "all 967 baseline cases and three original coverage gates must be preserved")
     check(REQUIRED_PLATFORM_CASES - {"irq_ram_wait", "irq_sync_fault", "uart_irq_wait", "timer_write_carry"} <=
-          {item.get("platform_tag") for item in audit.results}, "平台fixture固定清单缩水")
+          {item.get("platform_tag") for item in audit.results}, "fixed platform fixture inventory shrank")
     deferred_windows = {"atomic_irq_between", "atomic_irq_read_wait", "atomic_irq_gap", "atomic_irq_write_wait",
                         "atomic_irq_sync_read", "atomic_irq_sync_write"}
     check(REQUIRED_ATOMIC_CASES - deferred_windows <= {item["name"] for item in audit.results},
@@ -3832,10 +3833,10 @@ def main():
     parser = argparse.ArgumentParser(description="KV32 phase 5 RV32IA regression: preserves the 967-name baseline and prior coverage gates; independent atomic/CSR/platform oracle, no build or ISA-compliance claim")
     parser.add_argument("--sim", type=Path)
     parser.add_argument("--build-dir", type=Path)
-    parser.add_argument("--self-test", action="store_true", help="仅内存fixture及oracle自检，不运行RTL或写文件")
+    parser.add_argument("--self-test", action="store_true", help="in-memory fixture and oracle self-tests only; no RTL execution or file writes")
     parser.add_argument("--timeout", type=float, default=30.0, help="external process timeout in seconds per case")
     parser.add_argument("--random-seed", type=lambda text: int(text, 0), action="append", default=[],
-                        help="追加扩展随机程序种子（可重复；十进制或 0x 十六进制），用例名含种子以便复现")
+                        help="append an extended-random program seed (repeatable; decimal or 0x hex); case names include the seed for reproducibility")
     args = parser.parse_args()
     if any(not 0 <= seed < 1 << 32 for seed in args.random_seed):
         parser.error("--random-seed must be in 0..0xFFFFFFFF")
@@ -3847,7 +3848,7 @@ def main():
         print(json.dumps(fixture_selftest(cfg), ensure_ascii=False, sort_keys=True))
         return 0
     if args.sim is None or args.build_dir is None:
-        parser.error("实际回归需要--sim和源码树之外的--build-dir")
+        parser.error("RTL regression requires --sim and a --build-dir outside the source tree")
     sim = args.sim.expanduser().resolve()
     build_dir = args.build_dir.expanduser().resolve()
     if not sim.is_file() or not os.access(sim, os.X_OK):
@@ -3856,10 +3857,10 @@ def main():
         parser.error("--build-dir must be outside the source tree")
     if not (0 < args.timeout < float("inf")):
         parser.error("--timeout must be finite and positive")
-    # 使用 configure.py 写入构建目录的配置，保证 oracle 与被测仿真器编译进的常量一致。
+    # Use configure.py's build-directory configuration so oracle constants match those compiled into the tested simulator.
     generated_config = build_dir / "generated" / "platform.json"
     if not generated_config.is_file():
-        parser.error(f"{generated_config} 不存在；请先用 configure.py 配置该 BUILD_DIR")
+        parser.error(f"{generated_config} does not exist; configure this BUILD_DIR with configure.py first")
     try:
         cfg = Config.load(generated_config)
     except platform_config.ConfigError as error:
@@ -3917,19 +3918,19 @@ def main():
         "python": sys.version, "host": platform.platform(), "run_directory": str(runner.run_dir),
         "coverage": coverage, "csr_coverage": csr_coverage, "platform_coverage": platform_coverage,
         "platform_timing_checks": {
-            "mtime": "reset post=0；最后写入post anchor加edge差减1得到pre；软件写只在MON完成edge覆盖整counter递增",
-            "reads": "MMIO数据仅从请求接受edge的独立pre状态预测；mip在CSR COMMIT pre采样；绝不输入DUT读值/cause",
-            "interrupts": "前event+1/reset末edge+1独立判断MEI>MSI>MTI；应报IRQ的event必须boundary+1且无fetch/data时序",
-            "uart": "成功TX completion C开始；C+DIV data0、C+9DIV stop、C+10DIV清busy；接受/STATUS须E>busy_end",
-            "waveform": "要求bench独立引脚解码decoded==tx==固定期望，帧错误/中止/pending为0；本runner不读取VCD",
+            "mtime": "reset post-edge=0; last-write post-edge anchor plus edge difference minus 1 gives pre-edge state; software writes override whole-counter increment only at the MON completion edge",
+            "reads": "Predict MMIO data only from independent pre-edge state at request acceptance; sample mip at CSR COMMIT pre-edge; never input DUT read values/cause",
+            "interrupts": "Independently determine MEI>MSI>MTI at previous event+1/final reset edge+1; required IRQ event must occur at boundary+1 with no fetch/data timing",
+            "uart": "Start at successful TX completion C; data0 at C+DIV, stop at C+9DIV, clear busy at C+10DIV; acceptance/STATUS require E>busy_end",
+            "waveform": "Require independent bench pin decoding decoded==tx==fixed expectation, with zero frame errors/aborts/pending frames; this runner does not read VCD",
         },
         "counter_timing_checks": {
             "metadata_required": sorted(TIMING_KEYS), "initial_epoch_start_cycle": 2,
-            "model": "reset后64位counter为0；以前事件post值加cycle差减1得到COMMIT/TRAP的pre值；不输入RTL CSR返回值",
-            "edge_rules": "旧CY/IR决定本edge自动递增；任一half显式写覆盖整个counter本edge递增，另一half保持pre值；异常不retire",
-            "read_rules": "CSR read/RMW读取COMMIT preedge；所有架构字段精确比较；无时间的live mcycle读取直接报错",
-            "epoch_rules": "同epoch的start固定，跨epoch递增且晚于前事件，epoch必须吻合reference reset；order在reset后归零",
-            "stall_rules": "时间元数据单独保存；冻结counter跨stall比较架构trace；自由运行按各自bench时间独立精确校验",
+            "model": "64-bit counters reset to 0; previous event post-edge value plus cycle difference minus 1 gives COMMIT/TRAP pre-edge value; no RTL CSR return values are inputs",
+            "edge_rules": "Old CY/IR determine this edge's automatic increment; explicit writes to either half override the whole counter's increment at this edge and preserve the other half's pre-edge value; exceptions do not retire",
+            "read_rules": "CSR read/RMW reads COMMIT pre-edge state; compare all architectural fields exactly; live mcycle reads without timing fail immediately",
+            "epoch_rules": "start is fixed within an epoch, increases across epochs and follows the previous event; epoch must match reference reset; order resets to 0",
+            "stall_rules": "Store timing metadata separately; compare architectural traces across stalls with frozen counters; independently validate free-running counters exactly using each bench's timing",
             "validated_counts": csr_coverage["counter_checks"],
         },
         "random_seeds": list(RANDOM_SEEDS), "random_batches_per_seed": 2,
@@ -3939,16 +3940,16 @@ def main():
                            "random_scratch_bytes": 64},
         "limitations": ["Phase 5 expects misa=0x40000101 (RV32 I+A), six Zicsr operations, MRET and WFI-as-NOP; M/C/Zacas/Zabha remain excluded",
                         "Independent Python oracle, not Sail/ACT4 integration or ISA compliance; no concurrent masters or external reservation invalidation",
-                        "UART完整帧引脚采样和位周期错误由C++独立monitor报告；Python核对decoded/tx/固定期望及ready/backpressure时序",
-                        "保留RAM/CSR reset取消回归；robust_ 用例按真实基线时序在任意上升沿复位（含请求等待、RAM/MMIO未完成、响应到提交之间、AMO两阶段之间、UART帧中途），并以随机初值复跑",
-                        "覆盖率基于真实validated traces，不宣称穷尽操作数、路径或架构合规性",
-                        "bench必须提供cycle/epoch/epoch_start_cycle；模型不观测RTL内部counter，不忽略动态CSR字段",
-                        "运行时构建与RTL回归由外部main负责；本runner不构建，工具版本及assertion-enabled构建须外部提供",
-                        "fetch fault事件严格要求mem_*描述符全零（无已译码访存操作）"],
+                        "Independent C++ monitor reports full UART frame pin samples and bit-period errors; Python checks decoded/tx/fixed expectations and ready/backpressure timing",
+                        "Preserve RAM/CSR reset-cancellation regressions; robust_ cases reset at arbitrary rising edges from actual baseline timing (request waits, outstanding RAM/MMIO, response-to-commit gaps, between AMO phases, mid-UART-frame) and rerun with random initialization",
+                        "Coverage is based on actual validated traces; no claim of exhaustive operand/path coverage or architectural compliance",
+                        "Bench must provide cycle/epoch/epoch_start_cycle; the model neither observes internal RTL counters nor ignores dynamic CSR fields",
+                        "External main handles runtime builds and RTL regression; this runner never builds, and tool versions and assertion-enabled builds must be provided externally",
+                        "Fetch-fault events strictly require all-zero mem_* descriptors (no decoded memory operation)"],
         "cases": runner.results, "passed": len(runner.results) - failed, "failed": failed, "exit_status": status,
     }
     text = json.dumps(results, indent=2, sort_keys=True) + "\n"
-    # 报告仅写入独占的新运行目录，不跟随或覆盖BUILD_DIR中已有的固定文件。
+    # Write reports only in a new exclusive run directory; do not follow or overwrite existing fixed files in BUILD_DIR.
     report_path = runner.run_dir / "results.json"
     with report_path.open("x") as report:
         report.write(text)

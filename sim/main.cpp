@@ -333,7 +333,8 @@ public:
         }
         if (active_) {
             const uint64_t age = cycle - start_cycle_;
-            // 逐拍检查：每个位周期第一拍确定电平，其余各拍必须保持，保证位边界精确到时钟。
+            // Check every cycle: sample the level on each bit period's first cycle and
+            // require it to remain stable for the rest, ensuring clock-accurate bit boundaries.
             if (age < 10 * bit_cycles) {
                 if (age % bit_cycles == 0) level_ = tx;
                 else check(tx == level_);
@@ -459,7 +460,7 @@ class Simulator {
     std::FILE* trace_;
     std::vector<uint8_t> ram_;
     Random random_;
-    Random noise_;  // 独立随机源：噪声不改变 stall 序列，保证与无噪声运行逐拍可比
+    Random noise_;  // Separate random source: noise leaves the stall sequence unchanged for cycle-by-cycle comparison with noise-free runs.
     UartDecoder uart_;
     Vkv32_sim_top top_;
     std::optional<Request> ram_held_, mon_held_;
@@ -896,7 +897,7 @@ class Simulator {
             require(!top_.req_valid && !top_.mon_req_valid && !top_.mon_rsp_valid && !top_.event_valid,
                     "request/response/event asserted during reset");
         }
-        // 仿真时钟元数据，供软件模型独立推导计数器；不读取 RTL 计数器。
+        // Simulation clock metadata lets the software model derive counters independently, without reading RTL counters.
         epoch_start_cycle_ = c_.cycles;
         return true;
     }
@@ -926,8 +927,8 @@ public:
             const uint64_t edge = c_.cycles + 1;
             top_.irq_meip = o_.irq_ctrl ? irq_level_ :
                 (o_.irq_start && *o_.irq_start <= edge && edge < *o_.irq_end);
-            // --bus-noise：无 RAM 请求时 ready 随机（必须被忽略），无响应时 rdata/error 随机
-            // （rsp_valid=0 时属于 don't-care）。有效响应仍遵守 §4.3 的字节通道约定。
+            // --bus-noise randomizes ready with no RAM request (must be ignored), and rdata/error
+            // with no response (don't-care when rsp_valid=0). Valid responses still follow §4.3 byte-lane conventions.
             top_.req_ready = o_.bus_noise && noise_.delay(1);
             top_.rsp_valid = pending_RAM_ && pending_RAM_->delay == 0;
             top_.rsp_rdata = top_.rsp_valid ? pending_RAM_->data :
@@ -1111,20 +1112,20 @@ int main(int argc, char** argv) {
                       "TEST_TOHOST is the generated fixed RAM address, not an ELF symbol: 1=PASS, "
                       "other nonzero=FAIL, checked after the successful store retires.\n"
                       "ELF inputs are limited to 16 MiB. Output files must not already exist.\n"
-                      "--fault 仅向 RAM 注入错误；--fault-addr 可为任意地址过滤器，非 RAM 地址不会命中；省略地址影响全部同类 RAM 请求。\n"
-                      "--reset-after-request 按 MON 全总线接受总数计数，在第 N 个请求响应前复位一次；"
-                      "取消 RAM/MMIO 请求，保留 RAM，清平台硬件与未完成解码帧。\n"
-                      "--reset-at-cycle N 在全局上升沿 N 起复位一次（与 --reset-after-request 互斥），"
-                      "summary.reset_point 记录复位时的事件/请求计数与总线状态。\n"
-                      "--rand-init SEED 以随机初值构造模型（等价 +verilator+rand+reset+2），"
-                      "用于发现漏复位的寄存器；+verilator+ 运行时参数原样透传。\n"
-                      "--reset-cycles N（2..1000，默认 2）设置初始及运行中复位保持的上升沿数。\n"
-                      "--bus-noise 1 在无 RAM 请求时随机驱动 ready、无响应时随机驱动 rdata/error，"
-                      "不改变 stall 序列，架构 trace 与周期数应与无噪声运行一致。\n"
-                      "--tohost ADDR 覆盖 TEST_TOHOST（须为 RAM 内对齐字）；--irq-ctrl ADDR 指定一个 RAM 字，"
-                      "成功写入后其 bit0 自下一拍起驱动 irq_meip（复位清零，与 --irq-start 互斥），供 ACT 宏触发外部中断。\n"
-                      "--irq-start/--irq-end 必须配套且 0<start<end；按全局上升沿 E 在 [start,end) 驱动 MEIP，"
-                      "复位沿强制为 0，陷阱不隐式清除电平。\n";
+                      "--fault injects errors into RAM only; --fault-addr accepts any address filter, but non-RAM addresses never match; omitting it affects all RAM requests of the selected kind.\n"
+                      "--reset-after-request counts all bus requests accepted by MON and resets once before the Nth request's response; "
+                      "it cancels RAM/MMIO requests, preserves RAM, and clears platform hardware and in-progress frame decoding.\n"
+                      "--reset-at-cycle N resets once starting at global rising edge N (mutually exclusive with --reset-after-request); "
+                      "summary.reset_point records event/request counts and bus state at reset.\n"
+                      "--rand-init SEED constructs the model with random initial values (equivalent to +verilator+rand+reset+2) "
+                      "to detect registers missing reset; +verilator+ runtime arguments pass through unchanged.\n"
+                      "--reset-cycles N (2..1000, default 2) sets the number of rising edges for which initial and runtime resets are held.\n"
+                      "--bus-noise 1 randomly drives ready when no RAM request is present and rdata/error when no response is present, "
+                      "without changing the stall sequence; architectural trace and cycle counts should match a noise-free run.\n"
+                      "--tohost ADDR overrides TEST_TOHOST (must be an aligned RAM word); --irq-ctrl ADDR selects a RAM word "
+                      "whose bit0 drives irq_meip from the cycle after a successful write (cleared by reset, mutually exclusive with --irq-start), allowing ACT macros to trigger external interrupts.\n"
+                      "--irq-start/--irq-end must be paired with 0<start<end; MEIP is driven on global rising edges E in [start,end), "
+                      "forced to 0 on reset edges, and not implicitly cleared by traps.\n";
         return 0;
     }
     Options options;
@@ -1142,7 +1143,7 @@ int main(int argc, char** argv) {
         Verilated::commandArgs(argc, argv);
         Verilated::assertOn(true);
         if (options.rand_init) {
-            // 未复位寄存器在构造时取随机初值；依赖 --x-initial unique（Verilator 默认）。
+            // Registers not reset receive random initial values at construction; requires --x-initial unique (Verilator's default).
             Verilated::randReset(2);
             Verilated::randSeed(int(*options.rand_init));
         }

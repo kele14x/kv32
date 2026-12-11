@@ -1,14 +1,14 @@
 # RV32IA execution milestone; build products stay out of git.
 PYTHON ?= python3
 VERILATOR ?= verilator
-# 尊重环境变量或命令行指定的 CXX；只替换 make 内置的默认值。
+# Honor CXX from the environment or command line; replace only make's built-in default.
 ifeq ($(origin CXX),default)
 CXX := clang++
 endif
 ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 PLATFORM_CONFIG ?= $(ROOT)/config/platform.json
-# 默认构建目录按源码路径和配置内容取哈希：同一配置的多次 make 复用同一目录，
-# 修改配置后自动换新目录；解析 Makefile 本身不创建任何目录。
+# Hash the source path and configuration contents for the default build directory:
+# repeated make runs reuse it until the configuration changes. Parsing this Makefile creates no directories.
 ifndef BUILD_DIR
 BUILD_DIR := $(shell $(PYTHON) -c "import hashlib,os,sys,tempfile; h=hashlib.sha256(); h.update(sys.argv[1].encode()); h.update(open(sys.argv[2],'rb').read()); print(os.path.join(tempfile.gettempdir(), 'kv32-build-' + h.hexdigest()[:12]))" "$(ROOT)" "$(PLATFORM_CONFIG)")
 endif
@@ -17,8 +17,8 @@ GEN_DIR := $(BUILD_DIR)/generated
 OBJ_DIR := $(BUILD_DIR)/obj
 RTL := $(ROOT)/rtl/kv32_pkg.sv $(ROOT)/rtl/kv32_csr.sv $(ROOT)/rtl/kv32_core.sv $(ROOT)/rtl/kv32_pma.sv $(ROOT)/rtl/kv32_mmio.sv $(ROOT)/rtl/kv32_platform.sv $(ROOT)/sim/kv32_sim_top.sv
 VFLAGS := --assert -Wall --top-module kv32_sim_top -I$(GEN_DIR)
-# Verilator 生成代码与运行时头文件的告警不可控，只对手写的 main.cpp 做 -Werror 严格检查；
-# 运行时头文件以 -isystem 引入，避免其告警混入。
+# Warnings in Verilator-generated code and runtime headers are outside our control;
+# apply strict -Werror checks only to handwritten main.cpp, using -isystem to exclude runtime header warnings.
 VERILATOR_ROOT_DIR := $(shell $(VERILATOR) --getenv VERILATOR_ROOT)
 MAIN_CHECK_FLAGS := -std=c++17 -fsyntax-only -Wall -Wextra -Werror -I$(GEN_DIR) -I$(OBJ_DIR) -isystem $(VERILATOR_ROOT_DIR)/include -isystem $(VERILATOR_ROOT_DIR)/include/vltstd
 

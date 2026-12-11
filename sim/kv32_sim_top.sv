@@ -1,4 +1,4 @@
-// 仿真平面接口：RAM 由 C++ 驱动，MMIO 与 UART 在 RTL 内执行。
+// Flat simulation interface: C++ drives RAM; MMIO and UART run in RTL.
 module kv32_sim_top (
   input logic clk, rst, irq_meip,
   output logic uart_tx,

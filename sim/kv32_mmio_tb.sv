@@ -60,7 +60,7 @@ module kv32_mmio_tb;
         MTIME_ADDR: result.rdata = model_time[31:0];
         MTIME_ADDR + 32'd4: result.rdata = model_time[63:32];
         UART_STATUS_ADDR: result.rdata = {31'b0, !model_uart_busy};
-        default: $fatal(1, "参考模型遇到未定义的成功读取");
+        default: $fatal(1, "Reference model encountered an undefined successful read");
       endcase
     end
     return result;
@@ -71,11 +71,11 @@ module kv32_mmio_tb;
     expected_ready = !rst && !model_pending
                   && !(model_uart_busy && access_ok(req) && (req.addr == UART_TX_ADDR));
     if (req_ready !== expected_ready)
-      $fatal(1, "周期 %0d: req_ready 错误，地址 %08x", cycles, req.addr);
+      $fatal(1, "Cycle %0d: incorrect req_ready at address %08x", cycles, req.addr);
     if (rsp_valid !== (!rst && model_pending))
-      $fatal(1, "周期 %0d: 响应丢失、过早或重复", cycles);
+      $fatal(1, "Cycle %0d: missing, premature or duplicate response", cycles);
     if (!rst && model_pending && (rsp !== model_rsp))
-      $fatal(1, "周期 %0d: 响应快照/背压稳定性错误，实际 %09x，预期 %09x",
+      $fatal(1, "Cycle %0d: response snapshot/backpressure stability error, got %09x, expected %09x",
              cycles, rsp, model_rsp);
   endtask
 
@@ -88,7 +88,7 @@ module kv32_mmio_tb;
     accept_request = req_valid && req_ready;
     consume_response = rsp_valid && rsp_ready;
     if (accept_request && consume_response)
-      $fatal(1, "请求与响应不得在同一沿接受");
+      $fatal(1, "Request and response must not be accepted on the same edge");
     accepted_rsp = snapshot(req);
     preedge_time = model_time;
     if (rst) begin
@@ -114,7 +114,7 @@ module kv32_mmio_tb;
         completed = completed + 1;
         model_pending = 1'b0;
         if (!model_rsp.error && model_req.write) begin
-          if (!access_ok(model_req)) $fatal(1, "非法事务不得提交");
+          if (!access_ok(model_req)) $fatal(1, "Illegal transactions must not commit");
           case (model_req.addr)
             MSIP_ADDR: model_msip = model_req.wdata[0];
             MTIMECMP_ADDR: model_compare[31:0] = model_req.wdata;
@@ -122,12 +122,12 @@ module kv32_mmio_tb;
             MTIME_ADDR: model_time = {preedge_time[63:32], model_req.wdata};
             MTIME_ADDR + 32'd4: model_time = {model_req.wdata, preedge_time[31:0]};
             UART_TX_ADDR: begin
-              if (model_uart_busy) $fatal(1, "无 FIFO 的 UART 不得覆盖忙字符");
+              if (model_uart_busy) $fatal(1, "A UART without a FIFO must not overwrite a character in progress");
               model_uart_busy = 1'b1;
               model_uart_data = model_req.wdata[7:0];
               model_uart_age = 0;
             end
-            default: $fatal(1, "参考模型遇到未定义的成功写入");
+            default: $fatal(1, "Reference model encountered an undefined successful write");
           endcase
         end
       end
@@ -143,11 +143,11 @@ module kv32_mmio_tb;
     clk = 1'b0;
     #1;
     cycles = cycles + 1;
-    if (cycles > 100000) $fatal(1, "直接外设测试超时");
+    if (cycles > 100000) $fatal(1, "Direct peripheral test timed out");
     check_bus();
-    if (irq_msip !== model_msip) $fatal(1, "周期 %0d: msip 副作用/掩码错误", cycles);
+    if (irq_msip !== model_msip) $fatal(1, "Cycle %0d: msip side effect/mask error", cycles);
     if (irq_mtip !== (model_time >= model_compare))
-      $fatal(1, "周期 %0d: mtime/mtimecmp 写优先级或无符号比较错误", cycles);
+      $fatal(1, "Cycle %0d: mtime/mtimecmp write priority or unsigned comparison error", cycles);
     expected_tx = 1'b1;
     if (model_uart_busy) begin
       if (model_uart_age < UART_DIV) expected_tx = 1'b0;
@@ -155,7 +155,7 @@ module kv32_mmio_tb;
         expected_tx = model_uart_data[3'((model_uart_age / UART_DIV) - 32'd1)];
     end
     if (uart_tx !== expected_tx)
-      $fatal(1, "周期 %0d: UART 第 %0d 拍电平错误，实际 %b，预期 %b",
+      $fatal(1, "Cycle %0d: incorrect UART level at cycle %0d, got %b, expected %b",
              cycles, model_uart_age, uart_tx, expected_tx);
   endtask
 
@@ -171,7 +171,7 @@ module kv32_mmio_tb;
     req = '0;
     #1;
     check_bus();
-    if (rsp !== '0) $fatal(1, "复位必须清除旧响应载荷");
+    if (rsp !== '0) $fatal(1, "Reset must clear the old response payload");
   endtask
 
   task automatic begin_request(input mem_req_t value, input logic expected_error);
@@ -179,9 +179,9 @@ module kv32_mmio_tb;
     req_valid = 1'b1;
     rsp_ready = 1'b0;
     step();
-    if (!rsp_valid) $fatal(1, "请求应立即接受并在该沿后呈现响应");
+    if (!rsp_valid) $fatal(1, "Request should be accepted immediately and its response presented after that edge");
     if (rsp.error !== expected_error)
-      $fatal(1, "地址 %08x 的访问合法性错误", value.addr);
+      $fatal(1, "Incorrect access legality at address %08x", value.addr);
     req_valid = 1'b0;
     req = '1;
   endtask
@@ -189,7 +189,7 @@ module kv32_mmio_tb;
   task automatic finish_response;
     rsp_ready = 1'b1;
     step();
-    if (rsp_valid) $fatal(1, "已消费的响应不得保留");
+    if (rsp_valid) $fatal(1, "A consumed response must not remain");
     rsp_ready = 1'b0;
   endtask
 
@@ -204,7 +204,7 @@ module kv32_mmio_tb;
                            input int unsigned hold_cycles = 0);
     begin_request(word_read(addr), 1'b0);
     if (rsp.rdata !== expected)
-      $fatal(1, "地址 %08x: 实际 %08x，预期 PREEDGE 值 %08x", addr, rsp.rdata, expected);
+      $fatal(1, "Address %08x: got %08x, expected PREEDGE value %08x", addr, rsp.rdata, expected);
     repeat (hold_cycles) step();
     finish_response();
   endtask
@@ -239,7 +239,7 @@ module kv32_mmio_tb;
     accepted = 0;
     completed = 0;
     frames = 0;
-    if (UART_DIV == 32'd0) $fatal(1, "UART_DIV 必须大于零");
+    if (UART_DIV == 32'd0) $fatal(1, "UART_DIV must be greater than zero");
     reset_device();
     check_registers();
 
@@ -247,7 +247,7 @@ module kv32_mmio_tb;
     req_valid = 1'b1;
     rsp_ready = 1'b1;
     step();
-    if (irq_msip || !rsp_valid) $fatal(1, "接受请求的边沿不得提交写入");
+    if (irq_msip || !rsp_valid) $fatal(1, "The request acceptance edge must not commit writes");
     req_valid = 1'b0;
     req = word_write(MSIP_ADDR, 32'b0);
     step();
@@ -268,14 +268,14 @@ module kv32_mmio_tb;
 
     transfer(word_write(MTIMECMP_ADDR + 32'd4, 32'b0), 1'b0);
     transfer(word_write(MTIME_ADDR, 32'hffffffff), 1'b0, 9);
-    if (!irq_mtip) $fatal(1, "mtime 低半只能在响应消费时触发 MTIP");
+    if (!irq_mtip) $fatal(1, "An mtime low-half write may assert MTIP only when its response is consumed");
     transfer(word_write(MTIMECMP_ADDR + 32'd4, 32'd1), 1'b0, 5);
-    if (irq_mtip) $fatal(1, "mtimecmp 高半只能在响应消费时清除 MTIP");
+    if (irq_mtip) $fatal(1, "An mtimecmp high-half write may clear MTIP only when its response is consumed");
     transfer(word_write(MTIME_ADDR + 32'd4, 32'd2), 1'b0, 5);
-    if (!irq_mtip) $fatal(1, "mtime 高半只能在响应消费时触发 MTIP");
+    if (!irq_mtip) $fatal(1, "An mtime high-half write may assert MTIP only when its response is consumed");
     transfer(word_write(MTIMECMP_ADDR + 32'd4, 32'd2), 1'b0);
     transfer(word_write(MTIMECMP_ADDR, 32'b0), 1'b0, 7);
-    if (!irq_mtip) $fatal(1, "mtimecmp 低半只能在响应消费时触发 MTIP");
+    if (!irq_mtip) $fatal(1, "An mtimecmp low-half write may assert MTIP only when its response is consumed");
     reset_device();
     check_registers();
 
@@ -289,21 +289,21 @@ module kv32_mmio_tb;
     read_word(MTIME_ADDR + 32'd4, 32'h80000001);
     transfer(word_write(MTIME_ADDR + 32'd4, 32'hffffffff), 1'b0);
     transfer(word_write(MTIME_ADDR, 32'hffffffff), 1'b0);
-    if (!irq_mtip) $fatal(1, "mtime 等于 mtimecmp 时必须立即置位 MTIP");
+    if (!irq_mtip) $fatal(1, "MTIP must assert immediately when mtime equals mtimecmp");
     read_word(MTIME_ADDR, 32'hffffffff);
     read_word(MTIME_ADDR + 32'd4, 32'b0);
-    if (irq_mtip) $fatal(1, "64 位 mtime 溢出后必须重新比较");
+    if (irq_mtip) $fatal(1, "The comparison must be reevaluated after 64-bit mtime overflow");
 
     transfer(word_write(MTIME_ADDR + 32'd4, 32'h80000000), 1'b0);
     transfer(word_write(MTIMECMP_ADDR + 32'd4, 32'h7fffffff), 1'b0, 5);
-    if (!irq_mtip) $fatal(1, "MTIP 必须执行无符号比较");
+    if (!irq_mtip) $fatal(1, "MTIP must use an unsigned comparison");
     read_word(MTIMECMP_ADDR, 32'hffffffff);
     transfer(word_write(MTIMECMP_ADDR + 32'd4, 32'hffffffff), 1'b0);
-    if (irq_mtip) $fatal(1, "mtimecmp 高半写入必须立即生效");
+    if (irq_mtip) $fatal(1, "An mtimecmp high-half write must take effect immediately");
     transfer(word_write(MTIMECMP_ADDR, 32'b0), 1'b0, 4);
     read_word(MTIMECMP_ADDR + 32'd4, 32'hffffffff);
     transfer(word_write(MTIMECMP_ADDR + 32'd4, 32'b0), 1'b0);
-    if (!irq_mtip) $fatal(1, "mtimecmp 两半不得等待隐藏的原子提交");
+    if (!irq_mtip) $fatal(1, "The two mtimecmp halves must not wait for a hidden atomic commit");
     transfer(word_write(MTIMECMP_ADDR, 32'hffffffff), 1'b0);
     transfer(word_write(MTIMECMP_ADDR + 32'd4, 32'hffffffff), 1'b0);
     transfer(word_write(MTIMECMP_ADDR, 32'h13579bdf), 1'b0);
@@ -378,12 +378,12 @@ module kv32_mmio_tb;
                   size: 2'd0, write: 1'b1, instr: 1'b0};
     begin_request(candidate, 1'b0);
     repeat (UART_DIV + 32'd5) step();
-    if (!uart_tx) $fatal(1, "未消费 TX 响应时不得发射字符");
+    if (!uart_tx) $fatal(1, "A character must not transmit before the TX response is consumed");
     finish_response();
-    if (uart_tx) $fatal(1, "成功 TX 响应沿必须开始起始位");
+    if (uart_tx) $fatal(1, "The start bit must begin on the successful TX response edge");
     req = word_write(UART_TX_ADDR, 32'hdead5a3c);
     #1;
-    if (req_ready) $fatal(1, "UART 忙时合法 TX 请求必须背压");
+    if (req_ready) $fatal(1, "Legal TX requests must be backpressured while the UART is busy");
     read_word(UART_STATUS_ADDR, 32'b0, 2);
     candidate = word_write(UART_TX_ADDR, 32'hffffffff);
     candidate.wstrb = 4'h3;
@@ -394,20 +394,20 @@ module kv32_mmio_tb;
     rsp_ready = 1'b0;
     while (model_uart_busy) begin
       step();
-      if (rsp_valid) $fatal(1, "忙 UART 不得提前接受下一个字符");
+      if (rsp_valid) $fatal(1, "A busy UART must not accept the next character early");
     end
-    if (!req_ready) $fatal(1, "停止位完整结束后 UART 必须解除背压");
+    if (!req_ready) $fatal(1, "The UART must release backpressure after the complete stop bit");
     step();
-    if (!rsp_valid || rsp.error) $fatal(1, "UART 空闲后必须接受等待的 SW");
+    if (!rsp_valid || rsp.error) $fatal(1, "The UART must accept the waiting SW once idle");
     req_valid = 1'b0;
     req = '1;
     repeat (UART_DIV + 32'd2) step();
     finish_response();
     begin_request(word_read(UART_STATUS_ADDR), 1'b0);
-    if (rsp.rdata != 32'b0) $fatal(1, "忙时 STATUS 必须为零");
+    if (rsp.rdata != 32'b0) $fatal(1, "STATUS must be zero while busy");
     while (model_uart_busy) step();
     repeat (3) step();
-    if (rsp.rdata != 32'b0) $fatal(1, "STATUS 快照不得随 UART 空闲而改变");
+    if (rsp.rdata != 32'b0) $fatal(1, "The STATUS snapshot must not change when the UART becomes idle");
     finish_response();
     read_word(UART_STATUS_ADDR, 32'd1);
 
@@ -417,15 +417,15 @@ module kv32_mmio_tb;
       while (model_uart_busy) step();
       read_word(UART_STATUS_ADDR, 32'd1);
     end
-    if (frames != 4) $fatal(1, "应完整检查四个 UART 帧，实际 %0d", frames);
+    if (frames != 4) $fatal(1, "Four complete UART frames should be checked, got %0d", frames);
     transfer(word_write(UART_TX_ADDR, 32'h00000055), 1'b0);
     repeat (32'd3 * UART_DIV) step();
     reset_device();
     repeat (32'd10 * UART_DIV + 32'd2) step();
     check_registers();
     if (model_pending || rsp_valid || model_uart_busy || !uart_tx)
-      $fatal(1, "测试结束时存在残留事务或 UART 字符");
-    $display("KV32 MMIO 直接外设测试成功：%0d 周期，%0d 请求，%0d 响应，%0d 个完整 8N1 帧，每位 %0d 时钟",
+      $fatal(1, "An outstanding transaction or UART character remains at the end of the test");
+    $display("KV32 MMIO direct peripheral test passed: %0d cycles, %0d requests, %0d responses, %0d complete 8N1 frames, %0d clocks per bit",
              cycles, accepted, completed, frames, UART_DIV);
     $finish;
   end
