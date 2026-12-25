@@ -1,12 +1,20 @@
-# Third-party build output; source repositories are tracked submodules.
+# Build outputs
+/build/
+
+# Third-party dependencies; keep tracked submodules visible
 /deps/*
 !/deps/riscv-tests/
 !/deps/riscv-arch-test/
 /ref/
+
+# Backups and checkpoints
 /backups/
 /kv32-checkpoint-*.zip
 /*.pre-review-backup.md
+
+# Python caches
 __pycache__/
 *.pyc
+
+# macOS metadata
 .DS_Store
-/build/

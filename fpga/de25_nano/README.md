@@ -31,10 +31,13 @@ always builds the full variant with the MEIP window.
 
 On this machine (prep only):
 ```
-make fpga-prep          # firmware + generated config + firmware.hex
-make syn-check          # sv2v + yosys generic synthesis check (Docker)
+make docker-toolchains
+make docker-fpga-prep   # GNU firmware + generated config + firmware.hex
+make syn-check          # host sv2v + separate Yosys Docker image
 ```
 
+Docker preparation uses the image's GNU cross toolchain. Native `make fpga-prep`
+needs GNU GCC/binutils on PATH (`CROSS_COMPILE` selects the prefix).
 Preparation writes only to the git-ignored `build/fpga/de25_nano/` directory;
 board firmware is separate from the bench firmware used by `make test`.
 On a Quartus machine, copy the repo including `build/fpga/de25_nano/`:

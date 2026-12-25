@@ -40,7 +40,7 @@ def firmware_hex(elf: Path, out: Path, words: int) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--prep-only", action="store_true", help="generate inputs, do not run Quartus")
-    parser.add_argument("--llvm-prefix", default="/opt/homebrew/opt/llvm")
+    parser.add_argument("--cross-compile", default="riscv32-unknown-elf-")
     parser.add_argument("--board", action="store_true",
                         help="board firmware variant: skip the external-IRQ step (no on-board source)")
     args = parser.parse_args()
@@ -62,7 +62,7 @@ def main() -> int:
     board = "1" if args.board else "0"
     firmware_out = out / "firmware" / ("board" if args.board else "bench")
     elf = firmware_out / "kv32-firmware.elf"
-    subprocess.run(["make", "-C", str(ROOT / "firmware"), f"LLVM_PREFIX={args.llvm_prefix}",
+    subprocess.run(["make", "-C", str(ROOT / "firmware"), f"CROSS_COMPILE={args.cross_compile}",
                     f"BOARD={board}", f"OUT={firmware_out}", "-B"], check=True)
     firmware_hex(elf, out / "firmware.hex", 32768)
 

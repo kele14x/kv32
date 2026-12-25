@@ -48,6 +48,8 @@ Testbench words (sim-only; no RTL change): `kv32_sim --tohost 0x80FFFF00
 
 ```sh
 make docker-toolchains       # initialize submodules and build kv32-toolchains:local
+make docker-test             # full in-repository regression with GNU-built firmware
+make docker-firmware        # compile and audit bare-metal firmware
 make docker-test-elfs        # compile riscv-tests and all applicable ACT4 tests
 make docker-riscv-tests      # compile and run the upstream RV32I/A machine tests
 make docker-arch-test        # compile and run ACT4 on the Verilator simulator
@@ -65,7 +67,6 @@ The cross toolchain is the upstream `riscv-collab/riscv-gnu-toolchain` release
 The verified release reports cross-GCC 16.1.0 and binutils 2.47.20260726;
 the image checks GCC 15 or newer, as required by ACT4. Both riscv-tests and ACT4
 use `riscv32-unknown-elf-gcc` and GNU binutils; the simulator uses native G++.
-xPack, LLVM, Clang, lld, and the LLVM APT repository are not installed.
 No native cross compiler, Ruby, uv, or Sail installation is required for these targets.
 
 Outputs persist in the git-ignored `build/docker/` directory by default.
@@ -118,8 +119,9 @@ make arch-test        # build the ACT-configuration simulator and run all ELFs
 Install a host-native GCC 15+ toolchain providing `riscv32-unknown-elf-gcc` and
 `riscv32-unknown-elf-objdump` on PATH, along with Sail and the ACT4 Python/Ruby
 dependencies. The upstream prebuilt archive above is Linux amd64, not macOS ARM64.
-Native firmware and the
-optional Clang riscv-tests flow still use LLVM; the Docker test targets do not.
+Firmware and riscv-tests use GNU GCC/binutils as well. Use `make docker-firmware`
+and `make docker-test` to avoid installing a cross compiler on the host.
+The unmodified upstream riscv-tests flow uses GNU tools.
 
 Optional: `EXTENSIONS=I`, `DEPS_DIR=...`, `BUILD_DIR=...`.
 A test passes only when the tohost store reports pass AND the pin-decoded UART
@@ -175,9 +177,10 @@ make riscv-tests
 make riscv-tests RISCV_TESTS_ARGS="--seed 7 --req-stall 3 --rsp-stall 5"
 ```
 
-`RISCV_TESTS_DIR` defaults to `deps/riscv-tests`; `LLVM_PREFIX` and `LLD_BIN_DIR`
-select Clang/llvm-nm and lld. Use `RISCV_TESTS_COMPILER=gcc` and
-`CROSS_COMPILE=riscv32-unknown-elf-` to select GNU GCC/binutils instead.
+`RISCV_TESTS_DIR` defaults to `deps/riscv-tests`. Only GNU GCC/binutils are
+supported; `CROSS_COMPILE` defaults to `riscv32-unknown-elf-`.
+Use `make docker-riscv-tests` to compile and execute in the toolchain image
+without installing a host cross compiler.
 `BUILD_DIR` defaults to `build/native-<configuration-hash>/` and must stay
 under the repository's git-ignored `build/` directory. ACT4 uses its `act/`
 subdirectory. To isolate toolchains, use e.g. `BUILD_DIR="$PWD/build/gcc"`.
@@ -187,7 +190,7 @@ limits execution to matching test names.
 The runner builds physical (`-p-`) RV32I, RV32A and applicable machine tests
 with the unmodified upstream `env/p` and linker script, using RV32IA+Zicsr,
 ILP32 and no linker relaxation (`gp` holds the upstream test number).
-It obtains each ELF's `tohost` address from the selected LLVM or GNU nm. Pass requires simulator
+It obtains each ELF's `tohost` address from GNU nm. Pass requires simulator
 exit 0, a passing summary, and a retired `tohost=1` store; no UART output is
 required. Other nonzero values, simulator errors, assertions and timeouts fail.
 

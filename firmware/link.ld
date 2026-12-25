@@ -29,6 +29,7 @@ SECTIONS
   ASSERT(. <= RAM_ORIGIN + 0x1000, "firmware text/rodata must stay below the tohost word")
 
   . = RAM_ORIGIN + 0x1040;
+  PROVIDE(__global_pointer$ = . + 0x800);
   .data . : { *(.data) *(.data.*) *(.sdata) *(.sdata.*) } > ram
 
   . = ALIGN(16);

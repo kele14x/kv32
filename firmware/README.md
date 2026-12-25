@@ -1,17 +1,19 @@
 # KV32 M1 bare-metal boot firmware
 
 Spec 3.3 (boot layout / software ABI) and the 10.4 "Boot/software" test row.
-Cross-compiled with LLVM (`-march=rv32ia_zicsr -mabi=ilp32`), linked with lld.
+Cross-compiled with GNU GCC (`-march=rv32ia_zicsr -mabi=ilp32`), linked with GNU ld.
 
 ## Build and run
 
-```
-make firmware          # builds build/firmware/bench/kv32-firmware.elf + image audit
-make test              # regression includes firmware_boot / firmware_boot_stalled
+```sh
+make docker-toolchains
+make docker-firmware   # builds build/firmware/bench/kv32-firmware.elf + image audit
+make docker-test       # regression includes firmware_boot / firmware_boot_stalled
 ```
 
-Requires Homebrew LLVM (`/opt/homebrew/opt/llvm`) and lld on PATH; override
-with `LLVM_PREFIX`.
+The Docker image provides `riscv32-unknown-elf-gcc` and GNU binutils.
+Native `make firmware` / `make test` requires a host GNU cross toolchain;
+override its prefix with `CROSS_COMPILE`.
 
 ## What it exercises
 

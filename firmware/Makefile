@@ -1,15 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
-# KV32 M1 bare-metal firmware. Requires LLVM with the RISC-V target and lld
-# (Homebrew: /opt/homebrew/opt/llvm/bin, /opt/homebrew/bin/ld.lld).
-LLVM_PREFIX ?= /opt/homebrew/opt/llvm
-CC := $(LLVM_PREFIX)/bin/clang
-OBJDUMP := $(LLVM_PREFIX)/bin/llvm-objdump
-READELF := $(LLVM_PREFIX)/bin/llvm-readelf
-TARGET := --target=riscv32 -march=rv32ia_zicsr -mabi=ilp32
+CROSS_COMPILE ?= riscv32-unknown-elf-
+CC := $(CROSS_COMPILE)gcc
+OBJDUMP := $(CROSS_COMPILE)objdump
+READELF := $(CROSS_COMPILE)readelf
+TARGET := -march=rv32ia_zicsr -mabi=ilp32
 CFLAGS := $(TARGET) -O2 -ffreestanding -fno-builtin -nostdlib -Wall -Wextra -Werror \
-          -mno-relax -msmall-data-limit=0
-LDFLAGS := $(TARGET) -nostdlib -fuse-ld=lld -Wl,-T,link.ld -Wl,--build-id=none \
-           -Wl,-z,noexecstack
+          -mno-relax -msmall-data-limit=0 -fno-pie
+LDFLAGS := $(TARGET) -nostdlib -nostartfiles -static -no-pie -Wl,--no-relax \
+           -Wl,-T,link.ld -Wl,--build-id=none -Wl,-z,noexecstack
 
 ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST)))/..)
 # Board variant: no external interrupt source on the DE25-Nano wiring.

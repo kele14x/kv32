@@ -91,35 +91,16 @@ class RiscvTestsRunnerTest(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "dirty upstream checkout"):
                         suite.build(args)
 
-    def test_default_linker_resolves_through_path(self):
-        args = argparse.Namespace(riscv_tests_dir=self.directory, build_dir=self.directory,
-                                  gcc=None, clang=Path("clang"), nm=Path("llvm-nm"), lld=Path("ld.lld"))
-        names = {"rv32ui": ["simple", "fence_i", "ma_data"], "rv32ua": ["amoadd_w"],
-                 "rv32mi": ["breakpoint", "zicntr", "pmpaddr"]}
-        versions = [suite.REVISION, suite.ENV_REVISION, "", "", "clang version", "lld version"]
-        with patch.object(suite, "output", side_effect=versions), \
-                patch.object(suite.shutil, "which", return_value="/llvm/bin/ld.lld") as which, \
-                patch.object(suite, "test_names", side_effect=lambda source, group: names[group]), \
-                patch.object(suite, "tohost_address", return_value=0x80001000), \
-                patch.object(suite.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")) as compile_test:
-            self.assertEqual(suite.build(args), 0)
-        which.assert_called_once_with("ld.lld")
-        self.assertIn("-fuse-ld=/llvm/bin/ld.lld", compile_test.call_args.args[0])
-        manifest = json.loads((self.directory / "riscv-tests" / "manifest.json").read_text())
-        self.assertEqual(sum(entry["status"] == "built" for entry in manifest["tests"]), 2)
-
     def test_missing_linker_is_rejected_before_building(self):
-        args = argparse.Namespace(riscv_tests_dir=self.directory, gcc=None,
-                                  clang=Path("clang"), lld=Path("missing-lld"))
-        with patch.object(suite, "output", side_effect=[suite.REVISION, suite.ENV_REVISION, "", ""]), \
+        args = argparse.Namespace(riscv_tests_dir=self.directory, gcc=Path("riscv32-unknown-elf-gcc"))
+        with patch.object(suite, "output", side_effect=[suite.REVISION, suite.ENV_REVISION, "", "", "missing-ld"]), \
                 patch.object(suite.shutil, "which", return_value=None):
-            with self.assertRaisesRegex(ValueError, "cannot find linker missing-lld"):
+            with self.assertRaisesRegex(ValueError, "cannot find linker missing-ld"):
                 suite.build(args)
 
-    def test_gcc_build_uses_gnu_tools_without_clang_flags(self):
+    def test_gcc_build_uses_gnu_tools(self):
         args = argparse.Namespace(riscv_tests_dir=self.directory, build_dir=self.directory,
-                                  gcc=Path("riscv64-unknown-elf-gcc"), clang=Path("clang"),
-                                  nm=Path("riscv64-unknown-elf-nm"), lld=Path("missing-lld"))
+                                  gcc=Path("riscv64-unknown-elf-gcc"), nm=Path("riscv64-unknown-elf-nm"))
         names = {"rv32ui": ["simple", "fence_i", "ma_data"], "rv32ua": ["amoadd_w"],
                  "rv32mi": ["breakpoint", "zicntr", "pmpaddr"]}
         versions = [suite.REVISION, suite.ENV_REVISION, "", "", "/gnu/bin/ld", "gcc version", "GNU ld version"]
@@ -211,6 +192,17 @@ class RiscvTestsRunnerTest(unittest.TestCase):
                 patch.object(suite, "build", return_value=0) as build:
             self.assertEqual(suite.main(), 0)
         self.assertEqual(build.call_args.args[0].build_dir, output.resolve())
+        self.assertEqual(build.call_args.args[0].gcc, Path("riscv32-unknown-elf-gcc"))
+        self.assertEqual(build.call_args.args[0].nm, Path("riscv32-unknown-elf-nm"))
+
+    def test_riscv_cli_rejects_llvm_options(self):
+        for option in ("--clang", "--lld"):
+            with self.subTest(option=option):
+                result = subprocess.run([sys.executable, str(suite.ROOT / "tests/run_riscv_tests.py"),
+                                         "build", "--build-dir", str(self.directory), option, "tool"],
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("unrecognized arguments", result.stderr)
 
     def test_make_defaults_and_git_ignore(self):
         native = subprocess.run(["make", "-n", "configure"], cwd=suite.ROOT,
@@ -221,6 +213,20 @@ class RiscvTestsRunnerTest(unittest.TestCase):
         self.assertIn(str(suite.ROOT / "build/docker"), docker)
         self.assertIn("BUILD_DIR=/work/kv32/build/docker", docker)
         self.assertNotIn(str(suite.ROOT) + "-docker-build", docker)
+        firmware = subprocess.run(["make", "-n", "-B", "-C", str(suite.ROOT / "firmware")],
+                                  capture_output=True, text=True, check=True).stdout
+        self.assertIn("riscv32-unknown-elf-gcc", firmware)
+        self.assertIn("riscv32-unknown-elf-readelf", firmware)
+        self.assertNotIn("--target=", firmware)
+        self.assertNotIn("-fuse-ld=", firmware)
+        for target in ("docker-test", "docker-firmware", "docker-fpga-prep"):
+            with self.subTest(target=target):
+                command = subprocess.run(["make", "-n", target], cwd=suite.ROOT,
+                                         capture_output=True, text=True, check=True).stdout
+                self.assertIn("--platform linux/amd64", command)
+                self.assertIn("make " + target.removeprefix("docker-"), command)
+                self.assertIn("CROSS_COMPILE=", command)
+                self.assertNotIn("LLVM", command)
         result = subprocess.run(["git", "check-ignore", str(self.directory / "artifact")],
                                 cwd=suite.ROOT, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0)

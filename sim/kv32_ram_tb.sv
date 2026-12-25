@@ -14,7 +14,7 @@ module kv32_ram_tb;
 
   kv32_ram #(.WORDS(WORDS)) dut (.*);
 
-  always #5 clk = ~clk;
+  always #5 clk <= ~clk;
 
   task automatic step();
     @(negedge clk);
