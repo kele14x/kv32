@@ -1,0 +1,15 @@
+*
+!Dockerfile
+!deps/
+deps/*
+!deps/riscv-arch-test/
+deps/riscv-arch-test/*
+!deps/riscv-arch-test/pyproject.toml
+!deps/riscv-arch-test/uv.lock
+!deps/riscv-arch-test/README.md
+!deps/riscv-arch-test/framework/
+!deps/riscv-arch-test/generators/
+**/__pycache__/
+**/*.pyc
+**/.venv/
+**/.git

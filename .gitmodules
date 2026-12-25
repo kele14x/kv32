@@ -1,0 +1,6 @@
+[submodule "deps/riscv-tests"]
+	path = deps/riscv-tests
+	url = https://github.com/riscv-software-src/riscv-tests.git
+[submodule "deps/riscv-arch-test"]
+	path = deps/riscv-arch-test
+	url = https://github.com/riscv/riscv-arch-test.git

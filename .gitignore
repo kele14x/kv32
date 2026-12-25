@@ -1,5 +1,8 @@
-# Third-party dependencies and external build output (see arch-test/README.md)
-/deps/
+# Third-party build output; source repositories are tracked submodules.
+/deps/*
+!/deps/riscv-tests/
+!/deps/riscv-arch-test/
+/ref/
 /backups/
 /kv32-checkpoint-*.zip
 /*.pre-review-backup.md

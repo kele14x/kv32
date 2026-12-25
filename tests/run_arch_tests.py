@@ -101,7 +101,7 @@ def main():
         "sim": str(args.sim.resolve()), "elf_dir": str(args.elf_dir.resolve()),
         "act_commit": tool_version(["git", "-C", str(args.act_dir), "rev-parse", "HEAD"]) if args.act_dir else None,
         "sail": tool_version([str(args.sail), "--version"]) if args.sail else None,
-        "clang": tool_version(["clang", "--version"]),
+        "gcc": tool_version(["riscv32-unknown-elf-gcc", "--version"]),
         "passed": sum(r["status"] == "pass" for r in results), "failed": len(failed),
         "known_deviations": [{"test": r["test"], "reason": r["deviation_reason"]} for r in known],
         "tests": results,

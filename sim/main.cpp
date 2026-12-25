@@ -3,6 +3,7 @@
 #include "kv32_config.h"
 
 #include <algorithm>
+#include <climits>
 #include <cstdint>
 #include <cstdio>
 #include <memory>
@@ -1130,7 +1131,7 @@ int main(int argc, char** argv) {
     }
     Options options;
     Counters counters;
-    std::unique_ptr<std::FILE, decltype(&std::fclose)> trace(nullptr, &std::fclose);
+    std::unique_ptr<std::FILE, int (*)(std::FILE*)> trace(nullptr, &std::fclose);
     std::string outcome = "error", message;
     int status = 2;
     try {
@@ -1159,7 +1160,7 @@ int main(int argc, char** argv) {
     }
     std::string report = summary(options, counters, outcome, message, status);
     if (!options.summary.empty()) {
-        std::unique_ptr<std::FILE, decltype(&std::fclose)> output(
+        std::unique_ptr<std::FILE, int (*)(std::FILE*)> output(
             std::fopen(options.summary.c_str(), "wx"), &std::fclose);
         const std::string line = report + '\n';
         if (!output || std::fputs(line.c_str(), output.get()) < 0 || std::fflush(output.get()) != 0) {

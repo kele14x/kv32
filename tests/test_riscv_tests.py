@@ -91,7 +91,7 @@ class RiscvTestsRunnerTest(unittest.TestCase):
 
     def test_default_linker_resolves_through_path(self):
         args = argparse.Namespace(riscv_tests_dir=self.directory, build_dir=self.directory,
-                                  clang=Path("clang"), nm=Path("llvm-nm"), lld=Path("ld.lld"))
+                                  gcc=None, clang=Path("clang"), nm=Path("llvm-nm"), lld=Path("ld.lld"))
         names = {"rv32ui": ["simple", "fence_i", "ma_data"], "rv32ua": ["amoadd_w"],
                  "rv32mi": ["breakpoint", "zicntr", "pmpaddr"]}
         versions = [suite.REVISION, suite.ENV_REVISION, "", "", "clang version", "lld version"]
@@ -105,6 +105,38 @@ class RiscvTestsRunnerTest(unittest.TestCase):
         self.assertIn("-fuse-ld=/llvm/bin/ld.lld", compile_test.call_args.args[0])
         manifest = json.loads((self.directory / "riscv-tests" / "manifest.json").read_text())
         self.assertEqual(sum(entry["status"] == "built" for entry in manifest["tests"]), 2)
+
+    def test_missing_linker_is_rejected_before_building(self):
+        args = argparse.Namespace(riscv_tests_dir=self.directory, gcc=None,
+                                  clang=Path("clang"), lld=Path("missing-lld"))
+        with patch.object(suite, "output", side_effect=[suite.REVISION, suite.ENV_REVISION, "", ""]), \
+                patch.object(suite.shutil, "which", return_value=None):
+            with self.assertRaisesRegex(ValueError, "cannot find linker missing-lld"):
+                suite.build(args)
+
+    def test_gcc_build_uses_gnu_tools_without_clang_flags(self):
+        args = argparse.Namespace(riscv_tests_dir=self.directory, build_dir=self.directory,
+                                  gcc=Path("riscv64-unknown-elf-gcc"), clang=Path("clang"),
+                                  nm=Path("riscv64-unknown-elf-nm"), lld=Path("missing-lld"))
+        names = {"rv32ui": ["simple", "fence_i", "ma_data"], "rv32ua": ["amoadd_w"],
+                 "rv32mi": ["breakpoint", "zicntr", "pmpaddr"]}
+        versions = [suite.REVISION, suite.ENV_REVISION, "", "", "/gnu/bin/ld", "gcc version", "GNU ld version"]
+        with patch.object(suite, "output", side_effect=versions), \
+                patch.object(suite.shutil, "which", return_value="/gnu/bin/ld"), \
+                patch.object(suite, "test_names", side_effect=lambda source, group: names[group]), \
+                patch.object(suite, "tohost_address", return_value=0x80001000), \
+                patch.object(suite.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")) as compile_test:
+            self.assertEqual(suite.build(args), 0)
+        command = compile_test.call_args.args[0]
+        self.assertEqual(command[0], "riscv64-unknown-elf-gcc")
+        self.assertIn("-march=rv32ia_zicsr", command)
+        self.assertIn("-Wl,--no-relax", command)
+        self.assertIn("-no-pie", command)
+        self.assertFalse(any(flag.startswith(("--target=", "-fuse-ld=")) for flag in command))
+        manifest = json.loads((self.directory / "riscv-tests" / "manifest.json").read_text())
+        self.assertEqual(manifest["compiler_type"], "gcc")
+        self.assertEqual(manifest["compiler"], "gcc version")
+        self.assertEqual(manifest["linker"], "GNU ld version")
 
     def manifest(self, entries):
         manifest = self.directory / "manifest.json"

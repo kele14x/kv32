@@ -19,14 +19,14 @@ RTL := $(ROOT)/rtl/kv32_pkg.sv $(ROOT)/rtl/kv32_csr.sv $(ROOT)/rtl/kv32_core.sv 
 VFLAGS := --assert -Wall --top-module kv32_sim_top -I$(GEN_DIR)
 # Warnings in Verilator-generated code and runtime headers are outside our control;
 # apply strict -Werror checks only to handwritten main.cpp, using -isystem to exclude runtime header warnings.
-VERILATOR_ROOT_DIR := $(shell $(VERILATOR) --getenv VERILATOR_ROOT)
-MAIN_CHECK_FLAGS := -std=c++17 -fsyntax-only -Wall -Wextra -Werror -I$(GEN_DIR) -I$(OBJ_DIR) -isystem $(VERILATOR_ROOT_DIR)/include -isystem $(VERILATOR_ROOT_DIR)/include/vltstd
+VERILATOR_ROOT_DIR = $(shell $(VERILATOR) --getenv VERILATOR_ROOT)
+MAIN_CHECK_FLAGS = -std=c++17 -fsyntax-only -Wall -Wextra -Werror -I$(GEN_DIR) -I$(OBJ_DIR) -isystem $(VERILATOR_ROOT_DIR)/include -isystem $(VERILATOR_ROOT_DIR)/include/vltstd
 
 .PHONY: all help configure viewer-config lint build test peripheral-test ram-test sail-diff arch-test-elfs arch-test riscv-tests-fetch riscv-tests-elfs riscv-tests firmware syn-check fpga-prep
 all: test
 
 help:
-	@printf '%s\n' 'make viewer-config: refresh the in-tree RTL viewer header (Python only)' 'make lint: strict RTL lint with assertions' 'make build: build the Verilator simulator' 'make test: run RV32IA, CSR, interrupt, MMIO and UART regressions' 'make peripheral-test: direct peripheral backpressure, reset and UART waveform tests' 'make riscv-tests-fetch: clone the pinned upstream ISA suite into deps/' 'make riscv-tests: build and run upstream RV32I/A and applicable machine tests' 'Optional BUILD_DIR=/absolute/external/path; default is $(BUILD_DIR)' 'Optional PLATFORM_CONFIG=/path/to/platform.json; default is config/platform.json' 'misa advertises I+A. Synthesizable RAM, synthesis validation, Sail/ACT4 and FPGA integration remain pending.'
+	@printf '%s\n' 'make viewer-config: refresh the in-tree RTL viewer header (Python only)' 'make lint: strict RTL lint with assertions' 'make build: build the Verilator simulator' 'make test: run RV32IA, CSR, interrupt, MMIO and UART regressions' 'make peripheral-test: direct peripheral backpressure, reset and UART waveform tests' 'make deps-init: initialize pinned third-party Git submodules' 'make docker-toolchains: build the GCC/Sail/ACT4 toolchain image' 'make docker-test-elfs: build riscv-tests and ACT4 ELFs in Docker' 'make docker-riscv-tests / docker-arch-test: build and run suites in Docker' 'make riscv-tests-fetch: initialize the pinned upstream ISA submodule' 'make riscv-tests: build and run upstream RV32I/A and applicable machine tests' 'Optional BUILD_DIR=/absolute/external/path; default is $(BUILD_DIR)' 'Optional PLATFORM_CONFIG=/path/to/platform.json; default is config/platform.json' 'misa advertises I+A. Synthesizable RAM, synthesis validation, Sail/ACT4 and FPGA integration remain pending.'
 
 viewer-config:
 	$(PYTHON) "$(ROOT)/tools/configure.py" --viewer --config "$(PLATFORM_CONFIG)"
@@ -88,8 +88,7 @@ firmware-bench:
 # (any directory outside /tmp that the policy allows works).
 
 # ---- ACT4 architectural tests (riscv-arch-test + Sail) ----
-# External dependencies live in deps/ (git-ignored); versions are recorded in
-# arch-test/README.md and in each results.json.
+# Pinned source dependencies live in deps/ as Git submodules.
 DEPS_DIR ?= $(ROOT)/deps
 ARCH_TEST_DIR ?= $(DEPS_DIR)/riscv-arch-test
 SAIL_DIR ?= $(DEPS_DIR)/sail-0.16
@@ -98,11 +97,13 @@ LLD_BIN_DIR ?= /opt/homebrew/bin
 ACT_CONFIG := $(ROOT)/arch-test/kv32-rv32ia
 ACT_BUILD_DIR ?= $(BUILD_DIR)-act
 ACT_WORKDIR ?= $(ACT_BUILD_DIR)/act-work
-ACT_PATH := $(LLVM_PREFIX)/bin:$(SAIL_DIR)/bin:$(LLD_BIN_DIR):$(PATH)
+ACT_PATH := $(SAIL_DIR)/bin:$(PATH)
 EXTENSIONS ?=
+ACT_JOBS ?= 4
+ACT_MAKE_ARGS ?=
 
 arch-test-elfs:
-	cd "$(ARCH_TEST_DIR)" && PATH="$(ACT_PATH)" $(MAKE) CONFIG_FILES="$(ACT_CONFIG)/test_config.yaml" WORKDIR="$(ACT_WORKDIR)" $(if $(EXTENSIONS),EXTENSIONS=$(EXTENSIONS))
+	cd "$(ARCH_TEST_DIR)" && PATH="$(ACT_PATH)" $(MAKE) CONFIG_FILES="$(ACT_CONFIG)/test_config.yaml" WORKDIR="$(ACT_WORKDIR)" JOBS="$(ACT_JOBS)" $(if $(EXTENSIONS),EXTENSIONS=$(EXTENSIONS)) $(ACT_MAKE_ARGS)
 
 arch-test: arch-test-elfs
 	$(MAKE) build PLATFORM_CONFIG="$(ACT_CONFIG)/platform.json" BUILD_DIR="$(ACT_BUILD_DIR)"
@@ -110,16 +111,42 @@ arch-test: arch-test-elfs
 
 RISCV_TESTS_DIR ?= $(DEPS_DIR)/riscv-tests
 RISCV_TESTS_ARGS ?=
+RISCV_TESTS_COMPILER ?= clang
+CROSS_COMPILE ?= riscv32-unknown-elf-
+
+.PHONY: deps-init
+deps-init:
+	git submodule update --init --recursive -- deps/riscv-tests deps/riscv-arch-test
 
 riscv-tests-fetch:
-	@test ! -e "$(RISCV_TESTS_DIR)" || { printf '%s\n' 'riscv-tests checkout already exists; leaving it unchanged.'; exit 1; }
-	mkdir -p "$(dir $(RISCV_TESTS_DIR))"
-	git clone --no-checkout https://github.com/riscv-software-src/riscv-tests.git "$(RISCV_TESTS_DIR)"
-	git -C "$(RISCV_TESTS_DIR)" checkout 61d7d4863db26c864aeeb84c8381b614b762085e
-	git -C "$(RISCV_TESTS_DIR)" submodule update --init env
+	git submodule update --init --recursive -- deps/riscv-tests
 
 riscv-tests-elfs:
-	$(PYTHON) "$(ROOT)/tests/run_riscv_tests.py" build --riscv-tests-dir "$(RISCV_TESTS_DIR)" --build-dir "$(BUILD_DIR)" --clang "$(LLVM_PREFIX)/bin/clang" --lld "$(LLD_BIN_DIR)/ld.lld" --nm "$(LLVM_PREFIX)/bin/llvm-nm"
+	$(PYTHON) "$(ROOT)/tests/run_riscv_tests.py" build --riscv-tests-dir "$(RISCV_TESTS_DIR)" --build-dir "$(BUILD_DIR)" $(if $(filter gcc,$(RISCV_TESTS_COMPILER)),--gcc "$(CROSS_COMPILE)gcc" --nm "$(CROSS_COMPILE)nm",--clang "$(LLVM_PREFIX)/bin/clang" --lld "$(LLD_BIN_DIR)/ld.lld" --nm "$(LLVM_PREFIX)/bin/llvm-nm")
 
 riscv-tests: build riscv-tests-elfs
 	$(PYTHON) "$(ROOT)/tests/run_riscv_tests.py" run --manifest "$(BUILD_DIR)/riscv-tests/manifest.json" --sim "$(OBJ_DIR)/kv32_sim" --build-dir "$(BUILD_DIR)" $(RISCV_TESTS_ARGS)
+
+TOOLCHAIN_IMAGE ?= kv32-toolchains:local
+DOCKER ?= docker
+DOCKER_BUILD_ARGS ?=
+DOCKER_BUILD_DIR ?= $(ROOT)-docker-build
+DOCKER_BUILD_DIR := $(abspath $(DOCKER_BUILD_DIR))
+DOCKER_RUN_ARGS ?=
+
+.PHONY: docker-toolchains docker-test-elfs docker-riscv-tests-elfs docker-arch-test-elfs docker-riscv-tests docker-arch-test
+docker-toolchains: deps-init
+	$(DOCKER) build --pull --platform linux/amd64 $(DOCKER_BUILD_ARGS) -t "$(TOOLCHAIN_IMAGE)" -f "$(ROOT)/Dockerfile" "$(ROOT)"
+
+docker-test-elfs: docker-riscv-tests-elfs docker-arch-test-elfs
+
+docker-riscv-tests-elfs docker-arch-test-elfs docker-riscv-tests docker-arch-test:
+	mkdir -p "$(DOCKER_BUILD_DIR)/home"
+	$(DOCKER) run --rm --platform linux/amd64 --user "$$(id -u):$$(id -g)" $(DOCKER_RUN_ARGS) \
+		-v "$(ROOT):/work/kv32" -v "$(DOCKER_BUILD_DIR):/build" \
+		-e HOME=/build/home -w /work/kv32 "$(TOOLCHAIN_IMAGE)" \
+		make $(patsubst docker-%,%,$@) BUILD_DIR=/build ACT_BUILD_DIR=/build/act \
+		SAIL_DIR=/opt/sail \
+		CXX=g++ RISCV_TESTS_COMPILER=gcc CROSS_COMPILE="$(CROSS_COMPILE)" \
+		ACT_MAKE_ARGS='MISE= UV=' ACT_JOBS="$(ACT_JOBS)" EXTENSIONS="$(EXTENSIONS)" \
+		RISCV_TESTS_ARGS="$(RISCV_TESTS_ARGS)"

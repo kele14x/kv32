@@ -58,9 +58,11 @@ def build(args):
     for checkout in (source, source / "env"):
         if output(["git", "-C", str(checkout), "status", "--porcelain", "--untracked-files=normal"]):
             raise ValueError(f"dirty upstream checkout: {checkout}; pinned tests must be unmodified")
-    linker = shutil.which(str(args.lld))
+    compiler = args.gcc or args.clang
+    linker_name = output([str(compiler), "-print-prog-name=ld"]) if args.gcc else str(args.lld)
+    linker = shutil.which(linker_name)
     if linker is None:
-        raise ValueError(f"cannot find linker {args.lld}; select it with --lld")
+        raise ValueError(f"cannot find linker {linker_name}")
     elf_dir = args.build_dir / "riscv-tests" / "elfs"
     elf_dir.mkdir(parents=True, exist_ok=True)
     tests = []
@@ -73,9 +75,11 @@ def build(args):
                 entry.update(status="skip", reason=EXCLUSIONS[test])
                 continue
             elf = elf_dir / (test + ".elf")
-            command = [str(args.clang), "--target=riscv32-unknown-elf", "-march=rv32ia_zicsr",
+            driver_flags = (["-fno-pie", "-no-pie", "-nostartfiles"] if args.gcc else
+                            ["--target=riscv32-unknown-elf", "-fuse-ld=" + linker])
+            command = [str(compiler), *driver_flags, "-march=rv32ia_zicsr",
                        "-mabi=ilp32", "-mcmodel=medany", "-mno-relax", "-nostdlib", "-static",
-                       "-fuse-ld=" + linker, "-I" + str(source / "env" / "p"),
+                       "-Wl,--no-relax", "-I" + str(source / "env" / "p"),
                        "-I" + str(source / "isa" / "macros" / "scalar"),
                        "-Wl,-T," + str(source / "env" / "p" / "link.ld"),
                        str(source / "isa" / group / (name + ".S")), "-o", str(elf)]
@@ -94,8 +98,9 @@ def build(args):
               "environment": "upstream env/p, executed in KV32's machine-only mode",
               "coverage_notes": ["U/S-dependent branches in machine tests are feature-detected and skipped upstream.",
                                  "scall uses env/p's ECALL interception; it does not check the local handler's mepc assertions."],
-              "clang": output([str(args.clang), "--version"]).splitlines()[0],
-              "lld": output([linker, "--version"]), "tests": tests}
+              "compiler_type": "gcc" if args.gcc else "clang",
+              "compiler": output([str(compiler), "--version"]).splitlines()[0],
+              "linker": output([linker, "--version"]), "tests": tests}
     manifest = elf_dir.parent / "manifest.json"
     manifest.write_text(json.dumps(report, indent=2) + "\n")
     failed = [entry for entry in tests if entry["status"] == "build-fail"]
@@ -182,7 +187,9 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     build_parser = commands.add_parser("build", help="compile the pinned physical ISA tests")
     build_parser.add_argument("--riscv-tests-dir", type=Path, default=ROOT / "deps" / "riscv-tests")
-    build_parser.add_argument("--clang", type=Path, default=Path("clang"))
+    compilers = build_parser.add_mutually_exclusive_group()
+    compilers.add_argument("--clang", type=Path, default=Path("clang"))
+    compilers.add_argument("--gcc", type=Path, help="GNU bare-metal cross compiler (overrides Clang)")
     build_parser.add_argument("--lld", type=Path, default=Path("ld.lld"))
     build_parser.add_argument("--nm", type=Path, default=Path("llvm-nm"))
     run_parser = commands.add_parser("run", help="execute tests from the build manifest")
