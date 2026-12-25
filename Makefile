@@ -7,10 +7,9 @@ CXX := clang++
 endif
 ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 PLATFORM_CONFIG ?= $(ROOT)/config/platform.json
-# Hash the source path and configuration contents for the default build directory:
-# repeated make runs reuse it until the configuration changes. Parsing this Makefile creates no directories.
+# Separate configurations without overwriting generated headers from earlier builds.
 ifndef BUILD_DIR
-BUILD_DIR := $(shell $(PYTHON) -c "import hashlib,os,sys,tempfile; h=hashlib.sha256(); h.update(sys.argv[1].encode()); h.update(open(sys.argv[2],'rb').read()); print(os.path.join(tempfile.gettempdir(), 'kv32-build-' + h.hexdigest()[:12]))" "$(ROOT)" "$(PLATFORM_CONFIG)")
+BUILD_DIR := $(shell $(PYTHON) -c "import hashlib,os,sys; h=hashlib.sha256(); h.update(sys.argv[1].encode()); h.update(open(sys.argv[2],'rb').read()); print(os.path.join(sys.argv[1], 'build', 'native-' + h.hexdigest()[:12]))" "$(ROOT)" "$(PLATFORM_CONFIG)")
 endif
 BUILD_DIR := $(abspath $(BUILD_DIR))
 GEN_DIR := $(BUILD_DIR)/generated
@@ -26,7 +25,7 @@ MAIN_CHECK_FLAGS = -std=c++17 -fsyntax-only -Wall -Wextra -Werror -I$(GEN_DIR) -
 all: test
 
 help:
-	@printf '%s\n' 'make viewer-config: refresh the in-tree RTL viewer header (Python only)' 'make lint: strict RTL lint with assertions' 'make build: build the Verilator simulator' 'make test: run RV32IA, CSR, interrupt, MMIO and UART regressions' 'make peripheral-test: direct peripheral backpressure, reset and UART waveform tests' 'make deps-init: initialize pinned third-party Git submodules' 'make docker-toolchains: build the GCC/Sail/ACT4 toolchain image' 'make docker-test-elfs: build riscv-tests and ACT4 ELFs in Docker' 'make docker-riscv-tests / docker-arch-test: build and run suites in Docker' 'make riscv-tests-fetch: initialize the pinned upstream ISA submodule' 'make riscv-tests: build and run upstream RV32I/A and applicable machine tests' 'Optional BUILD_DIR=/absolute/external/path; default is $(BUILD_DIR)' 'Optional PLATFORM_CONFIG=/path/to/platform.json; default is config/platform.json' 'misa advertises I+A. Synthesizable RAM, synthesis validation, Sail/ACT4 and FPGA integration remain pending.'
+	@printf '%s\n' 'make viewer-config: refresh build/viewer/kv32_config.svh (Python only)' 'make lint: strict RTL lint with assertions' 'make build: build the Verilator simulator' 'make test: run RV32IA, CSR, interrupt, MMIO and UART regressions' 'make peripheral-test: direct peripheral backpressure, reset and UART waveform tests' 'make deps-init: initialize pinned third-party Git submodules' 'make docker-toolchains: build the GCC/Sail/ACT4 toolchain image' 'make docker-test-elfs: build riscv-tests and ACT4 ELFs in Docker' 'make docker-riscv-tests / docker-arch-test: build and run suites in Docker' 'make riscv-tests-fetch: initialize the pinned upstream ISA submodule' 'make riscv-tests: build and run upstream RV32I/A and applicable machine tests' 'Optional BUILD_DIR=$(ROOT)/build/custom; default is $(BUILD_DIR)' 'Optional PLATFORM_CONFIG=/path/to/platform.json; default is config/platform.json' 'misa advertises I+A. Synthesizable RAM, synthesis validation, Sail/ACT4 and FPGA integration remain pending.'
 
 viewer-config:
 	$(PYTHON) "$(ROOT)/tools/configure.py" --viewer --config "$(PLATFORM_CONFIG)"
@@ -61,7 +60,7 @@ sail-diff:
 
 # ---- Bare-metal boot firmware (LLVM + lld) ----
 firmware:
-	PATH="$(LLD_BIN_DIR):$(PATH)" $(MAKE) -C "$(ROOT)/firmware" LLVM_PREFIX="$(LLVM_PREFIX)" BOARD=0
+	PATH="$(LLD_BIN_DIR):$(PATH)" $(MAKE) -C "$(ROOT)/firmware" LLVM_PREFIX="$(LLVM_PREFIX)" BOARD=0 OUT="$(ROOT)/build/firmware/bench"
 
 # ---- Synthesis preparation (Gate F: DE25-Nano / Quartus Pro) ----
 # Generic synthesis check via sv2v + yosys (Docker image local/eda-tools:arm64
@@ -78,14 +77,8 @@ syn-check: configure
 fpga-prep:
 	$(PYTHON) "$(ROOT)/fpga/de25_nano/build.py" --prep-only --board --llvm-prefix "$(LLVM_PREFIX)"
 
-# Restore the bench firmware variant after fpga-prep (board variant skips MEI).
 firmware-bench:
-	PATH="$(LLD_BIN_DIR):$(PATH)" $(MAKE) -C "$(ROOT)/firmware" LLVM_PREFIX="$(LLVM_PREFIX)" BOARD=0 -B
-
-# NOTE: on this machine, newly linked binaries under /tmp are killed by an
-# endpoint-security policy (SIGKILL); build under the workspace instead:
-#   make test BUILD_DIR=/Users/kele/Workspaces/kv32/deps/build
-# (any directory outside /tmp that the policy allows works).
+	PATH="$(LLD_BIN_DIR):$(PATH)" $(MAKE) -C "$(ROOT)/firmware" LLVM_PREFIX="$(LLVM_PREFIX)" BOARD=0 OUT="$(ROOT)/build/firmware/bench" -B
 
 # ---- ACT4 architectural tests (riscv-arch-test + Sail) ----
 # Pinned source dependencies live in deps/ as Git submodules.
@@ -95,7 +88,7 @@ SAIL_DIR ?= $(DEPS_DIR)/sail-0.16
 LLVM_PREFIX ?= /opt/homebrew/opt/llvm
 LLD_BIN_DIR ?= /opt/homebrew/bin
 ACT_CONFIG := $(ROOT)/arch-test/kv32-rv32ia
-ACT_BUILD_DIR ?= $(BUILD_DIR)-act
+ACT_BUILD_DIR ?= $(BUILD_DIR)/act
 ACT_WORKDIR ?= $(ACT_BUILD_DIR)/act-work
 ACT_PATH := $(SAIL_DIR)/bin:$(PATH)
 EXTENSIONS ?=
@@ -130,9 +123,11 @@ riscv-tests: build riscv-tests-elfs
 TOOLCHAIN_IMAGE ?= kv32-toolchains:local
 DOCKER ?= docker
 DOCKER_BUILD_ARGS ?=
-DOCKER_BUILD_DIR ?= $(ROOT)-docker-build
+DOCKER_BUILD_DIR ?= $(ROOT)/build/docker
 DOCKER_BUILD_DIR := $(abspath $(DOCKER_BUILD_DIR))
 DOCKER_RUN_ARGS ?=
+
+$(foreach output,$(BUILD_DIR) $(ACT_BUILD_DIR) $(ACT_WORKDIR) $(SYN_OUT) $(DOCKER_BUILD_DIR),$(if $(filter $(ROOT)/build $(ROOT)/build/%,$(abspath $(output))),,$(error Build outputs must be under $(ROOT)/build: $(output))))
 
 .PHONY: docker-toolchains docker-test-elfs docker-riscv-tests-elfs docker-arch-test-elfs docker-riscv-tests docker-arch-test
 docker-toolchains: deps-init
@@ -143,9 +138,9 @@ docker-test-elfs: docker-riscv-tests-elfs docker-arch-test-elfs
 docker-riscv-tests-elfs docker-arch-test-elfs docker-riscv-tests docker-arch-test:
 	mkdir -p "$(DOCKER_BUILD_DIR)/home"
 	$(DOCKER) run --rm --platform linux/amd64 --user "$$(id -u):$$(id -g)" $(DOCKER_RUN_ARGS) \
-		-v "$(ROOT):/work/kv32" -v "$(DOCKER_BUILD_DIR):/build" \
-		-e HOME=/build/home -w /work/kv32 "$(TOOLCHAIN_IMAGE)" \
-		make $(patsubst docker-%,%,$@) BUILD_DIR=/build ACT_BUILD_DIR=/build/act \
+		-v "$(ROOT):/work/kv32" -v "$(DOCKER_BUILD_DIR):/work/kv32/build/docker" \
+		-e HOME=/work/kv32/build/docker/home -w /work/kv32 "$(TOOLCHAIN_IMAGE)" \
+		make $(patsubst docker-%,%,$@) BUILD_DIR=/work/kv32/build/docker ACT_BUILD_DIR=/work/kv32/build/docker/act \
 		SAIL_DIR=/opt/sail \
 		CXX=g++ RISCV_TESTS_COMPILER=gcc CROSS_COMPILE="$(CROSS_COMPILE)" \
 		ACT_MAKE_ARGS='MISE= UV=' ACT_JOBS="$(ACT_JOBS)" EXTENSIONS="$(EXTENSIONS)" \

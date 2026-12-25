@@ -68,8 +68,9 @@ use `riscv32-unknown-elf-gcc` and GNU binutils; the simulator uses native G++.
 xPack, LLVM, Clang, lld, and the LLVM APT repository are not installed.
 No native cross compiler, Ruby, uv, or Sail installation is required for these targets.
 
-Outputs persist in `../kv32-docker-build` by default. Override with
-`DOCKER_BUILD_DIR=/absolute/path/outside/kv32`; the container sees it as `/build`.
+Outputs persist in the git-ignored `build/docker/` directory by default.
+Override with `DOCKER_BUILD_DIR="$PWD/build/custom-docker"`; the container sees
+it as `/work/kv32/build/docker`.
 ISA ELFs and their manifest are under `riscv-tests/`; ACT4 ELFs are under
 `act/act-work/kv32-rv32ia/elfs/`. Containers run as the invoking user's UID/GID.
 `EXTENSIONS=I` narrows ACT4 builds; `RISCV_TESTS_ARGS="--filter rv32ua"` narrows
@@ -79,7 +80,7 @@ after changing the pinned ACT4 submodule.
 
 The image contains ACT4's virtual environment so a macOS `.venv` in the mounted
 submodule is never used. ACT4 generation can write generated tests in its
-submodule; configuration and results stay in the external build directory.
+submodule; configuration and results stay in `build/docker/`.
 UDB's binary dependencies are installed in the image under `/opt/udb-cache`,
 so runtime containers do not need to download them.
 
@@ -170,15 +171,16 @@ is `61d7d4863db26c864aeeb84c8381b614b762085e`, with riscv-test-env submodule
 
 ```sh
 make riscv-tests-fetch                     # initialize the pinned submodule and env
-make riscv-tests BUILD_DIR="$HOME/kv32-build"
-make riscv-tests BUILD_DIR="$HOME/kv32-build" RISCV_TESTS_ARGS="--seed 7 --req-stall 3 --rsp-stall 5"
+make riscv-tests
+make riscv-tests RISCV_TESTS_ARGS="--seed 7 --req-stall 3 --rsp-stall 5"
 ```
 
 `RISCV_TESTS_DIR` defaults to `deps/riscv-tests`; `LLVM_PREFIX` and `LLD_BIN_DIR`
 select Clang/llvm-nm and lld. Use `RISCV_TESTS_COMPILER=gcc` and
 `CROSS_COMPILE=riscv32-unknown-elf-` to select GNU GCC/binutils instead.
-`BUILD_DIR` must be outside the source tree;
-a non-temporary path avoids this machine's executable policy on `/tmp`.
+`BUILD_DIR` defaults to `build/native-<configuration-hash>/` and must stay
+under the repository's git-ignored `build/` directory. ACT4 uses its `act/`
+subdirectory. To isolate toolchains, use e.g. `BUILD_DIR="$PWD/build/gcc"`.
 `make riscv-tests-elfs` only compiles; `RISCV_TESTS_ARGS="--filter rv32ua"`
 limits execution to matching test names.
 

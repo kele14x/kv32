@@ -532,8 +532,8 @@ def main():
     parser.add_argument("--limit", type=int, default=0, help="max cases (0 = all)")
     args = parser.parse_args()
     build_dir = args.build_dir.resolve()
-    if build_dir == ROOT or ROOT in build_dir.parents:
-        parser.error("--build-dir must be outside the source tree")
+    if build_dir != ROOT / "build" and ROOT / "build" not in build_dir.parents:
+        parser.error("--build-dir must be under the repository's build/ directory")
     report = json.loads(args.results.read_text())
     cfg = report["config"]
     cases = [c for c in report["cases"]

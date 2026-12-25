@@ -11,9 +11,14 @@ CFLAGS := $(TARGET) -O2 -ffreestanding -fno-builtin -nostdlib -Wall -Wextra -Wer
 LDFLAGS := $(TARGET) -nostdlib -fuse-ld=lld -Wl,-T,link.ld -Wl,--build-id=none \
            -Wl,-z,noexecstack
 
-OUT ?= build
+ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST)))/..)
 # Board variant: no external interrupt source on the DE25-Nano wiring.
 BOARD ?= 0
+OUT ?= $(ROOT)/build/firmware/$(if $(filter 1,$(BOARD)),board,bench)
+OUT := $(abspath $(OUT))
+ifeq ($(filter $(ROOT)/build $(ROOT)/build/%,$(OUT)),)
+$(error OUT must be under $(ROOT)/build)
+endif
 ifeq ($(BOARD),1)
 CFLAGS_EXTRA := -DKV32_NO_EXT_IRQ
 endif

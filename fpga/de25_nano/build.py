@@ -1,15 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Prepare and build the KV32 DE25-Nano Quartus project.
-
-Runs anywhere Python 3 does; the Quartus steps need quartus_sh on PATH
-(Linux/Windows, Quartus Prime Pro 25.1+). Without Quartus, --prep-only
-generates the config header and firmware.hex so the project can be copied
-to a Quartus machine and built there with:
-
-    quartus_sh --flow compile kv32_de25
-"""
+"""Prepare the project under build/fpga/de25_nano; Quartus requires Linux/Windows."""
 import argparse
+import json
+import os
 import shutil
 import struct
 import subprocess
@@ -51,33 +45,34 @@ def main() -> int:
                         help="board firmware variant: skip the external-IRQ step (no on-board source)")
     args = parser.parse_args()
 
-    gen = HERE / "generated"
-    gen.mkdir(exist_ok=True)
-    # Config header from the default platform.json (128 KiB RAM, DIV for 50 MHz).
-    # UART_DIV=434 gives ~115200 baud at 50 MHz; the firmware only polls STATUS,
-    # so any divider works functionally.
-    import json
+    out = ROOT / "build" / "fpga" / "de25_nano"
+    gen = out / "generated"
+    gen.mkdir(parents=True, exist_ok=True)
     cfg = json.loads((ROOT / "config" / "platform.json").read_text())
     cfg["uart_div"] = 434
     (gen / "platform.json").write_text(json.dumps(cfg, indent=2) + "\n")
     subprocess.run([sys.executable, str(ROOT / "tools" / "configure.py"), "--viewer",
-                    "--config", str(gen / "platform.json")], check=True)
-    shutil.copy(ROOT / "config" / "kv32_config.svh", gen / "kv32_config.svh")
+                    "--viewer-dir", str(gen), "--config", str(gen / "platform.json")], check=True)
+    rtl = os.path.relpath(ROOT / "rtl", out).replace(os.sep, "/")
+    project = (HERE / "kv32_de25.qsf").read_text().replace("../../rtl/", rtl + "/")
+    (out / "kv32_de25.qsf").write_text(project)
+    for name in ("kv32_de25_top.sv", "kv32_de25.sdc"):
+        shutil.copy(HERE / name, out / name)
 
-    # Build firmware. --board skips the external-IRQ step (no board source).
     board = "1" if args.board else "0"
-    elf = ROOT / "firmware" / "build" / "kv32-firmware.elf"
+    firmware_out = out / "firmware" / ("board" if args.board else "bench")
+    elf = firmware_out / "kv32-firmware.elf"
     subprocess.run(["make", "-C", str(ROOT / "firmware"), f"LLVM_PREFIX={args.llvm_prefix}",
-                    f"BOARD={board}", "-B"], check=True)
-    firmware_hex(elf, HERE / "firmware.hex", 32768)
+                    f"BOARD={board}", f"OUT={firmware_out}", "-B"], check=True)
+    firmware_hex(elf, out / "firmware.hex", 32768)
 
     if args.prep_only:
-        print("prepared; copy fpga/de25_nano to a Quartus machine and run: quartus_sh --flow compile kv32_de25")
+        print(f"prepared in {out}; copy the repo including build/fpga/de25_nano to a Quartus machine")
         return 0
     if not shutil.which("quartus_sh"):
         print("quartus_sh not found; use --prep-only and build on a Quartus machine", file=sys.stderr)
         return 2
-    subprocess.run(["quartus_sh", "--flow", "compile", "kv32_de25"], cwd=HERE, check=True)
+    subprocess.run(["quartus_sh", "--flow", "compile", "kv32_de25"], cwd=out, check=True)
     return 0
 
 

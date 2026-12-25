@@ -3603,7 +3603,7 @@ def run_suite(runner, cfg):
         firmware_suite(runner, cfg)
 
 
-FIRMWARE_ELF = ROOT / "firmware" / "build" / "kv32-firmware.elf"
+FIRMWARE_ELF = ROOT / "build" / "firmware" / "bench" / "kv32-firmware.elf"
 FIRMWARE_TRANSCRIPT = ("KV32 M1 firmware\nbss/stack ok\necall ok\natomic ok: 0x0000012c\n"
                        "soft irq ok\ntimer irq ok\next irq ok\nPASS\n")
 
@@ -3612,7 +3612,7 @@ def firmware_suite(runner, cfg):
     """Cross-compiled boot firmware (spec 10.4 Boot/software); needs `make firmware`."""
     if not FIRMWARE_ELF.is_file():
         runner.results.append({"name": "firmware_boot", "status": "fail",
-                               "error": "firmware/build/kv32-firmware.elf missing; run `make firmware` first"})
+                               "error": f"{FIRMWARE_ELF} missing; run `make firmware` first"})
         return
     # MEIP window opens after the firmware's local checks; exact cycles are not
     # load-bearing because the firmware waits for the interrupt with MEIE set.
@@ -3848,13 +3848,13 @@ def main():
         print(json.dumps(fixture_selftest(cfg), ensure_ascii=False, sort_keys=True))
         return 0
     if args.sim is None or args.build_dir is None:
-        parser.error("RTL regression requires --sim and a --build-dir outside the source tree")
+        parser.error("RTL regression requires --sim and a --build-dir under the repository's build/ directory")
     sim = args.sim.expanduser().resolve()
     build_dir = args.build_dir.expanduser().resolve()
     if not sim.is_file() or not os.access(sim, os.X_OK):
         parser.error("--sim must name an existing executable; this runner never builds it")
-    if build_dir == ROOT or ROOT in build_dir.parents:
-        parser.error("--build-dir must be outside the source tree")
+    if build_dir != ROOT / "build" and ROOT / "build" not in build_dir.parents:
+        parser.error("--build-dir must be under the repository's build/ directory")
     if not (0 < args.timeout < float("inf")):
         parser.error("--timeout must be finite and positive")
     # Use configure.py's build-directory configuration so oracle constants match those compiled into the tested simulator.

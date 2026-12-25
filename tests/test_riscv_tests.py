@@ -1,8 +1,9 @@
-"""Tests for upstream ISA selection and simulator result handling."""
+"""Tests for build layout, upstream ISA selection and simulator result handling."""
 import argparse
 import json
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -12,7 +13,8 @@ import run_riscv_tests as suite
 
 class RiscvTestsRunnerTest(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
+        (suite.ROOT / "build").mkdir(exist_ok=True)
+        self.temp = tempfile.TemporaryDirectory(prefix="unit-tests-", dir=suite.ROOT / "build")
         self.addCleanup(self.temp.cleanup)
         self.directory = Path(self.temp.name)
         self.entry = {"test": "rv32ui-p-add", "group": "rv32ui", "elf": "/test/add.elf", "tohost": 0x80001000}
@@ -168,6 +170,71 @@ class RiscvTestsRunnerTest(unittest.TestCase):
         args = self.manifest([dict(self.entry, status="built"), {"test": "bad", "status": "build-fail"}])
         with self.assertRaisesRegex(ValueError, "build failures"):
             suite.run(args)
+
+    def test_output_scripts_reject_paths_outside_build(self):
+        scripts = [("tools/configure.py", []),
+                   ("tests/run_tests.py", ["--sim", sys.executable]),
+                   ("tests/run_arch_tests.py", ["--sim", sys.executable, "--elf-dir", str(self.directory)]),
+                   ("tests/run_sail_diff.py", ["--sail", sys.executable, "--results", str(self.directory / "missing.json")]),
+                   ("tests/run_riscv_tests.py", ["build"])]
+        escape = self.directory / "escape"
+        escape.symlink_to(suite.ROOT, target_is_directory=True)
+        paths = [suite.ROOT, suite.ROOT / "rtl", suite.ROOT.parent / "kv32-invalid-build",
+                 escape / "invalid-build"]
+        for script, options in scripts:
+            for path in paths:
+                with self.subTest(script=script, path=path):
+                    result = subprocess.run([sys.executable, str(suite.ROOT / script), *options,
+                                             "--build-dir", str(path)], capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 2)
+                    self.assertIn("repository's build/ directory", result.stderr)
+        self.assertFalse((suite.ROOT.parent / "kv32-invalid-build").exists())
+        self.assertFalse((suite.ROOT / "invalid-build").exists())
+
+    def test_configure_accepts_nested_build_and_viewer_output(self):
+        output = self.directory / "nested"
+        command = [sys.executable, str(suite.ROOT / "tools/configure.py")]
+        subprocess.run(command + ["--build-dir", str(output), "--verilator", sys.executable,
+                                  "--cxx", sys.executable], check=True, capture_output=True)
+        self.assertTrue((output / "generated/kv32_config.h").is_file())
+        subprocess.run(command + ["--viewer", "--viewer-dir", str(output / "viewer")],
+                       check=True, capture_output=True)
+        self.assertEqual((output / "viewer/kv32_config.svh").read_text(),
+                         (output / "generated/kv32_config.svh").read_text())
+        result = subprocess.run(command + ["--viewer", "--viewer-dir", str(suite.ROOT / "config")],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 2)
+
+    def test_riscv_cli_accepts_nested_build_directory(self):
+        output = self.directory / "nested"
+        with patch.object(sys, "argv", ["run_riscv_tests.py", "build", "--build-dir", str(output)]), \
+                patch.object(suite, "build", return_value=0) as build:
+            self.assertEqual(suite.main(), 0)
+        self.assertEqual(build.call_args.args[0].build_dir, output.resolve())
+
+    def test_make_defaults_and_git_ignore(self):
+        native = subprocess.run(["make", "-n", "configure"], cwd=suite.ROOT,
+                                capture_output=True, text=True, check=True).stdout
+        self.assertIn(str(suite.ROOT / "build/native-"), native)
+        docker = subprocess.run(["make", "-n", "docker-riscv-tests"], cwd=suite.ROOT,
+                                capture_output=True, text=True, check=True).stdout
+        self.assertIn(str(suite.ROOT / "build/docker"), docker)
+        self.assertIn("BUILD_DIR=/work/kv32/build/docker", docker)
+        self.assertNotIn(str(suite.ROOT) + "-docker-build", docker)
+        result = subprocess.run(["git", "check-ignore", str(self.directory / "artifact")],
+                                cwd=suite.ROOT, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0)
+        for name in ("BUILD_DIR", "ACT_BUILD_DIR", "ACT_WORKDIR", "SYN_OUT", "DOCKER_BUILD_DIR"):
+            with self.subTest(variable=name):
+                result = subprocess.run(["make", "-n", "help", f"{name}={suite.ROOT.parent / 'kv32-invalid-build'}"],
+                                        cwd=suite.ROOT, capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Build outputs must be under", result.stderr)
+        result = subprocess.run(["make", "-n", "-C", str(suite.ROOT / "firmware"),
+                                 f"OUT={suite.ROOT.parent / 'kv32-invalid-build'}"],
+                                capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("OUT must be under", result.stderr)
 
 
 if __name__ == "__main__":

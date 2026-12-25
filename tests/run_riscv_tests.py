@@ -206,8 +206,8 @@ def main():
         subparser.add_argument("--build-dir", type=Path, required=True)
     args = parser.parse_args()
     args.build_dir = args.build_dir.resolve()
-    if args.build_dir == ROOT or ROOT in args.build_dir.parents:
-        parser.error("--build-dir must be outside the source tree")
+    if args.build_dir != ROOT / "build" and ROOT / "build" not in args.build_dir.parents:
+        parser.error("--build-dir must be under the repository's build/ directory")
     if args.command == "run" and (args.max_cycles <= 0 or args.timeout <= 0 or args.jobs <= 0
                                    or not 0 <= args.seed < 1 << 64
                                    or not 0 <= args.req_stall < 1 << 32 or not 0 <= args.rsp_stall < 1 << 32):

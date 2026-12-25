@@ -22,7 +22,6 @@ set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/kv32_mmio.sv
 set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/kv32_platform.sv
 set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/kv32_ram.sv
 set_global_assignment -name SYSTEMVERILOG_FILE kv32_de25_top.sv
-set_global_assignment -name SEARCH_PATH ../../config
 set_global_assignment -name SEARCH_PATH generated
 set_global_assignment -name SDC_FILE kv32_de25.sdc
 

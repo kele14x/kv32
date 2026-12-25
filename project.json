@@ -9,7 +9,7 @@
     "rtl/kv32_mmio.sv",
     "rtl/kv32_platform.sv"
   ],
-  "includeDirs": ["config"],
+  "includeDirs": ["build/viewer"],
   "defines": {"SYNTHESIS": "1"},
   "top": "kv32_platform",
   "topParameters": {},

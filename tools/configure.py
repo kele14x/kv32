@@ -37,17 +37,18 @@ def main():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--build-dir", type=Path)
     mode.add_argument("--viewer", action="store_true",
-                      help="refresh config/kv32_config.svh for the RTL viewer without build tools")
+                      help="refresh build/viewer/kv32_config.svh for the RTL viewer without build tools")
+    parser.add_argument("--viewer-dir", type=Path, default=ROOT / "build" / "viewer",
+                        help="header output directory for --viewer")
     parser.add_argument("--config", type=Path, default=platform_config.DEFAULT_PATH,
                         help="platform JSON (default: config/platform.json)")
     parser.add_argument("--verilator", default="verilator")
     parser.add_argument("--cxx", default="clang++")
     parser.add_argument("--vflags", default="", help="Verilator flags used by the build, recorded verbatim")
     args = parser.parse_args()
-    if args.build_dir is not None:
-        build = args.build_dir.resolve()
-        if build == ROOT or ROOT in build.parents:
-            parser.error("BUILD_DIR must be outside the source tree")
+    build = (args.build_dir if args.build_dir is not None else args.viewer_dir).resolve()
+    if build != ROOT / "build" and ROOT / "build" not in build.parents:
+        parser.error("output directory must be under the repository's build/ directory")
     try:
         # The viewer header only needs RTL-level rules; every build is a test harness.
         values = platform_config.load_validated(args.config, harness=not args.viewer)
@@ -58,7 +59,8 @@ def main():
     for key in keys[:4] + keys[6:]:
         sv += f"localparam logic [31:0] {key.upper()} = 32'h{values[key]:08x};\n"
     if args.viewer:
-        header = ROOT / "config/kv32_config.svh"
+        build.mkdir(parents=True, exist_ok=True)
+        header = build / "kv32_config.svh"
         if not header.exists() or header.read_text() != sv:
             header.write_text(sv)
         print(f"Configured RTL viewer header: {header}")

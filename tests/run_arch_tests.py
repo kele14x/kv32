@@ -64,7 +64,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sim", type=Path, required=True)
     parser.add_argument("--elf-dir", type=Path, required=True, help="ACT $WORKDIR/<config>/elfs")
-    parser.add_argument("--build-dir", type=Path, required=True, help="output directory outside the source tree")
+    parser.add_argument("--build-dir", type=Path, required=True, help="output directory under the repository's build/ directory")
     parser.add_argument("--max-cycles", type=int, default=50_000_000)
     parser.add_argument("--timeout", type=float, default=900.0, help="host timeout per ELF in seconds")
     parser.add_argument("--jobs", type=int, default=os.cpu_count() or 1)
@@ -73,8 +73,8 @@ def main():
     parser.add_argument("--sail", type=Path, help="Sail executable, recorded in the results")
     args = parser.parse_args()
     build_dir = args.build_dir.resolve()
-    if build_dir == ROOT or ROOT in build_dir.parents:
-        parser.error("--build-dir must be outside the source tree")
+    if build_dir != ROOT / "build" and ROOT / "build" not in build_dir.parents:
+        parser.error("--build-dir must be under the repository's build/ directory")
     elfs = sorted(p for p in args.elf_dir.rglob("*.elf") if not p.name.endswith(".sig.elf") and args.filter in p.name)
     if not elfs:
         parser.error(f"no ELFs found under {args.elf_dir}")

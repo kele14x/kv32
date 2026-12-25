@@ -6,7 +6,7 @@ Cross-compiled with LLVM (`-march=rv32ia_zicsr -mabi=ilp32`), linked with lld.
 ## Build and run
 
 ```
-make firmware          # builds firmware/build/kv32-firmware.elf + image audit
+make firmware          # builds build/firmware/bench/kv32-firmware.elf + image audit
 make test              # regression includes firmware_boot / firmware_boot_stalled
 ```
 
