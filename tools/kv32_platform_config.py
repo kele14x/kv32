@@ -70,7 +70,9 @@ def validate_platform(values):
     base, size = values["ram_base"], values["ram_bytes"]
     _require(not base & 3 and not size & 3 and size >= 0x400 and base + size <= 1 << 32,
              "RAM must be word-aligned, at least 0x400 bytes and must not wrap")
-    for key in ("reset_pc", "mtvec_reset", "test_tohost"):
+    _require(not values["reset_pc"] & 1 and base <= values["reset_pc"] <= base + size - 2,
+             "reset_pc must be a complete aligned RAM halfword")
+    for key in ("mtvec_reset", "test_tohost"):
         _require(not values[key] & 3 and base <= values[key] <= base + size - 4,
                  f"{key} must be a complete aligned RAM word")
     _require(values["clock_hz"] > 0, "clock_hz must be positive")

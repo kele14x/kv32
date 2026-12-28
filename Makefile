@@ -14,14 +14,14 @@ endif
 BUILD_DIR := $(abspath $(BUILD_DIR))
 GEN_DIR := $(BUILD_DIR)/generated
 OBJ_DIR := $(BUILD_DIR)/obj
-RTL := $(ROOT)/rtl/kv32_pkg.sv $(ROOT)/rtl/kv32_csr.sv $(ROOT)/rtl/kv32_core.sv $(ROOT)/rtl/kv32_pma.sv $(ROOT)/rtl/kv32_mmio.sv $(ROOT)/rtl/kv32_platform.sv $(ROOT)/sim/kv32_sim_top.sv
+RTL := $(ROOT)/rtl/kv32_pkg.sv $(ROOT)/rtl/kv32_csr.sv $(ROOT)/rtl/kv32_compressed.sv $(ROOT)/rtl/kv32_core.sv $(ROOT)/rtl/kv32_pma.sv $(ROOT)/rtl/kv32_mmio.sv $(ROOT)/rtl/kv32_platform.sv $(ROOT)/sim/kv32_sim_top.sv
 VFLAGS := --assert -Wall --top-module kv32_sim_top -I$(GEN_DIR)
 # Warnings in Verilator-generated code and runtime headers are outside our control;
 # apply strict -Werror checks only to handwritten main.cpp, using -isystem to exclude runtime header warnings.
 VERILATOR_ROOT_DIR = $(shell $(VERILATOR) --getenv VERILATOR_ROOT)
 MAIN_CHECK_FLAGS = -std=c++17 -fsyntax-only -Wall -Wextra -Werror -I$(GEN_DIR) -I$(OBJ_DIR) -isystem $(VERILATOR_ROOT_DIR)/include -isystem $(VERILATOR_ROOT_DIR)/include/vltstd
 
-.PHONY: all help configure viewer-config lint build test peripheral-test ram-test sail-diff arch-test-elfs arch-test riscv-tests-fetch riscv-tests-elfs riscv-tests firmware syn-check fpga-prep
+.PHONY: all help configure viewer-config lint build test compressed-test peripheral-test ram-test sail-diff arch-test-elfs arch-test riscv-tests-fetch riscv-tests-elfs riscv-tests firmware syn-check fpga-prep
 all: test
 
 help:
@@ -32,8 +32,8 @@ help:
 		'docker-test'             'Run the full regression with GNU-built firmware' \
 		'docker-firmware'         'Compile and audit bare-metal firmware' \
 		'docker-test-elfs'        'Compile both upstream test suites' \
-		'docker-riscv-tests'      'Compile and run upstream RV32I/A tests' \
-		'docker-riscv-tests-elfs' 'Compile upstream RV32I/A tests only' \
+		'docker-riscv-tests'      'Compile and run upstream RV32I/A/C tests' \
+		'docker-riscv-tests-elfs' 'Compile upstream RV32I/A/C tests only' \
 		'docker-arch-test'        'Compile and run ACT4 architectural tests' \
 		'docker-arch-test-elfs'   'Compile ACT4 architectural tests only' \
 		'docker-fpga-prep'        'Prepare board firmware and FPGA inputs'
@@ -51,10 +51,11 @@ help:
 		'test (default)'         'Run the full regression and firmware boot tests' \
 		'peripheral-test'        'Test peripheral backpressure, reset and UART waveforms' \
 		'ram-test'               'Test RAM access lanes, backpressure and reset' \
+		'compressed-test'        'Exhaustively test compressed instruction expansion' \
 		'firmware'               'Compile and audit firmware with GNU tools' \
 		'firmware-bench'         'Alias for firmware' \
-		'riscv-tests'            'Compile and run upstream RV32I/A tests' \
-		'riscv-tests-elfs'       'Compile upstream RV32I/A tests only' \
+		'riscv-tests'            'Compile and run upstream RV32I/A/C tests' \
+		'riscv-tests-elfs'       'Compile upstream RV32I/A/C tests only' \
 		'arch-test'              'Compile and run ACT4 architectural tests' \
 		'arch-test-elfs'         'Compile ACT4 architectural tests only' \
 		'sail-diff'              'Compare the latest regression fixtures against Sail'
@@ -95,7 +96,12 @@ ram-test: configure
 	$(VERILATOR) --binary --timing --assert -Wall -Wno-UNUSEDPARAM -Wno-DECLFILENAME --top-module kv32_ram_tb -I$(GEN_DIR) --Mdir "$(BUILD_DIR)/ram_tb" -CFLAGS "-std=c++20" -MAKEFLAGS "CXX=$(CXX)" $(ROOT)/rtl/kv32_pkg.sv $(ROOT)/rtl/kv32_ram.sv $(ROOT)/sim/kv32_ram_tb.sv
 	"$(BUILD_DIR)/ram_tb/Vkv32_ram_tb"
 
-test: build peripheral-test ram-test firmware
+compressed-test: configure
+	$(PYTHON) "$(ROOT)/tests/run_tests.py" --compressed-vectors "$(BUILD_DIR)/compressed-vectors.hex"
+	$(VERILATOR) --binary --timing --assert -Wall --top-module kv32_compressed_tb --Mdir "$(BUILD_DIR)/compressed_tb" -MAKEFLAGS "CXX=$(CXX)" $(ROOT)/rtl/kv32_compressed.sv $(ROOT)/sim/kv32_compressed_tb.sv
+	"$(BUILD_DIR)/compressed_tb/Vkv32_compressed_tb" +vectors="$(BUILD_DIR)/compressed-vectors.hex"
+
+test: build compressed-test peripheral-test ram-test firmware
 	$(PYTHON) "$(ROOT)/tests/run_tests.py" --sim "$(OBJ_DIR)/kv32_sim" --build-dir "$(BUILD_DIR)"
 	@printf 'Results: see the per-run JSON path above.\nTools: %s\n' "$(BUILD_DIR)/tool_versions.json"
 
@@ -115,7 +121,7 @@ SYN_OUT ?= $(BUILD_DIR)/syn
 DOCKER_IMAGE ?= local/eda-tools:arm64
 syn-check: configure
 	mkdir -p "$(SYN_OUT)"
-	sv2v -DSYNTHESIS -I"$(GEN_DIR)" $(ROOT)/rtl/kv32_pkg.sv $(ROOT)/rtl/kv32_csr.sv $(ROOT)/rtl/kv32_core.sv $(ROOT)/rtl/kv32_pma.sv $(ROOT)/rtl/kv32_mmio.sv $(ROOT)/rtl/kv32_platform.sv $(ROOT)/rtl/kv32_ram.sv > "$(SYN_OUT)/kv32.v"
+	sv2v -DSYNTHESIS -I"$(GEN_DIR)" $(ROOT)/rtl/kv32_pkg.sv $(ROOT)/rtl/kv32_csr.sv $(ROOT)/rtl/kv32_compressed.sv $(ROOT)/rtl/kv32_core.sv $(ROOT)/rtl/kv32_pma.sv $(ROOT)/rtl/kv32_mmio.sv $(ROOT)/rtl/kv32_platform.sv $(ROOT)/rtl/kv32_ram.sv > "$(SYN_OUT)/kv32.v"
 	docker run --rm -v "$(SYN_OUT):/w" $(DOCKER_IMAGE) sh -c 'for t in 1 0; do /opt/eda/yosys/bin/yosys -q -p "read_verilog /w/kv32.v; chparam -set TRACE_EN $$t kv32_platform; synth -top kv32_platform -flatten; tee -o /w/flat-$$t.txt stat; check -assert" > /w/flat-$$t.log 2>&1 || exit 1; done'
 	@! grep -qi dlatch "$(SYN_OUT)"/flat-*.txt || { echo "SYN FAIL: latches inferred"; exit 1; }
 	@printf 'synthesis check ok (no latches); reports: %s/flat-{1,0}.txt\n' "$(SYN_OUT)"

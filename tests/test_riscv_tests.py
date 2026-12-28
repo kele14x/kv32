@@ -102,7 +102,7 @@ class RiscvTestsRunnerTest(unittest.TestCase):
         args = argparse.Namespace(riscv_tests_dir=self.directory, build_dir=self.directory,
                                   gcc=Path("riscv64-unknown-elf-gcc"), nm=Path("riscv64-unknown-elf-nm"))
         names = {"rv32ui": ["simple", "fence_i", "ma_data"], "rv32ua": ["amoadd_w"],
-                 "rv32mi": ["breakpoint", "zicntr", "pmpaddr"]}
+                 "rv32uc": ["rvc"], "rv32mi": ["breakpoint", "zicntr", "pmpaddr"]}
         versions = [suite.REVISION, suite.ENV_REVISION, "", "", "/gnu/bin/ld", "gcc version", "GNU ld version"]
         with patch.object(suite, "output", side_effect=versions), \
                 patch.object(suite.shutil, "which", return_value="/gnu/bin/ld"), \
@@ -112,7 +112,7 @@ class RiscvTestsRunnerTest(unittest.TestCase):
             self.assertEqual(suite.build(args), 0)
         command = compile_test.call_args.args[0]
         self.assertEqual(command[0], "riscv64-unknown-elf-gcc")
-        self.assertIn("-march=rv32ia_zicsr", command)
+        self.assertIn("-march=rv32iac_zicsr", command)
         self.assertIn("-Wl,--no-relax", command)
         self.assertIn("-no-pie", command)
         self.assertFalse(any(flag.startswith(("--target=", "-fuse-ld=")) for flag in command))
@@ -120,6 +120,8 @@ class RiscvTestsRunnerTest(unittest.TestCase):
         self.assertEqual(manifest["compiler_type"], "gcc")
         self.assertEqual(manifest["compiler"], "gcc version")
         self.assertEqual(manifest["linker"], "GNU ld version")
+        compressed, = [test for test in manifest["tests"] if test["group"] == "rv32uc"]
+        self.assertEqual((compressed["test"], compressed["status"]), ("rv32uc-p-rvc", "built"))
 
     def manifest(self, entries):
         manifest = self.directory / "manifest.json"

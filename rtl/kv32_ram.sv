@@ -30,7 +30,7 @@ module kv32_ram #(
 );
   import kv32_pkg::*;
 
-  // req.instr is intentionally unused: fetches are ordinary word reads here.
+  // req.instr does not affect RAM access; the core selects the requested halfword lane.
   logic unused_instr;
   assign unused_instr = req.instr;
 

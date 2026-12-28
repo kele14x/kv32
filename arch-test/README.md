@@ -95,19 +95,17 @@ make docker-toolchains DOCKER_BUILD_ARGS='--add-host=release-assets.githubuserco
 This does not change host DNS settings or disable TLS verification. Omit the
 override on networks with working DNS; verify the address before reusing it.
 
-GNU compiles all 64 selected ISA tests (plus five documented skips). Its
-`rv32mi-p-ma_fetch` ELF has `EF_RISCV_RVC` because the upstream test embeds
-compressed instructions for misaligned-fetch testing. KV32's strict ELF loader
-rejects that flag, so `docker-riscv-tests` currently reports this test as a
-runtime failure. The ELF build succeeds; no upstream source or ELF flags are
-modified to bypass the loader's validation.
+GNU compiles and runs all 65 selected ISA tests (plus five documented skips),
+including `rv32uc` and `rv32mi-p-ma_fetch`. KV32 implements integer RV32C and its
+ELF loader accepts `EF_RISCV_RVC`; unsupported float/RVE/TSO flags remain rejected.
+No upstream source or ELF flags are modified to bypass validation.
 
-The upstream GNU image builds all 97 ACT4 ELFs, but ACT4 execution is currently
-blocked: `tests/env/rvtest_trap_handler.h` unconditionally enables `.option rvc`
-for alignment, which causes GNU to set `EF_RISCV_RVC` on every ELF. KV32 does not
-implement C and its strict loader rejects these files. The upstream sources,
-ELF flags, and loader validation are left unchanged. The earlier 96-pass ACT4
-result below was obtained with Clang, not this GNU image.
+ACT4 uses compressed instructions in its trap harness. The KV32 UDB and Sail
+configurations enable C/Zca, so these instructions and ELF flags are supported.
+`make docker-arch-test EXTENSIONS=Zca` passes all 26 compressed architectural tests
+with the GNU image and Sail-generated expectations. The earlier 96-pass ACT4
+result below was obtained with Clang, not this GNU image;
+current execution claims must use the per-run JSON results.
 
 ## Running natively
 

@@ -17,7 +17,8 @@ module kv32_pma (
     kind_valid = 1'b0;
     case (query.kind)
       PMA_LOAD, PMA_STORE: kind_valid = 1'b1;
-      PMA_FETCH, PMA_LR, PMA_SC, PMA_AMO: kind_valid = query.size == 2'd2;
+      PMA_FETCH: kind_valid = query.size == 2'd1;
+      PMA_LR, PMA_SC, PMA_AMO: kind_valid = query.size == 2'd2;
       default: kind_valid = 1'b0;
     endcase
     address_end = {1'b0, query.addr} + width_bytes;

@@ -2,26 +2,26 @@
 
 **Status:** implementation baseline. RTL for checkpoints A–E (RV32I, Zicsr/M-mode, interrupt platform, A extension) exists and passes the in-repository Verilator regression; Sail/ACT4 differential testing, synthesis and FPGA gate F remain open. This document remains the design contract; implementation evidence lives in the regression results, not here.
 
-This document makes the previously agreed recommendations concrete. It specifies a single-hart, multicycle, machine-mode RV32IA core and its minimal simulation platform. It is a design contract, not evidence of implemented or verified hardware.
+This document makes the previously agreed recommendations concrete. It specifies a single-hart, multicycle, machine-mode RV32IAC core and its minimal simulation platform. It is a design contract, not evidence of implemented or verified hardware.
 
 ## 1. Scope and architectural baseline
 
 | Item | M1 decision |
 |---|---|
-| ISA | RV32I 2.1 + A 2.1 + Zicsr 2.0 |
+| ISA | RV32I 2.1 + A 2.1 + C 2.0 (integer RV32C) + Zicsr 2.0 |
 | Privileged architecture | Machine ISA 1.13; M-mode only |
 | Specification baseline | RISC-V ratified manual release `20250508`, commit `584390d9d872835b1bc45ab9ea946b56db3ad485` |
 | Execution | In order, multicycle, one instruction in flight, no speculation |
 | State | 32-bit PC, addresses and integer registers; `x0 = 0`; `mhartid = 0` |
-| Byte order and alignment | Little-endian; IALIGN=32; naturally aligned data accesses only |
+| Byte order and alignment | Little-endian; IALIGN=16; naturally aligned data accesses only |
 | Memory | Unified uncached RAM; one outstanding transaction globally; no posted writes |
 | Atomics | Word LR/SC and all nine word AMOs, in RAM only |
 | Interrupts | Machine external, software and timer, sampled as synchronous levels |
 | Implementation | Synthesizable SystemVerilog; synchronous active-high reset |
 | Initial software | Bare-metal, ILP32; preinitialized RAM |
-| Not included | U/S/H modes, MMU, PMP, caches, DMA, external debug, C/M/F/D, Zifencei, Zicntr/Zihpm user counter aliases, Zacas, Zabha |
+| Not included | U/S/H modes, MMU, PMP, caches, DMA, external debug, M/F/D, Zifencei, Zicntr/Zihpm user counter aliases, Zacas, Zabha |
 
-Here `M` in an ISA extension name means multiplication/division, not machine privilege. `misa` advertises I and A; Zicsr has no dedicated `misa` bit.
+Here `M` in an ISA extension name means multiplication/division, not machine privilege. `misa` advertises I, A and C; Zicsr has no dedicated `misa` bit.
 
 The word **must** below defines the KV32 implementation contract. Some choices are intentionally stronger than the ISA: fully ordered accesses, no spurious SC failures, deterministic CSR reset values, and illegal-instruction traps for unsupported/reserved encodings except where the ISA requires forward-compatible behavior.
 
@@ -81,7 +81,7 @@ The core has a native memory port, a side-effect-free PMA query interface, three
 
 | Region | Address/range | Access policy | Atomic policy |
 |---|---|---|---|
-| Unified RAM | `[0x80000000, 0x80020000)` by default | R/W/X; bytes, halfwords, words; instruction fetches are words | LR/SC and all word AMOs |
+| Unified RAM | `[0x80000000, 0x80020000)` by default | R/W/X; bytes, halfwords, words; instruction fetches are halfword parcels | LR/SC and all word AMOs |
 | Timer/software interrupt aperture | `[0x02000000, 0x02010000)` | Only listed registers; aligned 32-bit data accesses; no execution | None |
 | UART aperture | `[0x10000000, 0x10001000)` | Only listed registers/access forms; no execution | None |
 | Everything else | All remaining addresses | Access fault | None |
@@ -116,7 +116,7 @@ The core checks alignment before consulting `pma_allow` for exception selection.
 - Place ordinary `.text` at or above `RAM_BASE+0x200`; then read-only data, data and BSS according to the linker script.
 - Initialize `sp` to the 16-byte-aligned RAM limit, `gp` as required by the toolchain, and BSS before entering C.
 - Supply a valid trap entry in the preloaded image. Firmware must not assume an invalid `mtvec` will invoke a hardware fallback handler.
-- Use `-march=rv32ia_zicsr -mabi=ilp32`. Startup/runtime objects and libraries must match these extensions; audit the linked image, not only compiler flags.
+- Use `-march=rv32iac_zicsr -mabi=ilp32`. Startup/runtime objects and libraries must match these extensions; audit the linked image, not only compiler flags.
 - No ROM loader, serial loader, semihosting service or runtime RAM modification by the host is implied.
 - Self-modifying code is not a software portability promise. The design has no prefetch/cache, but it still rejects FENCE.I.
 
@@ -135,7 +135,7 @@ For tests, reserve a word-aligned RAM symbol `tohost`, initially zero. The simul
 | `req_size[1:0]` | Core | 0=byte, 1=halfword, 2=word |
 | `req_wdata[31:0]` | Core | Store data shifted into its addressed word lanes |
 | `req_wstrb[3:0]` | Core | Enabled write lanes; zero for reads |
-| `req_instr` | Core | 1=instruction fetch; always word read |
+| `req_instr` | Core | 1=instruction fetch; always halfword read |
 | `rsp_valid` | Platform | Completion response is presented |
 | `rsp_ready` | Core | Response will be consumed |
 | `rsp_rdata[31:0]` | Platform | Read data in addressed word lanes; zero for writes/errors |
@@ -170,9 +170,9 @@ Let `lane = req_addr[1:0]`, and `word_base = req_addr & 0xFFFFFFFC`.
 | Halfword | `addr[0]=0` | `0011 << lane` | `rs2 << (8*lane)` |
 | Word | `addr[1:0]=0` | `1111` | `rs2` |
 
-Read responses put each requested byte in its word lane; unrequested lanes are zero. Load extraction shifts right by `8*lane`, then applies LB/LH sign extension or LBU/LHU zero extension. LW uses the full word. Instruction and atomic reads return the complete word.
+Read responses put each requested byte in its word lane; unrequested lanes are ignored by the core (the simulation model drives them as zero). Load extraction shifts right by `8*lane`, then applies LB/LH sign extension or LBU/LHU zero extension. LW and atomic reads use the full word. Instruction reads select the halfword at `req_addr[1]`; physical RAM may return the complete word without implying an architectural transfer of neighboring bytes.
 
-The platform must not read neighboring MMIO bytes merely because the response is 32 bits wide. `req_size` and byte address identify the actual read transfer. Misaligned accesses never reach the bus; no split transactions are supported.
+The platform must not read neighboring MMIO bytes merely because the response is 32 bits wide. `req_size` and byte address identify the actual read transfer. Misaligned data accesses never reach the bus and are not split. A 32-bit instruction uses two separately checked halfword fetches, including when it crosses a word boundary.
 
 ### 4.4 Example store timing
 
@@ -197,7 +197,7 @@ The instruction retires at the following COMMIT edge. No interrupt, younger inst
 Architectural state consists of GPRs, PC, implemented CSRs, the architecturally relevant memory state and LR reservation state. Keep these distinct from:
 
 - `inst_pc`, the address of the current instruction;
-- `inst_word` and validity;
+- expanded `inst_word`, original encoding, instruction length and validity;
 - latched `rs1`/`rs2` values and effective address;
 - pending destination/result and `next_pc`;
 - AMO original word and prospective replacement;
@@ -211,8 +211,12 @@ Latch source values before destination writeback. Register overlap must not corr
 RESET -> BOUNDARY
 BOUNDARY --eligible interrupt------------------------------> TRAP
          --fetch preflight failure-------------------------> TRAP
-         --otherwise--> FETCH_REQ -> FETCH_WAIT -> DECODE
-                                            error ----------> TRAP
+         --otherwise--> FETCH_REQ -> FETCH_WAIT
+FETCH_WAIT --response error----------------------------------> TRAP
+           --compressed/complete/unsupported long-----------> DECODE
+           --first parcel of 32-bit instruction-------------> FETCH_CHECK
+FETCH_CHECK --second-parcel preflight failure----------------> TRAP
+            --otherwise-------------------------------------> FETCH_REQ
 DECODE --illegal--------------------------------------------> TRAP
        --legal--> EXECUTE
 EXECUTE --ALU/branch/CSR/FENCE/WFI/MRET----------------------> COMMIT
@@ -271,7 +275,7 @@ Emit one EXCEPTION or INTERRUPT event. Trap entry does not increment `minstret`,
 | Condition | Cause | `mepc` | `mtval` | Forbidden effect |
 |---|---:|---|---|---|
 | Taken branch/JAL/JALR misaligned target | 0 | Control-transfer PC | Computed target after JALR bit-0 clearing | Link write / target fetch |
-| Instruction fetch permission/bus fault | 1 | Fetch address | Fetch address | Decode/retirement |
+| Instruction fetch permission/bus fault | 1 | Instruction-start PC | Faulting halfword address | Decode/retirement |
 | Illegal encoding or CSR access | 2 | Instruction PC | 0 | CSR/GPR/memory write |
 | EBREAK | 3 | EBREAK PC | 0 | Retirement |
 | Load/LR address misaligned | 4 | Instruction PC | Effective address | Bus request |
@@ -300,14 +304,18 @@ At BOUNDARY, an eligible interrupt wins before starting the next fetch. Once an 
 - All arithmetic on PC and effective addresses wraps modulo `2^32`; region-span validation must not wrap.
 - Branch/JAL target is `inst_pc + sign_extended_offset`.
 - JALR target is `(old_rs1 + sign_extended_imm12) & 0xFFFFFFFE`.
-- Check four-byte target alignment only for a taken branch or jump. A not-taken branch never traps for its encoded target.
-- JAL/JALR return `inst_pc+4` only after target-alignment validation.
+- Targets require only halfword alignment (IALIGN=16). Encoded branch/JAL targets and bit-0-cleared JALR targets always satisfy it; a not-taken branch never traps for its encoded target.
+- JAL/JALR return `inst_pc+instruction_length`: 2 for C.JAL/C.JALR and 4 for ordinary JAL/JALR.
 - An aligned jump to inaccessible memory retires, including its link write. A subsequent fetch faults at the target PC if no intervening interrupt is taken.
 - ECALL and EBREAK save their own PC; a handler decides whether to advance `mepc`.
 
 ## 6. Instruction legality and behavior
 
-For all standard 32-bit encodings, opcode means bits `[6:0]`, funct3 `[14:12]`, and funct7 `[31:25]`. Instruction words outside the whitelist below trap with cause 2. This includes unsupported 16-bit and longer instruction encodings: fetch only the first aligned word, without issuing extension-word fetches. Every illegal-instruction exception, including illegal CSR accesses and unsupported instruction lengths, sets `mtval=0`. The event trace may retain the raw fetched word; it is not an instruction-bit report through `mtval`.
+Fetch the first 16-bit parcel at PC. If bits `[1:0]` are not `11`, expand the integer RV32C encoding into a base instruction and retain length 2. Otherwise, bits `[4:2] != 111` require a second parcel at PC+2, concatenated into a 32-bit instruction of length 4; check permission and response status for each parcel independently. Longer prefixes trap after the first parcel without an extra fetch. No interrupt is sampled between parcels.
+
+RV32C supports C.ADDI4SPN, C.LW/C.SW, C.NOP/C.ADDI, C.JAL, C.LI, C.ADDI16SP/C.LUI, C.SRLI/C.SRAI/C.ANDI, C.SUB/C.XOR/C.OR/C.AND, C.J, C.BEQZ/C.BNEZ, C.SLLI, C.LWSP/C.SWSP, C.JR/C.JALR, C.MV/C.ADD and C.EBREAK. Architectural HINTs execute without changing architectural state except PC and counters. Reserved encodings, zero immediates where forbidden, C.LWSP with rd=x0, C.JR with rs1=x0, RV32 shifts with bit 12 set, RV64 arithmetic forms and compressed floating-point encodings trap as illegal.
+
+For standard 32-bit encodings, opcode means bits `[6:0]`, funct3 `[14:12]`, and funct7 `[31:25]`. Instruction words outside the whitelist below trap with cause 2. Every illegal-instruction exception, including illegal CSR accesses and unsupported instruction lengths, sets `mtval=0`. The event trace retains the original encoding, zero-extended for 16-bit instructions, rather than the expanded word.
 
 ### 6.1 RV32I decode matrix
 
@@ -395,13 +403,13 @@ Unless explicitly listed, a CSR address is absent and accessing it traps. All va
 | Address | Name | Reset/read value | Software-write behavior |
 |---|---|---|---|
 | `0x300` | `mstatus` | `0x00001800` | Result `0x1800 OR (candidate AND 0x88)`; only MIE[3] and MPIE[7] writable |
-| `0x301` | `misa` | Constant `0x40000101` | Accepted, ignored; MXL=1, I=1, A=1 |
+| `0x301` | `misa` | Constant `0x40000105` | Accepted, ignored; MXL=1, I=1, A=1, C=1 |
 | `0x304` | `mie` | 0 | Mask `0x00000888`: MSIE[3], MTIE[7], MEIE[11] |
 | `0x305` | `mtvec` | `0x80000100` | `candidate AND 0xFFFFFFFC`; Direct mode only |
 | `0x310` | `mstatush` | Constant 0 | Accepted, ignored; little-endian MBE=0 |
 | `0x320` | `mcountinhibit` | 0 | Mask `0x00000005`: CY[0], IR[2] |
 | `0x340` | `mscratch` | 0 | Full 32-bit RW |
-| `0x341` | `mepc` | 0 | `candidate AND 0xFFFFFFFC` |
+| `0x341` | `mepc` | 0 | `candidate AND 0xFFFFFFFE`; bit 1 preserved |
 | `0x342` | `mcause` | 0 | Supported WLRL codes with deterministic canonicalization below |
 | `0x343` | `mtval` | 0 | Full 32-bit RW |
 | `0x344` | `mip` | Live synchronized input levels | Software writes accepted, ignored; writable mask zero |
@@ -634,7 +642,7 @@ Emit events using the state values associated with their clock edge. For counter
 ### 10.2 Verification layers
 
 1. **Directed simulation:** decoder, ALU, register file, CSR logic, bus protocol, PMA and atomic sequencing; then instruction/firmware tests.
-2. **Architectural tests:** use riscv-arch-test with the selected ACT4 harness and a configuration matching RV32IA/Zicsr, M-only privilege and the CSR map. Pin exact suite/harness revisions during checkpoint A; record unsupported/out-of-scope cases, never silently drop failures.
+2. **Architectural tests:** use riscv-arch-test with the selected ACT4 harness and a configuration matching RV32IAC/Zicsr, M-only privilege and the CSR map. Pin exact suite/harness revisions during checkpoint A; record unsupported/out-of-scope cases, never silently drop failures.
 3. **Differential testing:** Sail is the primary architectural reference. Configure the pinned ISA/privilege choices and platform behavior. A configured Spike run may be supplementary, not an unreviewed substitute.
 4. **Assertions and scoreboards:** handshake accounting, side-effect suppression, trap/retirement exclusivity, reservation updates and atomic exclusion.
 5. **Synthesis:** begin after the basic datapath exists; check synthesizability, latches, RAM inference, resource use and eventual board timing.
@@ -658,18 +666,18 @@ Differential comparison must compare events, not simulator cycles. Supply matchi
 - SC status 0 implies exactly one successful matching reserved-word write; status 1 implies no write request.
 - Successful local overlapping writes and all trap entries invalidate reservations.
 - `minstret` changes only by enabled retirement or explicit software write; `mcycle` follows its separate rule.
-- Current PC, `mepc` and trap-vector target remain word-aligned.
+- Current PC and `mepc` remain halfword-aligned; the trap-vector target remains word-aligned.
 - A successful irrevocable store/AMO response proceeds to exactly one retirement unless reset intervenes.
 
 ### 10.4 Directed test matrix
 
 | Area | Required cases |
 |---|---|
-| Decode | Every legal instruction; near-miss funct7/funct3; RV32 shift bit 25; malformed SYSTEM; LR `rs2!=0`; excluded ISA encodings; repeat selected cases with `rd=x0` |
+| Decode | Every legal instruction; exhaustive 16-bit expansion; compressed reserved encodings/HINTs; near-miss funct7/funct3; RV32 shift bit 25; malformed SYSTEM; LR `rs2!=0`; excluded ISA encodings; repeat selected cases with `rd=x0` |
 | Integer datapath | Zero, all ones, signed limits, carry/wrap, shift 0/31, signed/unsigned comparisons, source/destination overlap |
-| Control flow | Taken/not-taken branches; target PC+2; JALR raw low bits 01/10/11; no link write on misalignment; aligned target fetch fault after jump retirement |
+| Control flow | Taken/not-taken branches; halfword-aligned targets; JALR raw low bits 00/01/10/11; 2/4-byte links; target fetch fault after jump retirement |
 | Loads/stores | Every byte lane, both aligned halfword lanes, sign extension, boundary spans, misalignment vs access-fault priority |
-| Bus | Independent request/response delays; prolonged stalls; errors before any side effect; reset with an in-flight request; no stale response after reset |
+| Bus | Mixed 16/32-bit fetches at both halfword lanes; cross-word 32-bit fetches; RAM-end compressed fetch without overfetch; first/second-parcel faults; independent request/response delays; prolonged stalls; errors before any side effect; reset with an in-flight request; no stale response after reset |
 | FENCE/HINT | Nonzero `rd/rs1`; all `fm` values; empty pred/succ; FENCE.TSO; PAUSE; FENCE.I illegal; legal arithmetic HINTs |
 | CSRs | Every address/range; masks; ignored vs forbidden writes; absent addresses; zero register index vs nonzero register containing zero; all six operations; rd/rs1 overlap |
 | Counters | Low-half rollover; high/low writes; reads at commit; write-vs-increment priority; inhibit transitions; fault/nonfault retirement accounting |

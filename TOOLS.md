@@ -106,10 +106,10 @@ Rebuild the image after changing the pinned ACT4 submodule. Additional settings
 include `DOCKER`, `DOCKER_BUILD_ARGS`, `DOCKER_RUN_ARGS`, `ACT_JOBS`, `EXTENSIONS`
 and `RISCV_TESTS_ARGS`.
 
-**Known execution limitations:** the current GNU build marks ACT4 ELFs and the
-`rv32mi-p-ma_fetch` ISA test with `EF_RISCV_RVC`. KV32 does not implement C, and
-its strict ELF loader rejects these files. Successful ELF compilation therefore
-does not imply a passing Docker regression. See [ACT4 documentation](arch-test/README.md).
+KV32 implements integer RV32C and accepts the `EF_RISCV_RVC` ELF flag. The
+upstream ISA regression includes `rv32uc` and mixed-width fetch tests; unsupported
+float/RVE/TSO ELF flags remain rejected. Successful ACT4 ELF compilation does not
+by itself imply a passing architectural regression. See [ACT4 documentation](arch-test/README.md).
 
 ## Build outputs
 

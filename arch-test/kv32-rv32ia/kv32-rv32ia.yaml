@@ -8,17 +8,19 @@ $schema: config_schema.json#
 kind: architecture configuration
 type: fully configured
 name: kv32-rv32ia
-description: KV32 M1 - RV32IA_Zicsr, machine mode only, no PMP (spec 1)
+description: KV32 - RV32IAC_Zicsr, machine mode only, no PMP
 
 implemented_extensions:
   - { name: I, version: "= 2.1" }
   - { name: A, version: "= 2.1.0" }
+  - { name: C, version: "= 2.0.0" }
+  - { name: Zca, version: "= 1.0.0" }
   - { name: Zaamo, version: "= 1.0.0" }
   - { name: Zalrsc, version: "= 1.0.0" }
   - { name: Zicsr, version: "= 2.0" }
   # Machine ISA 1.13 (spec 1).
   - { name: Sm, version: "= 1.13.0" }
-  # Not implemented (spec 1): M, C, F, D, Zifencei, Zicntr, Zihpm, U, S, H, PMP.
+  # Not implemented: M, F, D, Zifencei, Zicntr, Zihpm, U, S, H, PMP.
   # PAUSE is accepted as a FENCE (spec 6.2) but Zihintpause is not advertised.
 
 params:
@@ -26,10 +28,11 @@ params:
   PHYS_ADDR_WIDTH: 32
   M_MODE_ENDIANNESS: little
 
-  # misa = 0x40000101, read-only (spec 7.1).
+  # misa = 0x40000105, read-only.
   MISA_CSR_IMPLEMENTED: true
   NON_STANDARD_EXTENSION_IMPLEMENTED: false
   MUTABLE_MISA_A: false
+  MUTABLE_MISA_C: false
 
   TRAP_ON_ECALL_FROM_M: true
   TRAP_ON_EBREAK: true

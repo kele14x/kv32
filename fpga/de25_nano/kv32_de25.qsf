@@ -16,6 +16,7 @@ set_global_assignment -name PROJECT_OUTPUT_DIRECTORY output_files
 
 set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/kv32_pkg.sv
 set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/kv32_csr.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/kv32_compressed.sv
 set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/kv32_core.sv
 set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/kv32_pma.sv
 set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/kv32_mmio.sv

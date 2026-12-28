@@ -143,13 +143,15 @@ def csr_normalize(address, candidate):
     if address in CSR_ZERO:
         return 0
     if address == 0x301:
-        return 0x40000101
+        return 0x40000105
     if address == 0x300:
         return 0x1800 | (candidate & 0x88)
     if address == 0x304:
         return candidate & 0x888
-    if address in (0x305, 0x341):
+    if address == 0x305:
         return candidate & ~3
+    if address == 0x341:
+        return candidate & ~1
     if address == 0x320:
         return candidate & 5
     if address == 0x342:
@@ -274,7 +276,7 @@ class PlatformModel:
 class CSRBank:
     def __init__(self, cfg, checks):
         self.values = {address: 0 for address in CSR_ADDRESSES}
-        self.values.update({0x300: 0x1800, 0x301: 0x40000101, 0x305: cfg.mtvec_reset})
+        self.values.update({0x300: 0x1800, 0x301: 0x40000105, 0x305: cfg.mtvec_reset})
         self.counters = {0xB00: [0, 0], 0xB02: [0, 0]}
         self.previous_cycle = None
         self.edge_inhibit = 0
@@ -581,6 +583,70 @@ def branch_taken(name, left, right):
             "BGE": left >= right, "BLTU": left < right, "BGEU": left >= right}[name]
 
 
+def decompress(insn):
+    def bits(high, low):
+        return (insn >> low) & ((1 << (high - low + 1)) - 1)
+
+    quadrant, funct3 = insn & 3, bits(15, 13)
+    rd, rs2 = bits(11, 7), bits(6, 2)
+    rs1p, rs2p = 8 + bits(9, 7), 8 + bits(4, 2)
+    immediate = signed((bits(12, 12) << 5) | rs2, 6)
+    if quadrant == 0:
+        if funct3 == 0:
+            value = (bits(10, 7) << 6) | (bits(12, 11) << 4) | (bits(5, 5) << 3) | (bits(6, 6) << 2)
+            return addi(rs2p, 2, value) if value else 0
+        value = (bits(5, 5) << 6) | (bits(12, 10) << 3) | (bits(6, 6) << 2)
+        if funct3 == 2:
+            return lw(rs2p, rs1p, value)
+        if funct3 == 6:
+            return sw(rs2p, rs1p, value)
+    elif quadrant == 1:
+        if funct3 == 0:
+            return addi(rd, rd, immediate)
+        if funct3 == 2:
+            return addi(rd, 0, immediate)
+        if funct3 == 3:
+            if rd == 2:
+                value = signed((bits(12, 12) << 9) | (bits(4, 3) << 7) | (bits(5, 5) << 6) |
+                               (bits(2, 2) << 5) | (bits(6, 6) << 4), 10)
+                return addi(2, 2, value) if value else 0
+            return ((immediate & 0xfffff) << 12) | (rd << 7) | 0x37 if immediate else 0
+        if funct3 in (1, 5):
+            value = signed((bits(12, 12) << 11) | (bits(8, 8) << 10) | (bits(10, 9) << 8) |
+                           (bits(6, 6) << 7) | (bits(7, 7) << 6) | (bits(2, 2) << 5) |
+                           (bits(11, 11) << 4) | (bits(5, 3) << 1), 12)
+            return jal(1 if funct3 == 1 else 0, value)
+        if funct3 in (6, 7):
+            value = signed((bits(12, 12) << 8) | (bits(6, 5) << 6) | (bits(2, 2) << 5) |
+                           (bits(11, 10) << 3) | (bits(4, 3) << 1), 9)
+            return branch(rs1p, 0, value, funct3 == 7)
+        if funct3 == 4:
+            sub = bits(11, 10)
+            if sub == 2:
+                return alu_immediate("ANDI", rs1p, rs1p, immediate)
+            if bits(12, 12):
+                return 0
+            if sub < 2:
+                return alu_immediate("SRAI" if sub else "SRLI", rs1p, rs1p, rs2)
+            return alu_register(("SUB", "XOR", "OR", "AND")[bits(6, 5)], rs1p, rs1p, rs2p)
+    elif quadrant == 2:
+        if funct3 == 0:
+            return 0 if bits(12, 12) else alu_immediate("SLLI", rd, rd, rs2)
+        if funct3 == 2:
+            value = (bits(3, 2) << 6) | (bits(12, 12) << 5) | (bits(6, 4) << 2)
+            return lw(rd, 2, value) if rd else 0
+        if funct3 == 6:
+            value = (bits(8, 7) << 6) | (bits(12, 9) << 2)
+            return sw(rs2, 2, value)
+        if funct3 == 4:
+            if not rs2:
+                if bits(12, 12) and not rd:
+                    return 0x00100073
+                return jalr(bits(12, 12), rd) if rd else 0
+            return reg_op(rd, rd if bits(12, 12) else 0, rs2)
+    return 0
+
+
 class Code:
     def __init__(self, address):
         self.address = address
@@ -611,6 +677,26 @@ class Code:
         self.emit(branch(register, 29, cfg.mtvec_reset - self.pc, True))
 
 
+class MixedCode(Code):
+    def __init__(self, address):
+        super().__init__(address)
+        self.data = bytearray()
+
+    @property
+    def pc(self):
+        return self.address + len(self.data)
+
+    def emit(self, instruction):
+        pc = self.pc
+        self.data.extend(struct.pack("<I", instruction & MASK))
+        return pc
+
+    def emit16(self, instruction):
+        pc = self.pc
+        self.data.extend(struct.pack("<H", instruction))
+        return pc
+
+
 @dataclass
 class Fixture:
     elf: bytes
@@ -635,20 +721,21 @@ def fixture(cfg, code, probe=None, initial=None, observe_regs=(), handler=None, 
     spans = [(cfg.reset_pc, cfg.reset_pc + 4)]
     for block in (handler, code, *extra_blocks):
         offset = block.address - cfg.ram_base
-        check(block.address % 4 == 0 and offset >= 0 and block.pc <= cfg.ram_base + len(text),
+        check(block.address % 2 == 0 and offset >= 0 and block.pc <= cfg.ram_base + len(text),
               "fixture text overflow/unaligned block")
         check(all(block.pc <= start or block.address >= end for start, end in spans),
               "fixture reset/handler/text/extra block overlap")
         spans.append((block.address, block.pc))
-        for index, instruction in enumerate(block.words):
-            struct.pack_into("<I", text, offset + index * 4, instruction)
+        contents = block.data if isinstance(block, MixedCode) else b"".join(struct.pack("<I", word) for word in block.words)
+        text[offset:offset + len(contents)] = contents
     data = bytearray(0x900)
     for address, value in (initial or {}).items():
         offset = address - cfg.test_tohost
         check(0 <= offset <= len(data) - 4 and offset % 4 == 0, "fixture data outside file-backed RAM")
         struct.pack_into("<I", data, offset, value & MASK)
     ident = b"\x7fELF\x01\x01\x01" + bytes(9)
-    header = struct.pack("<16sHHIIIIIHHHHHH", ident, 2, 243, 1, cfg.reset_pc, 52, 0, 0, 52, 32, 2, 0, 0, 0)
+    header = struct.pack("<16sHHIIIIIHHHHHH", ident, 2, 243, 1, cfg.reset_pc, 52, 0,
+                         int(isinstance(code, MixedCode) or isinstance(handler, MixedCode)), 52, 32, 2, 0, 0, 0)
     text_offset = 0x100
     data_offset = text_offset + len(text)
     phdrs = (struct.pack("<IIIIIIII", 1, text_offset, cfg.ram_base, cfg.ram_base, len(text), len(text), 5, 4) +
@@ -796,13 +883,27 @@ def reference(cfg, image, fault=None, fault_addr=None, reset_after=None, event_l
                           f"missing/delayed IRQ: boundary={boundary}, expected cause={cause:#x}, event={boundary + 1}")
                     irq_boundaries.append({"boundary": boundary, "cause": cause, "pc": pc, "pending": pending})
                     raise Trap(cause, 0)
-            if not cfg.contains(pc):
+            if not cfg.contains(pc, 2):
                 raise Trap(1, pc)
             fetched = True
             if bus("fetch", pc, pc):
                 raise Trap(1, pc)
-            insn = read(pc)
-            event.update(event_insn_valid=1, event_insn=insn)
+            raw = struct.unpack_from("<H", ram, pc - cfg.ram_base)[0]
+            length = 2
+            if raw & 3 != 3:
+                insn = decompress(raw)
+            elif raw & 0x1f == 0x1f:
+                insn = 0
+            else:
+                second = (pc + 2) & MASK
+                if not cfg.contains(second, 2):
+                    raise Trap(1, second)
+                if bus("fetch", second, pc):
+                    raise Trap(1, second)
+                raw |= struct.unpack_from("<H", ram, second - cfg.ram_base)[0] << 16
+                insn, length = raw, 4
+            next_pc = (pc + length) & MASK
+            event.update(event_insn_valid=1, event_insn=raw)
             op, rd = insn & 127, (insn >> 7) & 31
             rs1, rs2 = (insn >> 15) & 31, (insn >> 20) & 31
             imm_i = signed(insn >> 20, 12)
@@ -858,11 +959,11 @@ def reference(cfg, image, fault=None, fault_addr=None, reset_after=None, event_l
                 else:
                     target = ((registers[rs1] + imm_i) & MASK) & ~1
                 if taken:
-                    if target & 3:
+                    if target & 1:
                         raise Trap(0, target)
                     next_pc = target
                 if op != 0x63:
-                    rd_value = (pc + 4) & MASK
+                    rd_value = (pc + length) & MASK
             elif op == 0x2F:
                 address, source = registers[rs1], registers[rs2]
                 is_lr, is_sc = name == "LR.W", name == "SC.W"
@@ -1616,7 +1717,7 @@ def malformed_images(valid, cfg):
         "elf64": changed(4, 2, "B"), "big_endian": changed(5, 2, "B"),
         "ident_version": changed(6, 2, "B"), "wrong_type": changed(16, 3, "H"),
         "wrong_machine": changed(18, 62, "H"), "wrong_version": changed(20, 2),
-        "wrong_entry": changed(24, cfg.reset_pc + 4), "compressed_flag": changed(36, 1),
+        "wrong_entry": changed(24, cfg.reset_pc + 4), "compressed_with_tso_flag": changed(36, 0x11),
         "float_abi": changed(36, 4), "rve_flag": changed(36, 8), "unknown_flags": changed(36, 0x80000000),
         "header_size": changed(40, 51, "H"), "ph_entry_size": changed(42, 31, "H"),
         "no_phdrs": changed(44, 0, "H"), "extended_phnum": changed(44, 0xFFFF, "H"),
@@ -1773,14 +1874,15 @@ def rv32i_directed(runner, cfg):
         for taken in (False, True):
             left, right = next((left, right) for left, right in ((0x80000000, 1), (1, 0x80000000))
                                if branch_taken(name, left, right) == taken)
-            code = Code(cfg.text)
+            code = MixedCode(cfg.text)
             code.li(1, left)
             code.li(2, right)
-            pc = code.emit(branch(1, 2, 2, name=name))
+            code.emit(branch(1, 2, 6, name=name))
+            code.emit16(0x0001)
+            code.emit16(0x0001)
             code.finish(cfg)
-            runner.case(f"rv32i_{name.lower()}_{'taken' if taken else 'untaken'}_pc_plus_2",
-                        fixture(cfg, code, observe_regs=(1, 2)), req=5, rsp=11,
-                        expected_outcome="fail" if taken else "pass", trap=(pc, 0, pc + 2) if taken else None)
+            runner.case(f"rv32i_{name.lower()}_{'taken' if taken else 'untaken'}_halfword_target",
+                        fixture(cfg, code, observe_regs=(1, 2)), req=5, rsp=11)
     vectors = []
     values = {1: (0, 1, 0x7F, 0x80, 0xFF), 2: (0, 1, 0x7FFF, 0x8000, 0xFFFF), 4: BOUNDARIES}
     for name, (_, width, _) in LOADS.items():
@@ -1988,7 +2090,7 @@ def emit_csr_address(code, cfg, address):
     for counter in (0xB00, 0xB80, 0xB02, 0xB82):
         code.emit(csr_instruction("CSRRW", 0, counter))
     code.emit(csr_instruction("CSRRS", 2, address))
-    value = {0x300: 0x1800, 0x301: 0x40000101, 0x305: cfg.mtvec_reset, 0x320: 5}.get(address, 0)
+    value = {0x300: 0x1800, 0x301: 0x40000105, 0x305: cfg.mtvec_reset, 0x320: 5}.get(address, 0)
     code.expect(cfg, 2, value)
 
 
@@ -2024,10 +2126,10 @@ def csr_directed(runner, cfg):
     run_csr_vectors(runner, cfg, "address_map", addresses, emit_csr_address)
     stubs = [0x310, 0x344, *range(0xB03, 0xB20), *range(0xB83, 0xBA0), *range(0x323, 0x340)]
     run_csr_vectors(runner, cfg, "zero_stubs", [(address, name) for address in stubs for name in CSR_OPS], emit_csr_stub)
-    masks = [(0x301, value, 0x40000101) for value in (0, MASK, 0x40000100, 0x80000000)]
+    masks = [(0x301, value, 0x40000105) for value in (0, MASK, 0x40000100, 0x80000000)]
     for value in (0, MASK, 0x888, 0x1800, 0x80, 8, 5, 2, *(1 << bit for bit in range(32))):
         masks += [(0x300, value, 0x1800 | (value & 0x88)), (0x304, value, value & 0x888),
-                  (0x320, value, value & 5), (0x341, value, value & 0xFFFFFFFC),
+                  (0x320, value, value & 5), (0x341, value, value & 0xFFFFFFFE),
                   (0x305, value, value & 0xFFFFFFFC)]
     for interrupt in (0, 0x80000000):
         for cause in (*range(32), *(1 << bit | 3 for bit in range(5, 31)), 0x7FFFFFFF):
@@ -2108,15 +2210,16 @@ def csr_traps(runner, cfg):
                 runner.case(baseline.replace("_zero", "_stalled"), image, req=11, rsp=17,
                             trap=(pc, 11 if instruction == 0x73 else 2, 0), same_as=baseline)
     for status in (0, 8, 0x80, 0x88):
-        code = Code(cfg.text)
+        code = MixedCode(cfg.text)
         for address, value in ((0x300, status), (0x340, MASK), (0x342, 7), (0x343, 0x12345678)):
             code.li(1, value)
             code.emit(csr_instruction("CSRRW", 0, address, 1))
-        target = code.pc + 20
-        code.li(1, target | 3)
+        target = code.pc + 22
+        code.li(1, target | 1)
         code.emit(csr_instruction("CSRRW", 0, 0x341, 1))
         code.emit(0x30200073)
         code.emit(0)
+        code.emit16(0x0001)
         for address, value in ((0x300, 0x1880 | ((status & 0x80) >> 4)), (0x341, target),
                                (0x340, MASK), (0x342, 7), (0x343, 0x12345678)):
             code.emit(csr_instruction("CSRRS", 2, address))
@@ -2126,7 +2229,7 @@ def csr_traps(runner, cfg):
         runner.case(f"csr_direct_mret_{status:02x}", fixture(cfg, code), req=9, rsp=13)
     outside = (cfg.ram_base + cfg.ram_bytes) & MASK
     code = Code(cfg.text)
-    code.li(1, outside | 3)
+    code.li(1, outside | 1)
     code.emit(csr_instruction("CSRRW", 0, 0x341, 1))
     code.emit(csr_instruction("CSRRWI", 0, 0x300, 8))
     code.emit(0x30200073)
@@ -2308,11 +2411,10 @@ def counter_reset_fixture(cfg):
 
 
 def csr_counters(runner, cfg):
-    # Consecutive CSR COMMIT edges are 6 cycles apart with zero stalls; the second low-half write
-    # occurs with pre-edge low half 0xffffffff and must suppress the entire counter's automatic carry.
+    # Zero-stall CSR commits are nine clocks apart; the second write must suppress the pre-edge carry.
     code = Code(cfg.text)
     code.emit(csr_instruction("CSRRWI", 0, 0xB80, 7))
-    code.li(1, 0xFFFFFFFA)
+    code.li(1, 0xFFFFFFF7)
     code.emit(csr_instruction("CSRRW", 0, 0xB00, 1))
     code.emit(csr_instruction("CSRRWI", 2, 0xB00, 0))
     code.emit(csr_instruction("CSRRS", 3, 0xB80))
@@ -2984,7 +3086,7 @@ def check_fault_reservation_probe(cfg, events, requests, timings=None):
           cfg.mtvec_reset <= readback["event_pc_before"] < cfg.text and
           all(event["event_insn"] != 0x30200073 for event in events[trap_index + 1:read_index + 1]),
           "handler readback must prove unchanged RAM before MRET")
-    check([request["kind"] for request in requests if request["pc"] == probe["event_pc_before"]] == ["fetch"],
+    check([request["kind"] for request in requests if request["pc"] == probe["event_pc_before"]] == ["fetch", "fetch"],
           "handler SC issued a data request")
     reserved_requests = [request for request in requests if request["addr"] == reserved]
     check([request["pc"] for request in reserved_requests] ==
@@ -3121,7 +3223,7 @@ def atomic_reset_fixture(cfg, amo):
     code.finish(cfg)
     patch_branch(code, second_boot, 4, 0, code.pc, "BNE")
     code.expect(cfg, 3, 0)
-    for address, value in ((0x300, 0x1800), (0x301, 0x40000101), (0x340, 0), (0x341, 0)):
+    for address, value in ((0x300, 0x1800), (0x301, 0x40000105), (0x340, 0), (0x341, 0)):
         code.emit(csr_instruction("CSRRS", 5, address))
         code.expect(cfg, 5, value)
     code.emit(atomic_instruction("SC.W", 3, 1, 2))
@@ -3450,7 +3552,203 @@ def reset_model_selftest(cfg):
     return reachable
 
 
+def c_immediate(base, value, mapping):
+    return base | sum(((value >> source) & 1) << dest for source, dest in mapping)
+
+
+def c_ci(funct3, rd, immediate, quadrant=1):
+    return c_immediate((funct3 << 13) | (rd << 7) | quadrant, immediate,
+                       ((5, 12), (4, 6), (3, 5), (2, 4), (1, 3), (0, 2)))
+
+
+def c_jump(offset, link=False):
+    return c_immediate(0x2001 if link else 0xa001, offset,
+                       ((11, 12), (10, 8), (9, 10), (8, 9), (7, 6), (6, 7),
+                        (5, 2), (4, 11), (3, 5), (2, 4), (1, 3)))
+
+
+def c_branch(rs1, offset, not_equal=False):
+    return c_immediate((0xe001 if not_equal else 0xc001) | ((rs1 - 8) << 7), offset,
+                       ((8, 12), (7, 6), (6, 5), (5, 2), (4, 11), (3, 10), (2, 4), (1, 3)))
+
+
+def compressed_suite(runner, cfg):
+    def run(name, code, **options):
+        image = fixture(cfg, code, initial=options.pop("initial", None), handler=options.pop("handler", None))
+        runner.case("compressed_" + name + "_zero", image, **options)
+        runner.case("compressed_" + name + "_stalled", image, seed=83, req=9, rsp=17,
+                    same_as="compressed_" + name + "_zero", **options)
+
+    def arithmetic(name, insn, register, before, after, setup=None):
+        code = MixedCode(cfg.text)
+        code.emit16(0x0001)
+        if setup is not None:
+            setup(code)
+        code.li(register, before)
+        code.emit16(insn)
+        code.expect(cfg, register, after)
+        code.finish(cfg)
+        run(name, code)
+
+    for value in (-32, -1, 0, 1, 31):
+        arithmetic("addi_" + str(value), c_ci(0, 9, value), 9, 0x7fffffff, (0x7fffffff + value) & MASK)
+        arithmetic("li_" + str(value), c_ci(2, 31, value), 31, 77, value & MASK)
+        arithmetic("andi_" + str(value), c_ci(4, 4, value) | 0x800,
+                   12, 0x87654321, 0x87654321 & (value & MASK))
+        if value:
+            arithmetic("lui_" + str(value), c_ci(3, 3, value), 3, 77, (value << 12) & MASK)
+    for shift in (0, 1, 31):
+        arithmetic("slli_" + str(shift), c_ci(0, 31, shift, 2), 31, 0x80000003, (0x80000003 << shift) & MASK)
+        arithmetic("srli_" + str(shift), c_ci(4, 7, shift), 15, 0x80000003, 0x80000003 >> shift)
+        arithmetic("srai_" + str(shift), c_ci(4, 7, shift) | 0x400,
+                   15, 0x80000003, (signed(0x80000003, 32) >> shift) & MASK)
+    for index, name in enumerate(("SUB", "XOR", "OR", "AND")):
+        insn = 0x8c01 | (7 << 7) | (index << 5) | (6 << 2)
+        arithmetic(name.lower(), insn, 15, 0x80000000, alu_value(name, 0x80000000, 0x7fffffff),
+                   lambda code: code.li(14, 0x7fffffff))
+    arithmetic("mv", 0x8002 | (31 << 7) | (1 << 2), 31, 0, 0x12345678,
+               lambda code: code.li(1, 0x12345678))
+    arithmetic("add", 0x9002 | (31 << 7) | (31 << 2), 31, 0x80000001, 2)
+    for value in (-512, -16, 16, 496):
+        insn = c_immediate(0x6101, value, ((9, 12), (8, 4), (7, 3), (6, 5), (5, 2), (4, 6)))
+        arithmetic("addi16sp_" + str(value), insn, 2, cfg.data, cfg.data + value)
+    for value in (4, 16, 64, 1020):
+        insn = c_immediate(7 << 2, value, ((9, 10), (8, 9), (7, 8), (6, 7), (5, 12), (4, 11), (3, 5), (2, 6)))
+        arithmetic("addi4spn_" + str(value), insn, 15, 0, cfg.data + value, lambda code: code.li(2, cfg.data))
+    code = MixedCode(cfg.text)
+    for insn in (0x0001, c_ci(0, 0, -1), c_ci(2, 0, 31), c_ci(3, 0, 1),
+                 c_ci(0, 0, 1, 2), 0x8006, 0x9006):
+        code.emit16(insn)
+        code.expect(cfg, 0, 0)
+    code.finish(cfg)
+    run("hints", code)
+    for stack in (False, True):
+        for offset in ((0, 4, 252) if stack else (0, 4, 124)):
+            code = MixedCode(cfg.text)
+            code.emit16(0x0001)
+            code.li(2 if stack else 8, cfg.data)
+            code.li(15, 0x89abcdef)
+            if stack:
+                load_insn = c_immediate(0x4002 | (31 << 7), offset,
+                                       ((7, 3), (6, 2), (5, 12), (4, 6), (3, 5), (2, 4)))
+                store_insn = c_immediate(0xc002 | (15 << 2), offset,
+                                        ((7, 8), (6, 7), (5, 12), (4, 11), (3, 10), (2, 9)))
+            else:
+                mapping = ((6, 5), (5, 12), (4, 11), (3, 10), (2, 6))
+                load_insn = c_immediate(0x4000 | (7 << 2), offset, mapping)
+                store_insn = c_immediate(0xc000 | (7 << 2), offset, mapping)
+            code.emit16(store_insn)
+            code.emit16(load_insn)
+            code.expect(cfg, 31 if stack else 15, 0x89abcdef)
+            code.finish(cfg)
+            run(("stack" if stack else "compact") + "_memory_" + str(offset), code)
+    for link in (False, True):
+        for offset in (2, 6, 30):
+            code = MixedCode(cfg.text)
+            code.emit16(0x0001)
+            pc = code.emit16(c_jump(offset, link))
+            for _ in range((offset - 2) // 2):
+                code.emit16(0x9002)
+            if link:
+                code.expect(cfg, 1, pc + 2)
+            code.finish(cfg)
+            run(("jal" if link else "j") + "_forward_" + str(offset), code)
+        code = MixedCode(cfg.text)
+        code.emit16(c_jump(6))
+        target = code.emit16(c_jump(6))
+        code.emit16(0x9002)
+        pc = code.emit16(c_jump(target - code.pc, link))
+        if link:
+            code.expect(cfg, 1, pc + 2)
+        code.finish(cfg)
+        run("jal_backward" if link else "j_backward", code)
+    for not_equal in (False, True):
+        for taken in (False, True):
+            code = MixedCode(cfg.text)
+            code.li(8, int(taken == not_equal))
+            code.emit16(c_branch(8, 6, not_equal))
+            code.emit16(c_ci(2, 9, 7))
+            code.emit16(c_ci(2, 9, 9))
+            code.expect(cfg, 9, 0 if taken else 9)
+            code.finish(cfg)
+            run(("bnez" if not_equal else "beqz") + ("_taken" if taken else "_untaken"), code)
+    code = MixedCode(cfg.text)
+    code.emit16(c_ci(2, 8, 3))
+    loop = code.pc
+    code.emit16(c_ci(0, 8, -1))
+    code.emit16(c_branch(8, loop - code.pc, True))
+    code.expect(cfg, 8, 0)
+    code.finish(cfg)
+    run("branch_backward", code)
+    for link in (False, True):
+        for low in (0, 1):
+            code = MixedCode(cfg.text)
+            code.li(1, code.pc + 10 + low)
+            pc = code.emit16((0x9002 if link else 0x8002) | (1 << 7))
+            if link:
+                code.expect(cfg, 1, pc + 2)
+            code.finish(cfg)
+            run(("jalr_overlap" if link else "jr") + "_low_" + str(low), code)
+    illegal = (0x0000, 0x2000, 0x6000, 0x8000, 0xa000, 0xe000, 0x6101, 0x6181,
+               0x4002, 0x8002, 0x1002, 0x9001, 0x9401, 0x9c01, 0x9c21, 0x2002, 0x6002, 0xa002, 0xe002)
+    for insn in (*illegal, 0x9002):
+        code = MixedCode(cfg.text)
+        code.emit16(0x0001)
+        pc = code.emit16(insn)
+        code.finish(cfg)
+        run("trap_" + f"{insn:04x}", code, expected_outcome="fail", trap=(pc, 3 if insn == 0x9002 else 2, 0))
+    for instruction in (lw(5, 8), addi(5, 0, 9)):
+        code = MixedCode(cfg.text)
+        code.li(8, cfg.data)
+        code.emit16(0x0001)
+        pc = code.emit(instruction)
+        code.finish(cfg)
+        for half in (0, 2):
+            run("fetch_fault_" + f"{instruction:08x}_{half}", code, fault="fetch", fault_addr=pc + half,
+                expected_outcome="fail", trap=(pc, 1, pc + half))
+    for store_op in (False, True):
+        for address in (cfg.data + 2, cfg.ram_base + cfg.ram_bytes):
+            code = MixedCode(cfg.text)
+            code.li(8, address)
+            code.emit16(0x0001)
+            pc = code.emit16(0xc004 if store_op else 0x4004)
+            code.finish(cfg)
+            cause = (6 if store_op else 4) if address & 3 else (7 if store_op else 5)
+            run("memory_trap_" + str(store_op) + "_" + f"{address:08x}", code,
+                expected_outcome="fail", trap=(pc, cause, address))
+    code = MixedCode(cfg.text)
+    code.emit16(0x0001)
+    pc = code.emit16(0x9002)
+    code.expect(cfg, 5, pc)
+    code.finish(cfg)
+    handler = MixedCode(cfg.mtvec_reset)
+    handler.emit16(0x0001)
+    handler.emit(csr_instruction("CSRRS", 5, 0x341))
+    handler.emit(addi(6, 5, 2))
+    handler.emit(csr_instruction("CSRRW", 0, 0x341, 6))
+    handler.emit(0x30200073)
+    run("ebreak_mret", code, handler=handler, trap=(pc, 3, 0))
+    for insn, cause in ((0x9002, 3), (0x0013, 1)):
+        end = cfg.ram_base + cfg.ram_bytes
+        code = MixedCode(cfg.text)
+        code.li(8, end - 2)
+        code.emit16(0x8402)
+        image = fixture(cfg, code)
+        elf = bytearray(image.elf)
+        offset = len(elf)
+        struct.pack_into("<H", elf, 44, 3)
+        struct.pack_into("<IIIIIIII", elf, 116, 1, offset, end - 2, end - 2, 2, 2, 5, 2)
+        elf.extend(struct.pack("<H", insn))
+        image.ram[-2:] = struct.pack("<H", insn)
+        image = Fixture(bytes(elf), image.ram)
+        for stalled in (False, True):
+            runner.case("compressed_ram_end_" + str(cause) + "_" + str(stalled), image,
+                        req=7 if stalled else 0, rsp=11 if stalled else 0, expected_outcome="fail",
+                        trap=(end - 2, cause, end if cause == 1 else 0))
+
+
 def run_suite(runner, cfg):
+    compressed_suite(runner, cfg)
     boot = boot_fixture(cfg)
     runner.case("boot_zero_stalls", boot, seed=0)
     for seed, req, rsp in ((1, 3, 5), (7, 11, 13), (42, 31, 31), (MASK, 0, 17),
@@ -3492,7 +3790,7 @@ def run_suite(runner, cfg):
         "reserved_load_x0": 0x00003003, "reserved_store": 0x00003023,
         "reserved_branch_3": 0x00003063, "reserved_load_6": 0x00006003,
         "reserved_load_7": 0x00007003,
-        **BASELINE_ATOMIC_ILLEGAL, "compressed_word": 0x00000001,
+        **BASELINE_ATOMIC_ILLEGAL, "compressed_word": 0x00000000,
         "long_encoding": 0x0000001F, "zero_word": 0, "all_ones": MASK,
     }
     for funct3 in (1, 2, 3, 5, 6, 7):
@@ -3532,26 +3830,31 @@ def run_suite(runner, cfg):
         runner.case(name, image, expected_outcome="fail", trap=(pc, cause, 0))
     for not_equal in (False, True):
         for taken in (False, True):
-            code = Code(cfg.text)
+            code = MixedCode(cfg.text)
             code.emit(addi(1, 0, int(taken == not_equal)))
-            pc = code.emit(branch(0, 1, 2, not_equal))
+            code.emit(branch(0, 1, 6, not_equal))
+            code.emit16(0x0001)
+            code.emit16(0x0001)
             code.finish(cfg)
-            runner.case(f"{'bne' if not_equal else 'beq'}_{'taken' if taken else 'untaken'}_pc_plus_2",
-                        fixture(cfg, code), expected_outcome="fail" if taken else "pass",
-                        trap=(pc, 0, pc + 2) if taken else None)
-    image, pc = single_fixture(cfg, jal(5, 2), lambda code: code.li(5, 0x12345678), observe_regs=(5,))
-    runner.case("jal_misaligned_no_link", image, expected_outcome="fail", trap=(pc, 0, pc + 2))
+            runner.case(f"{'bne' if not_equal else 'beq'}_{'taken' if taken else 'untaken'}_halfword_target",
+                        fixture(cfg, code))
+    code = MixedCode(cfg.text)
+    pc = code.emit(jal(5, 6))
+    code.emit16(0x9002)
+    code.expect(cfg, 5, pc + 4)
+    code.finish(cfg)
+    runner.case("jal_halfword_target_link", fixture(cfg, code))
     for low in (0, 1, 2, 3):
-        code = Code(cfg.text)
+        code = MixedCode(cfg.text)
         target = cfg.text + 16
         code.li(5, target + low)
         pc = code.emit(jalr(5, 5))
         code.emit(0)
+        code.emit16(0x0001)
+        code.emit16(0x0001)
         code.expect(cfg, 5, pc + 4)
         code.finish(cfg)
-        runner.case(f"jalr_overlap_low_{low}", fixture(cfg, code, observe_regs=(5,)),
-                    expected_outcome="fail" if low & 2 else "pass",
-                    trap=(pc, 0, target + 2) if low & 2 else None)
+        runner.case(f"jalr_overlap_low_{low}", fixture(cfg, code, observe_regs=(5,)))
     outside = (cfg.ram_base + cfg.ram_bytes) & MASK
     code = Code(cfg.text)
     code.li(1, outside)
@@ -3623,8 +3926,11 @@ def firmware_suite(runner, cfg):
 
 def baseline_inventory(results):
     names = sorted(item["name"] for item in results
-                   if not item["name"].startswith(("platform_", "cli_irq_", "required_", "atomic_", "robust_", "firmware_")))
-    digest = hashlib.sha256("\n".join(names).encode()).hexdigest()
+                   if not item["name"].startswith(("platform_", "cli_irq_", "required_", "atomic_", "robust_", "firmware_", "compressed_")))
+    replacements = {"jal_halfword_target_link": "jal_misaligned_no_link",
+                    "elf_compressed_with_tso_flag": "elf_compressed_flag"}
+    legacy_names = sorted(replacements.get(name, name.replace("_halfword_target", "_pc_plus_2")) for name in names)
+    digest = hashlib.sha256("\n".join(legacy_names).encode()).hexdigest()
     return {"name": "required_baseline_inventory", "status": "pass" if len(names) == BASELINE_CASES and
             digest == BASELINE_INVENTORY_SHA256 else "fail", "case_count": len(names),
             "required_count": BASELINE_CASES, "sha256": digest, "required_sha256": BASELINE_INVENTORY_SHA256}
@@ -3763,8 +4069,8 @@ def atomic_model_selftest(cfg):
             pass
         else:
             raise AssertionError("invalid AMO phase timing accepted")
-    for phase, kinds in (("lr_read", ["fetch", "load"]), ("amo_read", ["fetch", "load"]),
-                         ("amo_write", ["fetch", "load", "store"]), ("sc_write", ["fetch", "store"])):
+    for phase, kinds in (("lr_read", ["fetch", "fetch", "load"]), ("amo_read", ["fetch", "fetch", "load"]),
+                         ("amo_write", ["fetch", "fetch", "load", "store"]), ("sc_write", ["fetch", "fetch", "store"])):
         image, pc = atomic_fault_fixture(cfg, phase)
         expected = reference(cfg, image, fault="load" if phase.endswith("read") else "store", fault_addr=cfg.data)
         check([r["kind"] for r in expected.requests if r["pc"] == pc] == kinds, "fault phase bus sequence")
@@ -3778,7 +4084,7 @@ def atomic_model_selftest(cfg):
         expected = reference(cfg, atomic_reservation_fixture(cfg, mode))
         for event in expected.events:
             if event["event_mem_kind"] == 4 and event["event_mem_wmask"] == 0:
-                check([r["kind"] for r in expected.requests if r["pc"] == event["event_pc_before"]] == ["fetch"],
+                check([r["kind"] for r in expected.requests if r["pc"] == event["event_pc_before"]] == ["fetch", "fetch"],
                       "failed SC made a physical data request")
     for amo in (False, True):
         image, nth = atomic_reset_fixture(cfg, amo)
@@ -3786,8 +4092,8 @@ def atomic_model_selftest(cfg):
         after = [e for e in expected.events if e["epoch"] == 1 and e["event_mem_kind"] in (3, 4, 5)]
         check(after[0]["event_mem_kind"] == 4 and after[0]["event_rd_data"] == 1 and
               expected.counts["cancelled_requests"] == 1, "reset did not expose SC before any fresh LR")
-    check(csr_normalize(0x301, MASK) == 0x40000101 and not (0x40000101 & ((1 << 12) | (1 << 2))),
-          "misa must advertise exactly RV32 I+A, without M or C")
+    check(csr_normalize(0x301, MASK) == 0x40000105 and not (0x40000105 & (1 << 12)),
+          "misa must advertise exactly RV32 I+A+C, without M")
 
 
 def fixture_selftest(cfg):
@@ -3834,10 +4140,17 @@ def main():
     parser.add_argument("--sim", type=Path)
     parser.add_argument("--build-dir", type=Path)
     parser.add_argument("--self-test", action="store_true", help="in-memory fixture and oracle self-tests only; no RTL execution or file writes")
+    parser.add_argument("--compressed-vectors", type=Path, help="write exhaustive decompressor vectors under build/")
     parser.add_argument("--timeout", type=float, default=30.0, help="external process timeout in seconds per case")
     parser.add_argument("--random-seed", type=lambda text: int(text, 0), action="append", default=[],
                         help="append an extended-random program seed (repeatable; decimal or 0x hex); case names include the seed for reproducibility")
     args = parser.parse_args()
+    if args.compressed_vectors is not None:
+        path = args.compressed_vectors.resolve()
+        if ROOT / "build" not in path.parents:
+            parser.error("--compressed-vectors must be under build/")
+        path.write_text("".join(f"{decompress(insn):08x}\n" for insn in range(65536)))
+        return 0
     if any(not 0 <= seed < 1 << 32 for seed in args.random_seed):
         parser.error("--random-seed must be in 0..0xFFFFFFFF")
     if args.self_test:
@@ -3902,7 +4215,7 @@ def main():
     results = {
         "schema_version": 1, "suite": "kv32-rv32ia", "fixture_version": 5,
         "generator": "Standard-library RV32IA/Zicsr encoder and independent instruction/reservation/counter/IRQ/MMIO oracle",
-        "misa": 0x40000101, "baseline_atomic_illegal_replacements": BASELINE_ATOMIC_ILLEGAL,
+        "misa": 0x40000105, "baseline_atomic_illegal_replacements": BASELINE_ATOMIC_ILLEGAL,
         "atomic_coverage": atomic_coverage, "robust_coverage": robust_coverage,
         "atomic_contract": {
             "first_pair": "mem_accept_cycle/mem_complete_cycle identify the FIRST data request: LR read, SC write, ordinary access, AMO read",
@@ -3938,7 +4251,7 @@ def main():
         "fixture_limits": {"text_bytes": TEXT_BYTES, "code_words": (TEXT_BYTES - 0x200) // 4,
                            "reference_event_limit": 2000, "sim_max_cycles_per_case": 100000,
                            "random_scratch_bytes": 64},
-        "limitations": ["Phase 5 expects misa=0x40000101 (RV32 I+A), six Zicsr operations, MRET and WFI-as-NOP; M/C/Zacas/Zabha remain excluded",
+        "limitations": ["Expects misa=0x40000105 (RV32 I+A+C), six Zicsr operations, MRET and WFI-as-NOP; M/Zacas/Zabha remain excluded",
                         "Independent Python oracle, not Sail/ACT4 integration or ISA compliance; no concurrent masters or external reservation invalidation",
                         "Independent C++ monitor reports full UART frame pin samples and bit-period errors; Python checks decoded/tx/fixed expectations and ready/backpressure timing",
                         "Preserve RAM/CSR reset-cancellation regressions; robust_ cases reset at arbitrary rising edges from actual baseline timing (request waits, outstanding RAM/MMIO, response-to-commit gaps, between AMO phases, mid-UART-frame) and rerun with random initialization",

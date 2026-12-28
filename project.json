@@ -4,6 +4,7 @@
   "sources": [
     "rtl/kv32_pkg.sv",
     "rtl/kv32_csr.sv",
+    "rtl/kv32_compressed.sv",
     "rtl/kv32_core.sv",
     "rtl/kv32_pma.sv",
     "rtl/kv32_mmio.sv",

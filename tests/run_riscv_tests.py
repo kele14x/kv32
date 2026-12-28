@@ -14,7 +14,7 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 REVISION = "61d7d4863db26c864aeeb84c8381b614b762085e"
 ENV_REVISION = "6de71edb142be36319e380ce782c3d1830c65d68"
-GROUPS = ("rv32ui", "rv32ua", "rv32mi")
+GROUPS = ("rv32ui", "rv32ua", "rv32uc", "rv32mi")
 EXCLUSIONS = {
     "rv32ui-p-fence_i": "Zifencei is not implemented.",
     "rv32ui-p-ma_data": "Requires successful misaligned data accesses; KV32 traps on misalignment.",
@@ -75,7 +75,7 @@ def build(args):
                 entry.update(status="skip", reason=EXCLUSIONS[test])
                 continue
             elf = elf_dir / (test + ".elf")
-            command = [str(compiler), "-fno-pie", "-no-pie", "-nostartfiles", "-march=rv32ia_zicsr",
+            command = [str(compiler), "-fno-pie", "-no-pie", "-nostartfiles", "-march=rv32iac_zicsr",
                        "-mabi=ilp32", "-mcmodel=medany", "-mno-relax", "-nostdlib", "-static",
                        "-Wl,--no-relax", "-I" + str(source / "env" / "p"),
                        "-I" + str(source / "isa" / "macros" / "scalar"),

@@ -1,7 +1,7 @@
 # KV32 M1 bare-metal boot firmware
 
 Spec 3.3 (boot layout / software ABI) and the 10.4 "Boot/software" test row.
-Cross-compiled with GNU GCC (`-march=rv32ia_zicsr -mabi=ilp32`), linked with GNU ld.
+Cross-compiled with GNU GCC (`-march=rv32iac_zicsr -mabi=ilp32`), linked with GNU ld.
 
 ## Build and run
 
@@ -39,5 +39,5 @@ inside RAM.
 ## Image audit
 
 `make firmware` audits the linked image (spec 3.3: audit the image, not only
-compiler flags): ELF flags must be 0 (no compressed/float/RVE/TSO) and the
-disassembly must contain no M/C/F/D instructions.
+compiler flags): ELF flags must be 0 or 1 (RVC allowed; no float/RVE/TSO),
+and the disassembly must contain no M/F/D instructions.

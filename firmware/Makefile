@@ -3,7 +3,7 @@ CROSS_COMPILE ?= riscv32-unknown-elf-
 CC := $(CROSS_COMPILE)gcc
 OBJDUMP := $(CROSS_COMPILE)objdump
 READELF := $(CROSS_COMPILE)readelf
-TARGET := -march=rv32ia_zicsr -mabi=ilp32
+TARGET := -march=rv32iac_zicsr -mabi=ilp32
 CFLAGS := $(TARGET) -O2 -ffreestanding -fno-builtin -nostdlib -Wall -Wextra -Werror \
           -mno-relax -msmall-data-limit=0 -fno-pie
 LDFLAGS := $(TARGET) -nostdlib -nostartfiles -static -no-pie -Wl,--no-relax \
@@ -38,12 +38,12 @@ $(OUT)/kv32-firmware.elf: $(OUT)/start.o $(OUT)/main.o link.ld
 	$(OBJDUMP) -d $@ > $(OUT)/kv32-firmware.dis
 
 # Image audit (spec 3.3: audit the linked image, not only compiler flags):
-# no compressed/float/M instructions may appear in the disassembly.
+# No floating-point or M instructions may appear in the disassembly.
 audit: $(OUT)/kv32-firmware.elf
-	@$(READELF) -h $< | grep -Eq 'Flags:.*0x0' || { echo "AUDIT FAIL: ELF flags"; exit 1; }
-	@if $(OBJDUMP) -d $< | grep -E '\t(c\.|f[a-z]+\.|mul|div|rem)' | grep -v '^\s*[0-9a-f]+ <'; then \
+	@$(READELF) -h $< | grep -Eq 'Flags:.*0x[01],' || { echo "AUDIT FAIL: ELF flags"; exit 1; }
+	@if $(OBJDUMP) -d $< | grep -E '\t(f[a-z]+\.|mul|div|rem)' | grep -v '^\s*[0-9a-f]+ <'; then \
 		echo "AUDIT FAIL: unsupported instruction in image"; exit 1; fi
-	@echo "audit ok: rv32ia_zicsr image, no M/C/F/D instructions"
+	@echo "audit ok: rv32iac_zicsr image, no M/F/D instructions"
 
 clean:
 	@echo "remove $(OUT) manually if desired (no destructive clean target)"

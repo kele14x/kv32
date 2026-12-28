@@ -22,6 +22,8 @@ import sys
 import tempfile
 import time
 
+from run_tests import decompress
+
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_SAIL_CONFIG = ROOT / "arch-test" / "kv32-rv32ia" / "sail.json"
 # The shared sail.json models the 16 MiB ACT RAM; the diff derives a per-run
@@ -177,6 +179,8 @@ def excluded_gpr_dests(kv_event):
 def dirty_sources(kv, sv, cfg, nd):
     """Source registers (rs1/rs2 fields) this instruction consumes, per opcode class."""
     insn = kv["event_insn"]
+    if insn & 3 != 3:
+        insn = decompress(insn)
     op = insn & 0x7F
     rs1, rs2 = (insn >> 15) & 31, (insn >> 20) & 31
     if op == 0x33:
@@ -323,7 +327,7 @@ def compare_case(kv_events, sail_events, cfg):
                     kv_bytes = [(kv["event_mem_wdata"] >> (8 * i)) & 0xFF
                                 for i in range(lane, lane + width)]
                     sail_bytes = [(sm["data"] >> (8 * i)) & 0xFF for i in range(width)]
-                    store_dirty = bool({(kv["event_insn"] >> 20) & 31} & (kv_dirty | sail_dirty))
+                    store_dirty = bool({kv["event_rs2_addr"]} & (kv_dirty | sail_dirty))
                     if sm["addr"] != kv["event_mem_addr"] or (kv_bytes != sail_bytes and not store_dirty):
                         problems.append(f"event {ki} pc={kv['event_pc_before']:#x}: store "
                                         f"{kv['event_mem_addr']:#x}:{kv_bytes} vs Sail {sm['addr']:#x}:{sail_bytes}")
@@ -472,6 +476,8 @@ def run_case(sail, config, case, run_dir, timeout, cfg):
             elif e.get("event_rd_write"):
                 nd_reads.discard(e["event_rd_addr"])
             insn = e["event_insn"]
+            if insn & 3 != 3:
+                insn = decompress(insn)
             if nd_reads and (insn & 0x7F) == 0x63 and \
                     (((insn >> 15) & 31) in nd_reads or ((insn >> 20) & 31) in nd_reads):
                 result["status"] = "skipped"

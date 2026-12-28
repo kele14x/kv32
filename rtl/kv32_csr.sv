@@ -71,7 +71,7 @@ module kv32_csr (
     csr_rdata = 32'b0;
     case (csr_addr)
       12'h300: csr_rdata = mstatus_q;
-      12'h301: csr_rdata = 32'h40000101;
+      12'h301: csr_rdata = 32'h40000105;
       12'h304: csr_rdata = mie_q;
       12'h305: csr_rdata = mtvec_q;
       12'h310: csr_rdata = 32'b0;
@@ -98,9 +98,10 @@ module kv32_csr (
     csr_wvalue = 32'b0;
     case (csr_addr)
       12'h300: csr_wvalue = 32'h00001800 | (csr_wdata & 32'h00000088);
-      12'h301: csr_wvalue = 32'h40000101;
+      12'h301: csr_wvalue = 32'h40000105;
       12'h304: csr_wvalue = csr_wdata & 32'h00000888;
-      12'h305, 12'h341: csr_wvalue = csr_wdata & 32'hfffffffc;
+      12'h305: csr_wvalue = csr_wdata & 32'hfffffffc;
+      12'h341: csr_wvalue = csr_wdata & 32'hfffffffe;
       12'h320: csr_wvalue = csr_wdata & 32'h00000005;
       12'h340, 12'h343, 12'hb00, 12'hb80, 12'hb02, 12'hb82:
         csr_wvalue = csr_wdata;
@@ -133,7 +134,7 @@ module kv32_csr (
 
     if (trap_enter) begin
       mstatus_d = 32'h00001800 | ((mstatus_q & 32'h00000008) << 4);
-      mepc_d = trap_pc & 32'hfffffffc;
+      mepc_d = trap_pc & 32'hfffffffe;
       mcause_d = trap_cause;
       mtval_d = trap_tval;
     end else if (mret) begin

@@ -26,7 +26,7 @@ module kv32_core #(
   typedef enum logic [3:0] {
     ST_BOUNDARY, ST_FETCH_REQ, ST_FETCH_WAIT, ST_DECODE, ST_EXECUTE,
     ST_MEMORY_REQ, ST_MEMORY_WAIT, ST_AMO_EXECUTE, ST_AMO_WRITE_REQ,
-    ST_AMO_WRITE_WAIT, ST_COMMIT, ST_TRAP
+    ST_AMO_WRITE_WAIT, ST_COMMIT, ST_TRAP, ST_FETCH_CHECK
   } state_t;
 
   typedef enum logic [5:0] {
@@ -46,8 +46,17 @@ module kv32_core #(
   state_t state_q;
   op_t op_q, decoded_op;
   logic [31:0] gpr_q [0:31];
-  logic [31:0] pc_q, inst_pc_q, inst_word_q;
-  logic inst_valid_q;
+  logic [31:0] pc_q, inst_pc_q, inst_word_q, inst_raw_q;
+  logic [2:0] inst_bytes_q;
+  logic inst_valid_q, fetch_second_q;
+  logic [15:0] fetch_halfword;
+  logic [31:0] compressed_word;
+  logic compressed_illegal;
+
+  assign fetch_halfword = req_q.addr[1] ? rsp.rdata[31:16] : rsp.rdata[15:0];
+  kv32_compressed u_compressed (
+    .insn(fetch_halfword), .expanded(compressed_word), .illegal(compressed_illegal)
+  );
   logic [4:0] rs1_addr_q, rs2_addr_q, rd_addr_q;
   logic [31:0] rs1_data_q, rs2_data_q;
   logic [31:0] immediate_q, decoded_immediate;
@@ -415,7 +424,7 @@ module kv32_core #(
       OP_SRA: alu_result = $signed(rs1_data_q) >>> rs2_data_q[4:0];
       OP_OR: alu_result = rs1_data_q | rs2_data_q;
       OP_AND: alu_result = rs1_data_q & rs2_data_q;
-      OP_JAL, OP_JALR: alu_result = inst_pc_q + 32'd4;
+      OP_JAL, OP_JALR: alu_result = inst_pc_q + {29'b0, inst_bytes_q};
       default: begin end
     endcase
   end
@@ -449,11 +458,17 @@ module kv32_core #(
       unique case (state_q)
         ST_BOUNDARY: begin
           if (!irq_eligible) begin
-            pma_valid = (pc_q[1:0] == 2'b00);
+            pma_valid = !pc_q[0];
             pma.addr = pc_q;
-            pma.size = 2'd2;
+            pma.size = 2'd1;
             pma.kind = PMA_FETCH;
           end
+        end
+        ST_FETCH_CHECK: begin
+          pma_valid = 1'b1;
+          pma.addr = inst_pc_q + 32'd2;
+          pma.size = 2'd1;
+          pma.kind = PMA_FETCH;
         end
         ST_FETCH_REQ, ST_MEMORY_REQ, ST_AMO_WRITE_REQ: req_valid = 1'b1;
         ST_FETCH_WAIT, ST_MEMORY_WAIT, ST_AMO_WRITE_WAIT: rsp_ready = 1'b1;
@@ -476,7 +491,7 @@ module kv32_core #(
       event_trace.order = order_q;
       event_trace.pc_before = inst_pc_q;
       event_trace.insn_valid = inst_valid_q;
-      event_trace.insn = inst_valid_q ? inst_word_q : 32'b0;
+      event_trace.insn = inst_valid_q ? inst_raw_q : 32'b0;
       event_trace.rs1_addr = rs1_addr_q;
       event_trace.rs2_addr = rs2_addr_q;
       event_trace.rs1_data = rs1_data_q;
@@ -534,6 +549,9 @@ module kv32_core #(
       pc_q <= RESET_PC;
       inst_pc_q <= '0;
       inst_word_q <= '0;
+      inst_raw_q <= '0;
+      inst_bytes_q <= 3'd2;
+      fetch_second_q <= 1'b0;
       inst_valid_q <= 1'b0;
       rs1_addr_q <= '0;
       rs2_addr_q <= '0;
@@ -561,6 +579,9 @@ module kv32_core #(
         ST_BOUNDARY: begin
           inst_pc_q <= pc_q;
           inst_word_q <= '0;
+          inst_raw_q <= '0;
+          inst_bytes_q <= 3'd2;
+          fetch_second_q <= 1'b0;
           inst_valid_q <= 1'b0;
           op_q <= OP_ILLEGAL;
           rs1_addr_q <= '0;
@@ -581,7 +602,7 @@ module kv32_core #(
             trap_interrupt_q <= 1'b1;
             trap_cause_q <= irq_cause;
             state_q <= ST_TRAP;
-          end else if (pc_q[1:0] != 2'b00) begin
+          end else if (pc_q[0]) begin
             trap_cause_q <= 32'd0;
             trap_tval_q <= pc_q;
             state_q <= ST_TRAP;
@@ -591,7 +612,18 @@ module kv32_core #(
             state_q <= ST_TRAP;
           end else begin
             req_q <= '{addr: pc_q, wdata: 32'b0, wstrb: 4'b0,
-                       size: 2'd2, write: 1'b0, instr: 1'b1};
+                       size: 2'd1, write: 1'b0, instr: 1'b1};
+            state_q <= ST_FETCH_REQ;
+          end
+        end
+        ST_FETCH_CHECK: begin
+          if (!pma_allow) begin
+            trap_cause_q <= 32'd1;
+            trap_tval_q <= inst_pc_q + 32'd2;
+            state_q <= ST_TRAP;
+          end else begin
+            req_q <= '{addr: inst_pc_q + 32'd2, wdata: 32'b0, wstrb: 4'b0,
+                       size: 2'd1, write: 1'b0, instr: 1'b1};
             state_q <= ST_FETCH_REQ;
           end
         end
@@ -602,12 +634,30 @@ module kv32_core #(
           if (rsp_fire) begin
             if (rsp.error) begin
               trap_cause_q <= 32'd1;
-              trap_tval_q <= inst_pc_q;
+              trap_tval_q <= req_q.addr;
               state_q <= ST_TRAP;
-            end else begin
-              inst_word_q <= rsp.rdata;
+            end else if (fetch_second_q) begin
+              inst_word_q <= {fetch_halfword, inst_raw_q[15:0]};
+              inst_raw_q <= {fetch_halfword, inst_raw_q[15:0]};
               inst_valid_q <= 1'b1;
               state_q <= ST_DECODE;
+            end else if (fetch_halfword[1:0] != 2'b11) begin
+              inst_word_q <= compressed_illegal ? 32'b0 : compressed_word;
+              inst_raw_q <= {16'b0, fetch_halfword};
+              inst_bytes_q <= 3'd2;
+              inst_valid_q <= 1'b1;
+              state_q <= ST_DECODE;
+            end else if (fetch_halfword[4:2] == 3'b111) begin
+              inst_word_q <= 32'b0;
+              inst_raw_q <= {16'b0, fetch_halfword};
+              inst_bytes_q <= 3'd2;
+              inst_valid_q <= 1'b1;
+              state_q <= ST_DECODE;
+            end else begin
+              inst_raw_q <= {16'b0, fetch_halfword};
+              inst_bytes_q <= 3'd4;
+              fetch_second_q <= 1'b1;
+              state_q <= ST_FETCH_CHECK;
             end
           end
         end
@@ -628,7 +678,7 @@ module kv32_core #(
           end
         end
         ST_EXECUTE: begin
-          next_pc_q <= inst_pc_q + 32'd4;
+          next_pc_q <= inst_pc_q + {29'b0, inst_bytes_q};
           result_q <= alu_result;
           case (op_q)
             OP_LUI, OP_AUIPC, OP_ADDI, OP_SLTI, OP_SLTIU, OP_XORI, OP_ORI, OP_ANDI,
@@ -649,7 +699,7 @@ module kv32_core #(
               state_q <= ST_COMMIT;
             end
             OP_BEQ, OP_BNE, OP_BLT, OP_BGE, OP_BLTU, OP_BGEU: begin
-              if (branch_taken && (control_target[1:0] != 2'b00)) begin
+              if (branch_taken && (control_target[0])) begin
                 trap_cause_q <= 32'd0;
                 trap_tval_q <= control_target;
                 state_q <= ST_TRAP;
@@ -659,7 +709,7 @@ module kv32_core #(
               end
             end
             OP_JAL, OP_JALR: begin
-              if (control_target[1:0] != 2'b00) begin
+              if (control_target[0]) begin
                 trap_cause_q <= 32'd0;
                 trap_tval_q <= control_target;
                 state_q <= ST_TRAP;
@@ -814,9 +864,9 @@ module kv32_core #(
       else $fatal(1, "RAM_BYTES must be word-aligned and at least 0x400");
     assert (RAM_LIMIT <= 33'h100000000)
       else $fatal(1, "RAM must not wrap the address space");
-    assert ((RESET_PC[1:0] == 2'b00) && (RESET_PC >= RAM_BASE)
-            && ((33'(RESET_PC) + 33'd4) <= RAM_LIMIT))
-      else $fatal(1, "RESET_PC must address a complete aligned RAM word");
+    assert (!RESET_PC[0] && (RESET_PC >= RAM_BASE)
+            && ((33'(RESET_PC) + 33'd2) <= RAM_LIMIT))
+      else $fatal(1, "RESET_PC must address a complete aligned RAM halfword");
     assert ((MTVEC_RESET[1:0] == 2'b00) && (MTVEC_RESET >= RAM_BASE)
             && ((33'(MTVEC_RESET) + 33'd4) <= RAM_LIMIT))
       else $fatal(1, "MTVEC_RESET must address a complete aligned RAM word");
@@ -1001,9 +1051,8 @@ module kv32_core #(
       end
       assert (gpr_q[0] == 32'b0)
         else $fatal(1, "x0 changed");
-      assert ((pc_q[1:0] == 2'b00) && (csr_mepc[1:0] == 2'b00)
-              && (csr_mtvec[1:0] == 2'b00))
-        else $fatal(1, "Architectural PC, bank mepc or mtvec is not word-aligned");
+      assert (!pc_q[0] && !csr_mepc[0] && (csr_mtvec[1:0] == 2'b00))
+        else $fatal(1, "PC/mepc is not halfword-aligned or mtvec is not word-aligned");
       assert (!rsp_valid || sim_outstanding_q)
         else $fatal(1, "Response without an outstanding request");
       assert (!req_valid || !sim_outstanding_q)
@@ -1014,15 +1063,16 @@ module kv32_core #(
         else $fatal(1, "Outstanding transaction disagrees with wait state");
       assert (!(req_fire && rsp_fire))
         else $fatal(1, "Request and response accepted on the same edge");
-      assert (!(req_valid && req.instr && sim_instruction_pending_q))
-        else $fatal(1, "Fetch while an instruction is pending");
+      assert (!(req_valid && req.instr && sim_instruction_pending_q)
+              || (fetch_second_q && !inst_valid_q && (req.addr == inst_pc_q + 32'd2)))
+        else $fatal(1, "Fetch is not the pending instruction's second halfword");
       assert (!req_valid || (req.size == 2'd0)
               || ((req.size == 2'd1) && (req.addr[0] == 1'b0))
               || ((req.size == 2'd2) && (req.addr[1:0] == 2'b00)))
         else $fatal(1, "Invalid size or misaligned bus request");
       if (req_valid && req.instr) begin
-        assert ((req.size == 2'd2) && !req.write && (req.wstrb == 4'b0))
-          else $fatal(1, "Instruction fetch is not a word read");
+        assert ((req.size == 2'd1) && !req.write && (req.wstrb == 4'b0))
+          else $fatal(1, "Instruction fetch is not a halfword read");
       end
       if (req_valid && !req.instr) begin
         assert (sim_instruction_pending_q && inst_valid_q && sim_memory_preflight_q

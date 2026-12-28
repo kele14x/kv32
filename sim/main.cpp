@@ -209,7 +209,7 @@ std::vector<uint8_t> load_elf(const std::string& path) {
     require(u16(16) == 2 && u16(18) == 243 && u32(20) == 1,
             "ELF must be an executable for RISC-V");
     require(u32(24) == kv32::RESET_PC, "ELF entry must equal RESET_PC");
-    require(u32(36) == 0, "unsupported RISC-V ELF flags (including compressed/float/RVE/TSO)");
+    require((u32(36) & ~1u) == 0, "unsupported RISC-V ELF flags (float/RVE/TSO)");
     require(u16(40) == 52, "invalid ELF header size");
     const uint32_t phoff = u32(28), shoff = u32(32);
     const uint16_t phnum = u16(44), shnum = u16(48), shstr = u16(50);
@@ -249,10 +249,10 @@ std::vector<uint8_t> load_elf(const std::string& path) {
         require(align <= 1 || ((align & (align - 1)) == 0 &&
                 (vaddr & (align - 1)) == (offset & (align - 1))), "invalid ELF PT_LOAD alignment");
         if ((flags & 1) && address <= kv32::RESET_PC &&
-            uint64_t(kv32::RESET_PC) + 4 <= uint64_t(address) + filesz) entry_loaded = true;
+            uint64_t(kv32::RESET_PC) + 2 <= uint64_t(address) + filesz) entry_loaded = true;
         segments.push_back({offset, address, filesz, memsz});
     }
-    require(!segments.empty() && entry_loaded, "RESET_PC must have four file-backed executable bytes");
+    require(!segments.empty() && entry_loaded, "RESET_PC must have two file-backed executable bytes");
     std::sort(segments.begin(), segments.end(), [](const Segment& a, const Segment& b) {
         return a.address < b.address;
     });
@@ -402,7 +402,7 @@ bool is_ram(const Request& r) {
 bool permitted(const Request& r) {
     const uint32_t bytes = width(r), lane = r.addr & 3;
     if (!bytes || (r.addr & (bytes - 1)) || lane + bytes > 4 ||
-        (r.instr && (r.write || r.size != 2))) return false;
+        (r.instr && (r.write || r.size != 1))) return false;
     const uint32_t mask = ((1u << bytes) - 1) << lane;
     if (r.write ? r.strobe != mask : r.strobe != 0) return false;
     if (is_ram(r)) return true;
@@ -477,6 +477,7 @@ class Simulator {
     uint64_t mem_write_accept_cycle_ = 0, mem_write_complete_cycle_ = 0;
     bool reset_pending_ = false, fetched_ = false, response_error_ = false, irq_level_ = false;
     uint32_t fetched_pc_ = 0, fetched_insn_ = 0;
+    bool fetch_partial_ = false;
 
     void evaluate() {
         top_.eval();
@@ -536,7 +537,8 @@ class Simulator {
         require(!response_error_ && !effect_, "new request before completed data instruction event");
         require(permitted(r), "misaligned or PMA-denied request escaped core preflight");
         if (r.instr) {
-            require(!fetched_ && !fetch_accept_cycle_ && data_phase_ == DataPhase::None &&
+            require(!fetched_ && (!fetch_accept_cycle_ ||
+                    (fetch_partial_ && r.addr == fetched_pc_ + 2)) && data_phase_ == DataPhase::None &&
                     !data_request_ && !amo_read_ && !mem_accept_cycle_ && !mem_complete_cycle_ &&
                     !mem_write_accept_cycle_ && !mem_write_complete_cycle_,
                     "fetch before previous instruction event");
@@ -568,7 +570,10 @@ class Simulator {
     void monitor_accept(const Request& r) {
         check_request(r);
         if (r.instr) {
-            fetch_accept_cycle_ = c_.cycles;
+            if (!fetch_partial_) {
+                fetch_accept_cycle_ = c_.cycles;
+                fetched_pc_ = r.addr;
+            }
         } else if (data_phase_ == DataPhase::AMOReadComplete) {
             require(c_.cycles > mem_complete_cycle_, "AMO write accepted on or before read completion");
             mem_write_accept_cycle_ = c_.cycles;
@@ -621,12 +626,20 @@ class Simulator {
             response_error_ = true;
             ++c_.error_responses;
         } else if (r.instr) {
-            require(!fetched_ && fetch_accept_cycle_ == p.accepted_cycle,
-                    "instruction completion without its accepted fetch");
-            fetched_ = true;
-            fetched_pc_ = r.addr;
-            fetched_insn_ = response.data;
-            atomic_ = atomic_kind(fetched_insn_);
+            require(!fetched_ && fetch_accept_cycle_ && r.size == 1 &&
+                    r.addr == fetched_pc_ + (fetch_partial_ ? 2u : 0u),
+                    "instruction completion without its accepted halfword fetch");
+            const uint32_t halfword = (response.data >> (8 * (r.addr & 3))) & 0xffff;
+            if (fetch_partial_) {
+                fetched_insn_ |= halfword << 16;
+                fetched_ = true;
+                fetch_partial_ = false;
+            } else {
+                fetched_insn_ = halfword;
+                fetch_partial_ = (halfword & 3) == 3 && (halfword & 0x1f) != 0x1f;
+                fetched_ = !fetch_partial_;
+            }
+            if (fetched_) atomic_ = atomic_kind(fetched_insn_);
         } else {
             uint32_t tohost = 0;
             if (r.write) {
@@ -829,7 +842,7 @@ class Simulator {
         data_request_.reset();
         atomic_ = AtomicKind::None;
         data_phase_ = DataPhase::None;
-        fetched_ = response_error_ = false;
+        fetched_ = fetch_partial_ = response_error_ = false;
         fetched_pc_ = fetched_insn_ = 0;
         fetch_accept_cycle_ = mem_accept_cycle_ = mem_complete_cycle_ = 0;
         mem_write_accept_cycle_ = mem_write_complete_cycle_ = 0;
@@ -876,7 +889,7 @@ class Simulator {
         data_request_.reset();
         atomic_ = AtomicKind::None;
         data_phase_ = DataPhase::None;
-        fetched_ = response_error_ = false;
+        fetched_ = fetch_partial_ = response_error_ = false;
         fetched_pc_ = fetched_insn_ = 0;
         fetch_accept_cycle_ = mem_accept_cycle_ = mem_complete_cycle_ = 0;
         mem_write_accept_cycle_ = mem_write_complete_cycle_ = 0;
