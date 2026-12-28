@@ -67,6 +67,7 @@ def build(args):
     elf_dir.mkdir(parents=True, exist_ok=True)
     tests = []
     for group in GROUPS:
+        march = "rv32iac_zicsr" if group == "rv32uc" else "rv32ia_zicsr"
         for name in test_names(source, group):
             test = f"{group}-p-{name}"
             entry = {"test": test, "group": group}
@@ -75,7 +76,7 @@ def build(args):
                 entry.update(status="skip", reason=EXCLUSIONS[test])
                 continue
             elf = elf_dir / (test + ".elf")
-            command = [str(compiler), "-fno-pie", "-no-pie", "-nostartfiles", "-march=rv32iac_zicsr",
+            command = [str(compiler), "-fno-pie", "-no-pie", "-nostartfiles", "-march=" + march,
                        "-mabi=ilp32", "-mcmodel=medany", "-mno-relax", "-nostdlib", "-static",
                        "-Wl,--no-relax", "-I" + str(source / "env" / "p"),
                        "-I" + str(source / "isa" / "macros" / "scalar"),

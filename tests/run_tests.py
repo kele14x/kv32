@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -703,7 +703,7 @@ class Fixture:
     ram: bytearray
 
 
-def fixture(cfg, code, probe=None, initial=None, observe_regs=(), handler=None, extra_blocks=()):
+def fixture(cfg, code, probe=None, initial=None, observe_regs=(), handler=None, extra_blocks=(), *, ram_end_halfword=None):
     text = bytearray(TEXT_BYTES)
     struct.pack_into("<I", text, cfg.reset_pc - cfg.ram_base, jal(0, cfg.text - cfg.reset_pc))
     if handler is None:
@@ -734,16 +734,24 @@ def fixture(cfg, code, probe=None, initial=None, observe_regs=(), handler=None, 
         check(0 <= offset <= len(data) - 4 and offset % 4 == 0, "fixture data outside file-backed RAM")
         struct.pack_into("<I", data, offset, value & MASK)
     ident = b"\x7fELF\x01\x01\x01" + bytes(9)
+    tail = b"" if ram_end_halfword is None else struct.pack("<H", ram_end_halfword)
     header = struct.pack("<16sHHIIIIIHHHHHH", ident, 2, 243, 1, cfg.reset_pc, 52, 0,
-                         int(isinstance(code, MixedCode) or isinstance(handler, MixedCode)), 52, 32, 2, 0, 0, 0)
+                         int(bool(tail) or isinstance(code, MixedCode) or isinstance(handler, MixedCode)),
+                         52, 32, 2 + bool(tail), 0, 0, 0)
     text_offset = 0x100
     data_offset = text_offset + len(text)
+    tail_address = cfg.ram_base + cfg.ram_bytes - len(tail)
+    data_memsz = min(0x1000, tail_address - cfg.test_tohost)
     phdrs = (struct.pack("<IIIIIIII", 1, text_offset, cfg.ram_base, cfg.ram_base, len(text), len(text), 5, 4) +
-             struct.pack("<IIIIIIII", 1, data_offset, cfg.test_tohost, cfg.test_tohost, len(data), 0x1000, 6, 4))
-    elf = header + phdrs + bytes(text_offset - len(header) - len(phdrs)) + text + data
+             struct.pack("<IIIIIIII", 1, data_offset, cfg.test_tohost, cfg.test_tohost, len(data), data_memsz, 6, 4))
+    if tail:
+        phdrs += struct.pack("<IIIIIIII", 1, data_offset + len(data), tail_address, tail_address, 2, 2, 5, 2)
+    elf = header + phdrs + bytes(text_offset - len(header) - len(phdrs)) + text + data + tail
     ram = bytearray(cfg.ram_bytes)
     ram[:len(text)] = text
     ram[0x1000:0x1000 + len(data)] = data
+    if tail:
+        ram[-2:] = tail
     return Fixture(bytes(elf), ram)
 
 
@@ -1283,7 +1291,8 @@ class Runner:
     def case(self, name, image, seed=1, req=0, rsp=0, fault=None, fault_addr=None, reset_after=None,
              expected_outcome="pass", trap=None, same_as=None, irq_start=None, irq_end=None,
              uart_expected=(), irq_causes=None, platform_tag=None, require_busy=False,
-              require_backpressure=False, wait_address=None, synchronous_first=False, atomic_window=None):
+             require_backpressure=False, wait_address=None, synchronous_first=False, atomic_window=None,
+             cancelled_store=None):
         options = ["--seed", str(seed), "--max-cycles", "100000", "--req-stall", str(req), "--rsp-stall", str(rsp)]
         if fault is not None:
             options += ["--fault", fault]
@@ -1303,6 +1312,9 @@ class Runner:
             expected = reference(self.cfg, image, fault, fault_addr, reset_after, timings=self.timings[name],
                                  irq_start=irq_start, irq_end=irq_end)
             check(expected.outcome == expected_outcome, "fixture oracle outcome differs from named expectation")
+            if cancelled_store is not None:
+                cancelled = [(r["kind"], r["addr"]) for r in expected.requests if r["cancelled"]]
+                check(cancelled == [("store", cancelled_store)], "reset did not cancel the intended store")
             check(report["outcome"] == expected_outcome, f"unexpected simulator outcome {report['outcome']}")
             check(result["returncode"] == (0 if expected_outcome == "pass" else 1), "unexpected exit status")
             check(report["seed"] == seed and report["req_stall"] == req and report["rsp_stall"] == rsp,
@@ -2400,7 +2412,8 @@ def counter_reset_fixture(cfg):
     code.emit(addi(2, 2, 1))
     code.emit(sw(2, 20))
     code.emit(sw(2, 20, 4))
-    reset_request = 1 + len(code.words) + 3
+    # The reset jump and each instruction use two fetch requests, plus one load and two stores.
+    reset_request = 2 * (1 + len(code.words)) + 3
     code.emit(lw(3, 20, 4))
     for address in (0xB00, 0xB80, 0xB02, 0xB82):
         code.emit(csr_instruction("CSRRS", 4, address))
@@ -2438,7 +2451,8 @@ def csr_counters(runner, cfg):
                         fault=fault, fault_addr=address)
     image, nth = counter_reset_fixture(cfg)
     for req, rsp in ((0, 0), (13, 29)):
-        runner.case(f"csr_counter_reset_pending_{req}_{rsp}", image, seed=71, req=req, rsp=rsp, reset_after=nth)
+        runner.case(f"csr_counter_reset_pending_{req}_{rsp}", image, seed=71, req=req, rsp=rsp, reset_after=nth,
+                    cancelled_store=cfg.data + 4)
     runner.case("csr_counter_reset_first_fetch", live, seed=59, req=11, rsp=17, reset_after=1)
 
 
@@ -3572,6 +3586,31 @@ def c_branch(rs1, offset, not_equal=False):
                        ((8, 12), (7, 6), (6, 5), (5, 2), (4, 11), (3, 10), (2, 4), (1, 3)))
 
 
+def compressed_ram_end_fixture(cfg, insn):
+    code = MixedCode(cfg.text)
+    code.li(8, cfg.ram_base + cfg.ram_bytes - 2)
+    code.emit16(0x8402)
+    return fixture(cfg, code, ram_end_halfword=insn)
+
+
+def elf_entry_fixture(cfg, width, filesz):
+    code = Code(cfg.text)
+    code.finish(cfg)
+    image = fixture(cfg, code)
+    elf = bytearray(image.elf)
+    jump_offset = cfg.text - cfg.reset_pc
+    entry = struct.pack("<H", c_jump(jump_offset)) if width == 2 else struct.pack("<I", jal(0, jump_offset))
+    text_offset, = struct.unpack_from("<I", elf, 52 + 4)
+    # Give the entry its own segment so later executable code cannot supply missing bytes.
+    struct.pack_into("<I", elf, 36, int(width == 2))
+    struct.pack_into("<H", elf, 44, 3)
+    struct.pack_into("<IIIIIII", elf, 52 + 4, text_offset + 4, cfg.reset_pc + 4, cfg.reset_pc + 4,
+                     TEXT_BYTES - 4, TEXT_BYTES - 4, 5, 4)
+    struct.pack_into("<IIIIIIII", elf, 116, 1, text_offset, cfg.reset_pc, cfg.reset_pc, filesz, 4, 5, 4)
+    elf[text_offset:text_offset + 4] = image.ram[:4] = entry[:filesz].ljust(4, b"\0")
+    return Fixture(bytes(elf), image.ram)
+
+
 def compressed_suite(runner, cfg):
     def run(name, code, **options):
         image = fixture(cfg, code, initial=options.pop("initial", None), handler=options.pop("handler", None))
@@ -3683,8 +3722,10 @@ def compressed_suite(runner, cfg):
     for link in (False, True):
         for low in (0, 1):
             code = MixedCode(cfg.text)
-            code.li(1, code.pc + 10 + low)
+            code.emit16(0x0001)
+            code.li(1, code.pc + 12 + low)
             pc = code.emit16((0x9002 if link else 0x8002) | (1 << 7))
+            code.emit16(0x9002)  # C.EBREAK must be skipped.
             if link:
                 code.expect(cfg, 1, pc + 2)
             code.finish(cfg)
@@ -3730,17 +3771,7 @@ def compressed_suite(runner, cfg):
     run("ebreak_mret", code, handler=handler, trap=(pc, 3, 0))
     for insn, cause in ((0x9002, 3), (0x0013, 1)):
         end = cfg.ram_base + cfg.ram_bytes
-        code = MixedCode(cfg.text)
-        code.li(8, end - 2)
-        code.emit16(0x8402)
-        image = fixture(cfg, code)
-        elf = bytearray(image.elf)
-        offset = len(elf)
-        struct.pack_into("<H", elf, 44, 3)
-        struct.pack_into("<IIIIIIII", elf, 116, 1, offset, end - 2, end - 2, 2, 2, 5, 2)
-        elf.extend(struct.pack("<H", insn))
-        image.ram[-2:] = struct.pack("<H", insn)
-        image = Fixture(bytes(elf), image.ram)
+        image = compressed_ram_end_fixture(cfg, insn)
         for stalled in (False, True):
             runner.case("compressed_ram_end_" + str(cause) + "_" + str(stalled), image,
                         req=7 if stalled else 0, rsp=11 if stalled else 0, expected_outcome="fail",
@@ -3790,7 +3821,7 @@ def run_suite(runner, cfg):
         "reserved_load_x0": 0x00003003, "reserved_store": 0x00003023,
         "reserved_branch_3": 0x00003063, "reserved_load_6": 0x00006003,
         "reserved_load_7": 0x00007003,
-        **BASELINE_ATOMIC_ILLEGAL, "compressed_word": 0x00000000,
+        **BASELINE_ATOMIC_ILLEGAL, "compressed_word": 0x00004042,
         "long_encoding": 0x0000001F, "zero_word": 0, "all_ones": MASK,
     }
     for funct3 in (1, 2, 3, 5, 6, 7):
@@ -3816,6 +3847,7 @@ def run_suite(runner, cfg):
             if (funct3, reserved) not in OP_IMM.values():
                 illegal[f"{name.lower()}_funct7_bit_{bit}_x0"] = (
                     (reserved << 25) | (31 << 20) | (1 << 15) | (funct3 << 12) | 0x13)
+    check(len(set(illegal.values())) == len(illegal), "duplicate illegal instruction fixture encoding")
     for name, instruction in illegal.items():
         check(mnemonic(instruction) is None or
               (mnemonic(instruction) in CSR_OPS and instruction >> 20 not in CSR_ADDRESSES),
@@ -3892,6 +3924,11 @@ def run_suite(runner, cfg):
     runner.watchdog(fixture(cfg, code))
     for name, data in malformed_images(boot.elf, cfg).items():
         runner.reject(name, data)
+    for width in (2, 4):
+        name = f"elf_entry_width_{width * 8}"
+        runner.case(name, elf_entry_fixture(cfg, width, width))
+        for filesz in range(width // 2, width):
+            runner.reject(f"entry_width_{width * 8}_with_{filesz}_file_bytes", elf_entry_fixture(cfg, width, filesz).elf)
     runner.invalid_cli(boot)
     rv32i_directed(runner, cfg)
     rv32i_faults(runner, cfg)
@@ -3926,7 +3963,8 @@ def firmware_suite(runner, cfg):
 
 def baseline_inventory(results):
     names = sorted(item["name"] for item in results
-                   if not item["name"].startswith(("platform_", "cli_irq_", "required_", "atomic_", "robust_", "firmware_", "compressed_")))
+                   if not item["name"].startswith(("platform_", "cli_irq_", "required_", "atomic_", "robust_",
+                                                   "firmware_", "compressed_", "elf_entry_width_")))
     replacements = {"jal_halfword_target_link": "jal_misaligned_no_link",
                     "elf_compressed_with_tso_flag": "elf_compressed_flag"}
     legacy_names = sorted(replacements.get(name, name.replace("_halfword_target", "_pc_plus_2")) for name in names)
@@ -3934,6 +3972,26 @@ def baseline_inventory(results):
     return {"name": "required_baseline_inventory", "status": "pass" if len(names) == BASELINE_CASES and
             digest == BASELINE_INVENTORY_SHA256 else "fail", "case_count": len(names),
             "required_count": BASELINE_CASES, "sha256": digest, "required_sha256": BASELINE_INVENTORY_SHA256}
+
+
+def check_fixture_layout(cfg, image):
+    check(image.elf[:7] == b"\x7fELF\x01\x01\x01" and len(image.ram) == cfg.ram_bytes, "invalid fixture format")
+    phoff, = struct.unpack_from("<I", image.elf, 28)
+    phentsize, phnum = struct.unpack_from("<HH", image.elf, 42)
+    check(phentsize == 32 and phoff + phnum * phentsize <= len(image.elf), "invalid fixture program headers")
+    spans = []
+    for index in range(phnum):
+        kind, offset, vaddr, address, filesz, memsz, _, _ = struct.unpack_from(
+            "<IIIIIIII", image.elf, phoff + index * phentsize)
+        if kind != 1:
+            continue
+        check(vaddr == address and cfg.contains(address, memsz), "fixture load segment outside RAM")
+        check(filesz <= memsz and offset + filesz <= len(image.elf), "invalid fixture load segment size")
+        if memsz:
+            spans.append((address, address + memsz))
+    spans.sort()
+    check(all(end <= next_start for (_, end), (next_start, _) in zip(spans, spans[1:])),
+          "overlapping fixture load segments")
 
 
 class FixtureAudit:
@@ -3949,7 +4007,7 @@ class FixtureAudit:
              expected_outcome="pass", trap=None, same_as=None, **options):
         check(name not in self.images, "duplicate fixture name " + name)
         self.images[name] = hashlib.sha256(image.elf).hexdigest()
-        check(image.elf[:7] == b"\x7fELF\x01\x01\x01" and len(image.ram) == self.cfg.ram_bytes, "invalid fixture format")
+        check_fixture_layout(self.cfg, image)
         if same_as is not None:
             check(self.images[same_as] == self.images[name], "fixtures differ across stall settings")
         result = {"name": name, "status": "pass", "platform_tag": options.get("platform_tag")}
@@ -4107,6 +4165,9 @@ def fixture_selftest(cfg):
                   "extended random fixture is not reproducible")
             check(reference(cfg, image).outcome == "pass", "extended random fixture failed the static oracle")
         check(reference(cfg, atomic_random_fixture(cfg, seed)).outcome == "pass", "atomic random fixture failed")
+    min_ram_cfg = replace(cfg, ram_bytes=platform_config.HARNESS_MIN_RAM_BYTES)
+    for insn in (0x9002, 0x0013):
+        check_fixture_layout(min_ram_cfg, compressed_ram_end_fixture(min_ram_cfg, insn))
     audit = FixtureAudit(cfg)
     run_suite(audit, cfg)
     inventory = baseline_inventory(audit.results)

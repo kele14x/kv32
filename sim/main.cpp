@@ -248,8 +248,14 @@ std::vector<uint8_t> load_elf(const std::string& path) {
         require((flags & ~7u) == 0, "invalid ELF PT_LOAD flags");
         require(align <= 1 || ((align & (align - 1)) == 0 &&
                 (vaddr & (align - 1)) == (offset & (align - 1))), "invalid ELF PT_LOAD alignment");
-        if ((flags & 1) && address <= kv32::RESET_PC &&
-            uint64_t(kv32::RESET_PC) + 2 <= uint64_t(address) + filesz) entry_loaded = true;
+        const uint64_t file_end = uint64_t(address) + filesz;
+        if ((flags & 1) && address <= kv32::RESET_PC && uint64_t(kv32::RESET_PC) + 2 <= file_end) {
+            const uint16_t parcel = u16(size_t(offset) + (kv32::RESET_PC - address));
+            if ((parcel & 3u) == 3u && (parcel & 0x1fu) != 0x1fu)
+                require(uint64_t(kv32::RESET_PC) + 4 <= file_end,
+                        "32-bit RESET_PC instruction must have four file-backed executable bytes");
+            entry_loaded = true;
+        }
         segments.push_back({offset, address, filesz, memsz});
     }
     require(!segments.empty() && entry_loaded, "RESET_PC must have two file-backed executable bytes");

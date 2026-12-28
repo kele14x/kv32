@@ -102,7 +102,7 @@ class RiscvTestsRunnerTest(unittest.TestCase):
         args = argparse.Namespace(riscv_tests_dir=self.directory, build_dir=self.directory,
                                   gcc=Path("riscv64-unknown-elf-gcc"), nm=Path("riscv64-unknown-elf-nm"))
         names = {"rv32ui": ["simple", "fence_i", "ma_data"], "rv32ua": ["amoadd_w"],
-                 "rv32uc": ["rvc"], "rv32mi": ["breakpoint", "zicntr", "pmpaddr"]}
+                 "rv32uc": ["rvc"], "rv32mi": ["scall", "breakpoint", "zicntr", "pmpaddr"]}
         versions = [suite.REVISION, suite.ENV_REVISION, "", "", "/gnu/bin/ld", "gcc version", "GNU ld version"]
         with patch.object(suite, "output", side_effect=versions), \
                 patch.object(suite.shutil, "which", return_value="/gnu/bin/ld"), \
@@ -110,12 +110,19 @@ class RiscvTestsRunnerTest(unittest.TestCase):
                 patch.object(suite, "tohost_address", return_value=0x80001000), \
                 patch.object(suite.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")) as compile_test:
             self.assertEqual(suite.build(args), 0)
-        command = compile_test.call_args.args[0]
-        self.assertEqual(command[0], "riscv64-unknown-elf-gcc")
-        self.assertIn("-march=rv32iac_zicsr", command)
-        self.assertIn("-Wl,--no-relax", command)
-        self.assertIn("-no-pie", command)
-        self.assertFalse(any(flag.startswith(("--target=", "-fuse-ld=")) for flag in command))
+        marches = {}
+        for call in compile_test.call_args_list:
+            command = call.args[0]
+            group = Path(command[-3]).parent.name
+            with self.subTest(group=group):
+                self.assertEqual(command[0], "riscv64-unknown-elf-gcc")
+                self.assertIn("-Wl,--no-relax", command)
+                self.assertIn("-no-pie", command)
+                self.assertFalse(any(flag.startswith(("--target=", "-fuse-ld=")) for flag in command))
+                march, = [flag for flag in command if flag.startswith("-march=")]
+                marches[group] = march
+        self.assertEqual(marches, {"rv32ui": "-march=rv32ia_zicsr", "rv32ua": "-march=rv32ia_zicsr",
+                                    "rv32uc": "-march=rv32iac_zicsr", "rv32mi": "-march=rv32ia_zicsr"})
         manifest = json.loads((self.directory / "riscv-tests" / "manifest.json").read_text())
         self.assertEqual(manifest["compiler_type"], "gcc")
         self.assertEqual(manifest["compiler"], "gcc version")
