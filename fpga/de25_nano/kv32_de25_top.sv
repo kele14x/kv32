@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-// DE25-Nano (Terasic, Agilex 5 A5EB013BB23B) top level for KV32 M2.
-// CLOCK1_50 is the nominal 50 MHz clock; KEY[0] is the active-low reset input.
+// DE25-Nano (Terasic, Agilex 5 A5EB013BB23BE4SR1) top level for KV32 M2.
+// CLOCK1_50 (PIN_V16, 3.3-V LVCMOS) is the 50 MHz clock; KEY[0] (PIN_C8,
+// 3.3-V LVCMOS, active-low) can assert reset, and the Agilex 5 Reset Release IP
+// holds reset until the fabric enters user mode.
 // Logical LEDs (active-low): [0] heartbeat, [1] firmware PASS, [2] firmware FAIL.
-// UART_TX is TX-only. Gate H electrical assignments are not signed off.
+// UART_TX (PIN_H16 = GPIO_0[0]/JP1 pin 1, 3.3-V LVCMOS) is TX-only.
 
 module kv32_de25_top #(
   parameter int unsigned RAM_WORDS = kv32_pkg::RAM_BYTES / 4
@@ -24,15 +26,26 @@ module kv32_de25_top #(
     kv32_de25_requires_default_128KiB_layout_and_matching_RAM_WORDS invalid_configuration();
   end
 
+  // Agilex 5 Reset Release IP holds user logic in reset until the full fabric
+  // enters user mode. Generic simulation/synthesis uses ninit_done = 0; the
+  // Quartus flow instantiates the reset release endpoint (QUARTUS_SYNTH).
+  logic ninit_done;
+`ifdef QUARTUS_SYNTH
+  altera_s10_user_rst_clkgate reset_release (.ninit_done(ninit_done));
+`else
+  assign ninit_done = 1'b0;
+`endif
+
   // FPGA configuration must initialize these registers to zero. With a
   // valid clock, release takes two synchronization clocks and four hold
   // clocks even when the button starts released. Any sampled button press
-  // reloads the hold chain; reset delivered to platform and RAM is synchronous.
+  // or ninit_done high reloads the hold chain; reset delivered to platform
+  // and RAM is synchronous.
   logic [1:0] key_sync_q = '0;
   logic [3:0] release_q = '0;
   logic rst;
   always_ff @(posedge CLOCK1_50) begin
-    key_sync_q <= {key_sync_q[0], KEY[0]};
+    key_sync_q <= {key_sync_q[0], KEY[0] & ~ninit_done};
     release_q <= key_sync_q[1] ? {release_q[2:0], 1'b1} : '0;
   end
   assign rst = !release_q[3];

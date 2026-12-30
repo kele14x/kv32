@@ -29,10 +29,9 @@ BOARD_LAYOUT = {
 CLOCK_HZ = 50_000_000
 UART_BAUD = 115_200
 GATE_H_WARNING = (
-    "Gate H BLOCKED — preparation only, not approved for programming: inherited pin assignments "
-    "and I/O standards are unverified; UART is a placeholder. Require the board revision, official "
-    "schematic/reference QSF, device and bank supplies, Quartus Fitter/I/O checks, 50 MHz setup/hold "
-    "and authorized board testing."
+    "Gate H BLOCKED — preparation for review: pin and I/O-standard assignments follow the Terasic "
+    "DE25-Nano User Manual rev B, and local Quartus 26.3.1 compile/LED bring-up passed; external "
+    "UART capture, standalone flash boot and formal Gate H evidence review remain pending."
 )
 ELF_HEADER = struct.Struct("<16sHHIIIIIHHHHHH")
 PROGRAM_HEADER = struct.Struct("<8I")
@@ -175,7 +174,8 @@ def prepare(args, out):
     qsf = out / "kv32_de25.qsf"
     qsf.write_text(project)
     top = out / "kv32_de25_top.sv"
-    shutil.copyfile(HERE / top.name, top)
+    for name in ("altera_s10_user_rst_clkgate.sv", "kv32_de25_top.sv"):
+        shutil.copyfile(HERE / name, out / name)
     shutil.copyfile(sdc, out / sdc.name)
     source_table = []
     for line in project.splitlines():
