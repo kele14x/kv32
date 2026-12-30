@@ -13,7 +13,7 @@ import tempfile
 import time
 from types import SimpleNamespace
 
-from kv32_provenance import load_regression_results, sha256
+from kv32_provenance import load_regression_results, read_json, sha256, tool_identity, unique_object
 from run_tests import CSR_ADDRESSES, CSRBank, alu_value, amo_value, csr_normalize, decompress, mnemonic
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -158,6 +158,35 @@ def branch_target(pc, raw, insn, regs):
     raise ValueError("not a conditional or register-indirect transfer")
 
 
+def register_roles(insn):
+    op, fn = insn & 127, (insn >> 12) & 7
+    rs1 = op in (0x67, 0x63, 0x13, 0x33, 0x03, 0x23, 0x2F) or op == 0x73 and fn in (1, 2, 3)
+    rs2 = op in (0x63, 0x33, 0x23) or op == 0x2F and insn >> 27 != 2
+    return (insn >> 15) & 31 if rs1 else 0, (insn >> 20) & 31 if rs2 else 0
+
+
+def memory_address(insn, regs):
+    op = insn & 127
+    displacement = insn >> 20 if op == 0x03 else ((insn >> 25) << 5) | ((insn >> 7) & 31) if op == 0x23 else 0
+    return (regs[(insn >> 15) & 31] + sext(displacement, 12)) & WORD
+
+
+def platform_access(cfg, kind, addr, width):
+    if addr % width:
+        return 4 if kind in (1, 3) else 6
+    if cfg['ram_base'] <= addr and addr + width <= cfg['ram_base'] + cfg['ram_bytes']:
+        return 0
+    timer = {cfg.get('msip_addr'), cfg.get('mtime_addr'), cfg.get('mtimecmp_addr')}
+    timer |= {cfg[key] + 4 for key in ('mtime_addr', 'mtimecmp_addr') if key in cfg}
+    if kind in (1, 2) and width == 4 and addr in timer:
+        return 0
+    if kind == 1 and width == 4 and addr == cfg.get('uart_status_addr'):
+        return 0
+    if kind == 2 and width in (1, 4) and addr == cfg.get('uart_tx_addr'):
+        return 0
+    return 5 if kind in (1, 3) else 7
+
+
 def mismatch(index, pc, field, expected, actual):
     return {"event": index, "pc": pc, "field": field, "expected": expected, "actual": actual}
 
@@ -186,11 +215,15 @@ def compare_case(kv_events, sail_events, cfg, *, bootstrap=None, sail_pending=0,
         dut_csr.begin(bootstrap, 0)
         dut_csr.finish(True)
     sail_csr = dict(dut_csr.values)
-    sail_csr[0x300] = 0
-    sail_csr[0x344] = sail_pending
+    initial = cfg.get("sail_guest_initial", {})
+    sail_csr[0x300] = initial.get("mstatus", 0)
+    sail_csr[0x305] = initial.get("mtvec", cfg["mtvec_reset"])
+    sail_csr[0x344] = initial.get("mip", sail_pending)
     compare_base = cfg.get("mtimecmp_addr")
-    reset_cmp = {compare_base, compare_base + 4} if compare_base is not None else set()
+    reset_cmp = ({compare_base, compare_base + 4}
+                 if compare_base is not None and initial.get("mtimecmp", 0) == 0 else set())
     first_control_divergence = False
+    reservation = None
     for pos, kv in enumerate(kv_events):
         index = offset + pos
         pc, raw = kv["event_pc_before"], kv["event_insn"]
@@ -245,8 +278,21 @@ def compare_case(kv_events, sail_events, cfg, *, bootstrap=None, sail_pending=0,
             expected_kind = 0
         eq("mem.valid", int(bool(expected_kind)), kv["event_mem_valid"])
         eq("mem.kind", expected_kind, kv["event_mem_kind"])
-        if not expected_kind:
+        memory_width = (1 << (fn & 3)) if expected_kind in (1, 2) else 4
+        address = memory_address(insn, dut_regs) if expected_kind else 0
+        if expected_kind:
+            eq("mem.kv32_effective_address", address, kv["event_mem_addr"])
+            fault = platform_access(cfg, expected_kind, address, memory_width)
+            eq("mem.kv32_access_cause", fault, 0 if skind == 0 else kv["event_trap_cause"])
+        else:
             eq("mem.inactive_addr", 0, kv["event_mem_addr"])
+        if skind == 0:
+            eq("trap.inactive_cause", 0, kv["event_trap_cause"])
+            eq("trap.inactive_tval", 0, kv["event_trap_tval"])
+            eq("insn.kv32_retired_legal", True, mnemonic(insn) not in (None, "ECALL", "EBREAK"))
+            for i, reg in enumerate(register_roles(insn), 1):
+                eq(f"rs{i}.address", reg, kv[f"event_rs{i}_addr"])
+                eq(f"rs{i}.data", dut_regs[reg], kv[f"event_rs{i}_data"])
         eq("csr.valid", int(csr_op), kv["event_csr_valid"])
         for key in ("read", "write"):
             mask = kv_read if key == "read" else kv_write
@@ -368,7 +414,19 @@ def compare_case(kv_events, sail_events, cfg, *, bootstrap=None, sail_pending=0,
         if "cycle" in kv:
             dut_csr.finish(skind == 0)
 
+        if trap is not None or raw == 0x30200073:
+            reservation = None
         if skind == 0:
+            if expected_kind == 3:
+                reservation = address
+            if expected_kind == 4:
+                match = reservation == address
+                reservation = None
+                eq("mem.sc.kv32_reservation", 15 if match else 0, kv_write)
+                if rd:
+                    eq("rd.sc.kv32_reservation", int(not match), kv_rd.get(rd))
+            if expected_kind in (2, 5) and kv_write and (address & ~3) == reservation:
+                reservation = None
             expected_directions = []
             if expected_kind in (1, 3, 5):
                 expected_directions.append("RW" if expected_kind == 5 else "R")
@@ -377,12 +435,25 @@ def compare_case(kv_events, sail_events, cfg, *, bootstrap=None, sail_pending=0,
             eq("mem.sail_kind", expected_directions, [kind for kind, *_ in sv["mem"]])
             eq("mem.read.presence", any(not kind.endswith("-write") for kind, *_ in sv["mem"]), bool(kv_read))
             eq("mem.write.presence", any(kind.endswith("-write") for kind, *_ in sv["mem"]), bool(kv_write))
-            memory_width = (1 << (fn & 3)) if expected_kind in (1, 2) else 4
             if expected_kind == 4:
-                eq("mem.sc.address", sail_regs[rs1], kv["event_mem_addr"])
+                eq("mem.sc.address", memory_address(insn, sail_regs), kv["event_mem_addr"])
                 if rd:
                     eq("rd.sc_data", int(not kv_write), kv_rd.get(rd))
                     eq("rd.sail_sc_data", int(not sv["mem"]), sv["gpr"].get(rd))
+            if expected_kind:
+                width_mask = (1 << (memory_width * 8)) - 1
+                shift = 8 * (address & 3)
+                lanes = ((1 << memory_width) - 1) << (address & 3)
+                eq("mem.kv32_read_mask", lanes if expected_kind in (1, 3, 5) else 0, kv_read)
+                if expected_kind != 4:
+                    eq("mem.kv32_write_mask", lanes if expected_kind in (2, 5) else 0, kv_write)
+                if expected_kind == 2 or (expected_kind == 4 and kv_write):
+                    eq("mem.write.kv32_operand", (dut_regs[rs2] & width_mask) << shift, kv["event_mem_wdata"])
+                if expected_kind in (1, 3, 5) and rd:
+                    val = (kv["event_mem_rdata"] >> shift) & width_mask
+                    if expected_kind == 1 and fn < 4:
+                        val = sext(val, memory_width * 8) & WORD
+                    eq("rd.load_data", val, kv_rd.get(rd))
             read_sources = set()
             amo_old = None
             for kind, address, width, sv_data in sv["mem"]:
@@ -391,6 +462,8 @@ def compare_case(kv_events, sail_events, cfg, *, bootstrap=None, sail_pending=0,
                 mask = kv_write if write else kv_read
                 lane = address & 3
                 eq(f"mem.{mode}.address", address, kv["event_mem_addr"])
+                if expected_kind:
+                    eq(f"mem.{mode}.sail_effective_address", memory_address(insn, sail_regs), address)
                 eq(f"mem.{mode}.width", memory_width, width)
                 eq(f"mem.{mode}.mask", ((1 << width) - 1) << lane, mask)
                 if expected_kind not in (1, 2, 3, 4, 5) or kv["event_mem_addr"] != address or not mask:
@@ -407,7 +480,7 @@ def compare_case(kv_events, sail_events, cfg, *, bootstrap=None, sail_pending=0,
                     eq("mem.write.kv32_amo", amo_value(mnemonic(insn), amo_old[0], dut_regs[rs2]), value)
                     eq("mem.write.sail_amo", amo_value(mnemonic(insn), amo_old[1], sail_regs[rs2]), sv_data)
                 if not write and width == 4 and address == cfg.get("uart_status_addr") and not in_ram:
-                    eq("mem.read.uart_status_contract", [0, 0], [value & ~1, sv_data])
+                    eq("mem.read.uart_status_contract", [0, 0], [value & ~1, sv_data & ~1])
                 if not write and rd:
                     signed = expected_kind == 1 and fn < 4
                     extend = lambda data: (sext(data, width * 8) & WORD) if signed else data
@@ -469,18 +542,31 @@ def compare_case(kv_events, sail_events, cfg, *, bootstrap=None, sail_pending=0,
         sail_end = next((data for kind, addr, width, data in sv["mem"]
                          if kind == "W-write" and addr == tohost and width == 4 and data), None)
         eq("termination.presence", sail_end is not None, kv_end)
+        next_dut = next_sail = (pc + (2 if raw & 3 != 3 else 4)) & WORD
+        if trap is not None:
+            next_dut = dut_csr.values[0x305] & ~3
+            next_sail = sail_csr[0x305] & ~3
+        elif raw == 0x30200073:
+            next_dut, next_sail = dut_csr.values[0x341], sail_csr[0x341]
+        elif op == 0x6F:
+            next_dut = next_sail = jal_target(pc, insn)
+        elif op == 0x67 and fn == 0 or op == 0x63 and fn in (0, 1, 4, 5, 6, 7):
+            next_dut = branch_target(pc, raw, insn, dut_regs)
+            next_sail = branch_target(pc, raw, insn, sail_regs)
+        if skind == 0 and op in (0x6F, 0x67):
+            link = {rd: (pc + (2 if raw & 3 != 3 else 4)) & WORD} if rd else {}
+            eq("rd.kv32_link", link, kv_rd)
+            eq("rd.sail_link", link, sv["gpr"])
+        eq("pc_after.kv32_contract", next_dut, kv["event_pc_after"])
+        if sail_next is not None:
+            eq("pc_after.sail_contract", next_sail, sail_next)
         if kv_end:
             eq("termination.final_dut_event", True, pos == len(kv_events) - 1)
             eq("termination.dut_value", tohost_value, kv["event_mem_wdata"])
             eq("termination.sail_value", tohost_value, sail_end)
-            # The terminating store has no control effect even when Sail stops
-            # at HTIF and provides no following instruction to infer next PC.
-            eq("pc_after", (pc + (2 if raw & 3 != 3 else 4)) & WORD, kv["event_pc_after"])
             result["termination_matched"] = len(differences) == count_before
         elif sail_next is not None and sail_next != kv["event_pc_after"]:
-            if skind == 0 and dependent and op in (0x63, 0x67) and \
-                    branch_target(pc, raw, insn, dut_regs) == kv["event_pc_after"] and \
-                    branch_target(pc, raw, insn, sail_regs) == sail_next and not differences:
+            if skind == 0 and dependent and op in (0x63, 0x67) and not differences:
                 result["first_incomparable"] = {"event": index, "pc": pc, "field": "pc_after",
                                                 "kv32": kv["event_pc_after"], "sail": sail_next,
                                                 "sources": sorted(dependent)}
@@ -509,7 +595,7 @@ def encode_jal(dest, pc):
 
 
 def prepend_mtvec_stub(elf, output, cfg):
-    """Replace the fixture's GPR-free reset JAL with a checked Sail bootstrap."""
+    """Historical bootstrap fixture only; this mutates the input image and is not used by replay."""
     data = bytearray(elf.read_bytes())
     require(data[:6] == b"\x7fELF\x01\x01", "bootstrap requires a little-endian RV32 ELF")
     reset = cfg["reset_pc"]
@@ -566,6 +652,213 @@ def check_bootstrap(kv, sv, boot, cfg):
     require(sv[len(stub)]["pc"] == target == kv[1]["event_pc_before"], "bootstrap target/start mismatch")
 
 
+def guest_image(elf, cfg):
+    """Check the unmodified ELF's shared Sail/KV32 load contract and record its image."""
+    from hashlib import sha256 as digest
+
+    data = elf.read_bytes()
+    require(len(data) >= 52 and data[:7] == b"\x7fELF\x01\x01\x01", "Sail guest must be a little-endian RV32 ELF")
+    typ, machine, version, entry, off, _, flags, ehsize, size, count, *_ = struct.unpack_from("<HHIIIIIHHHHHH", data, 16)
+    require((typ, machine, version, entry, ehsize, size) == (2, 243, 1, cfg["reset_pc"], 52, 32) and
+            flags & ~1 == 0 and 0 < count < 0xffff and 52 <= off <= len(data) - count * size,
+            "invalid Sail guest ELF identity, entry or program header table")
+    bounds = (cfg["ram_base"], cfg["ram_base"] + cfg["ram_bytes"])
+    image, spans, executable_entry = [], [], False
+    for i in range(count):
+        kind, pos, address, physical, filesz, memsz, perms, align = struct.unpack_from("<8I", data, off + i * size)
+        require(kind not in (2, 3), "dynamic/interpreted Sail guest is unsupported")
+        if kind != 1:
+            continue
+        require(pos + filesz <= len(data) and filesz <= memsz and address == physical and
+                bounds[0] <= address <= address + memsz <= bounds[1] and perms & ~7 == 0 and
+                (align <= 1 or (align & (align - 1) == 0 and address % align == pos % align)),
+                f"Sail guest PT_LOAD {i} has invalid extent, address, alignment or flags")
+        if memsz:
+            require(all(end <= address or address + memsz <= start for start, end in spans),
+                    "overlapping Sail guest PT_LOAD including BSS")
+            spans.append((address, address + memsz))
+        content = data[pos:pos + filesz]
+        if perms & 1 and address <= entry and entry + 2 <= address + filesz:
+            parcel = int.from_bytes(content[entry - address:entry - address + 2], "little")
+            executable_entry = (parcel & 3 != 3 or parcel & 31 == 31 or entry + 4 <= address + filesz)
+        # The zero fill is part of the load image, not just a header assertion.
+        loaded = digest(content)
+        left = memsz - filesz
+        zeros = bytes(min(4096, left))
+        while left:
+            size_zero = min(len(zeros), left)
+            loaded.update(zeros[:size_zero])
+            left -= size_zero
+        image.append(dict(index=i, address=address, offset=pos, filesz=filesz, memsz=memsz,
+                          flags=perms, alignment=align, loaded_sha256=loaded.hexdigest()))
+    require(executable_entry, "Sail guest entry is not file-backed executable code")
+    return dict(sha256=digest(data).hexdigest(), entry=entry, flags=flags, load_segments=image)
+
+
+def prepare_sail_config(base, override, cfg):
+    from copy import deepcopy
+
+    def merge(target, changes):
+        for key, value in changes.items():
+            if isinstance(value, dict):
+                merge(target[key], value)
+            else:
+                require(key in target, f"unknown Sail override key {key}")
+                target[key] = value
+
+    model = deepcopy(base)
+    merge(model, override)
+    require(model["base"]["xlen"] == 32, "Sail config must be RV32")
+    require(not any(model["extensions"][mode][key] for mode in ("U", "S", "H")
+                    for key in ("supported", "mutable_misa")), "Gate Sail replay requires M-only config")
+    regions = model["memory"]["regions"]
+    ram_base, ram_bytes = cfg["ram_base"], cfg["ram_bytes"]
+
+    def field(region, key):
+        return int(region[key]["value"], 0)
+
+    ram = [r for r in regions if field(r, "base") == ram_base]
+    require(len(ram) == 1 and ram[0]["attributes"]["mem_type"] == "MainMemory", "Sail RAM map disagrees with DUT config")
+    ram[0]["size"]["value"] = hex(ram_bytes)
+    if not cfg["mtvec_reset"]:
+        return model, model, None
+    # Keep the original PMA at the RAM boundary for below-RAM probes.
+    page, end = ram_base - 8192, ram_base - 4096
+    require(page >= 0 and page % 4096 == 0, "Sail startup needs a page-aligned guard region outside DUT RAM")
+    clint = model["platform"]["clint"]
+    require(clint["supported"] and clint["size"] >= 0xc000 and model["platform"]["hartid"] == 0 and
+            (cfg["msip_addr"], cfg["mtimecmp_addr"], cfg["mtime_addr"]) ==
+            (clint["base"], clint["base"] + 0x4000, clint["base"] + 0xbff8),
+            "Sail startup requires the conventional hart 0 CLINT map")
+    guarded = deepcopy(model)
+    guarded_regions = guarded["memory"]["regions"]
+    candidates = [r for r in guarded_regions if field(r, "base") < end and
+                  field(r, "base") + field(r, "size") > page]
+    require(len(candidates) == 1, "Sail startup needs a single wholly denied PMA page below RAM")
+    denied = candidates[0]
+    denied_base, denied_end = field(denied, "base"), field(denied, "base") + field(denied, "size")
+    require(denied_base <= page and end <= denied_end and denied["attributes"]["mem_type"] == "IOMemory" and
+            not any(denied["attributes"][access] for access in ("readable", "writable", "executable")),
+            "Sail startup page overlaps an existing accessible PMA region")
+    for addr in (cfg.get("uart_tx_addr"), cfg.get("uart_status_addr"), cfg.get("msip_addr"),
+                 cfg.get("mtime_addr"), cfg.get("mtimecmp_addr"), cfg["test_tohost"]):
+        require(addr is None or addr + 8 <= page or addr >= end, "Sail startup page overlaps DUT MMIO")
+    boot_region = deepcopy(denied)
+    boot_region["base"]["value"], boot_region["size"]["value"] = hex(page), hex(end - page)
+    boot_region["attributes"]["executable"] = True
+    boot_region["include_in_device_tree"] = False
+    i = guarded_regions.index(denied)
+    replacement = []
+    if denied_base < page:
+        before = deepcopy(denied)
+        before["size"]["value"] = hex(page - denied_base)
+        replacement.append(before)
+    replacement.append(boot_region)
+    if end < denied_end:
+        after = deepcopy(denied)
+        after["base"]["value"], after["size"]["value"] = hex(end), hex(denied_end - end)
+        replacement.append(after)
+    guarded_regions[i:i + 1] = replacement
+    return model, guarded, (page, end)
+
+
+def write_sail_startup(output, cfg, window):
+    """Sail uses the first ELF entry, then loads the original guest as a distinct ELF."""
+    mtvec, cmp = cfg["mtvec_reset"], cfg["mtimecmp_addr"]
+    hi = (mtvec + 0x800) & 0xFFFFF000
+    lo = (mtvec - hi) & 0xFFF
+    require(cmp & 0xfff == 0, "Sail CLINT compare base is not page aligned")
+    # Keep MIE clear; set both compare halves before the guest can enable MTIE.
+    # mstatus WARL canonicalizes MPP to M in the M-only configuration.
+    instructions = (
+        (hi | 0xFB7, {31: hi}, {}, []), ((lo << 20) | 0xF8F93, {31: mtvec}, {}, []),
+        (0x305F9073, {}, {0x305: mtvec}, []), (0x30001073, {}, {0x300: 0x1800}, []),
+        (cmp | 0xFB7, {31: cmp}, {}, []), (0xFFF00F13, {30: WORD}, {}, []),
+        (0x01EFA023, {}, {}, [("W-write", cmp, 4, WORD)]),
+        (0x01EFA223, {}, {}, [("W-write", cmp + 4, 4, WORD)]),
+        (0x00000F13, {30: 0}, {}, []), (0x00000F93, {31: 0}, {}, []),
+        (encode_jal(cfg["reset_pc"], window[1] - 4), {}, {}, []),
+    )
+    entry = window[1] - 4 * len(instructions)
+    require(entry >= window[0], "Sail startup does not fit in guard page")
+    header = struct.pack("<16sHHIIIIIHHHHHH", b"\x7fELF\x01\x01\x01" + bytes(9), 2, 243, 1, entry,
+                         52, 0, 0, 52, 32, 1, 0, 0, 0)
+    body = struct.pack(f"<{len(instructions)}I", *(word for word, *_ in instructions))
+    phdr = struct.pack("<8I", 1, 84, entry, entry, len(body), len(body), 1, 4)
+    output.write_bytes(header + phdr + body)
+    return [(entry + 4 * i, *fields) for i, fields in enumerate(instructions)]
+
+
+def check_sail_startup(events, startup, cfg):
+    require(len(events) > len(startup), "Sail trace exhausted before original ELF entry")
+    prefix = events[:len(startup)]
+    for i, ((pc, word, gpr, csr, mem), event) in enumerate(zip(startup, prefix)):
+        require((event["pc"], event["insn"], event["priv"], event["trap"], event["gpr"],
+                 event["csr_wr"], event["csr_rd"], event["mem"], event["transition"]) ==
+                (pc, word, "M", None, gpr, csr, {}, mem, None), f"Sail startup step {i} effect mismatch")
+    require(events[len(startup)]["pc"] == cfg["reset_pc"], "Sail startup did not enter original ELF at reset PC")
+    pending = next((e["pending"] for e in reversed(prefix) if e["pending"] is not None), None)
+    require(pending == 0, "Sail startup did not show the initial interrupt levels cleared")
+    return events[len(startup):], pending
+
+
+def startup_page_overlap(kv_events, sail_events, window, tohost):
+    """Fail closed on architectural consumption of the differently mapped PMA page."""
+    def check(side, index, pc, kind, address, width):
+        if address < window[1] and address + width > window[0]:
+            return dict(side=side, event=index, pc=pc, access=kind, address=address, width=width,
+                        overlap=[max(address, window[0]), min(address + width, window[1])])
+
+    def decode_memory(raw):
+        insn = decompress(raw) if raw & 3 != 3 else raw
+        op, fn = insn & 127, (insn >> 12) & 7
+        if op == 0x2f and fn == 2:
+            return insn, 4
+        if op in (0x03, 0x23) and (fn & 3) < 3:
+            return insn, 1 << (fn & 3)
+        return insn, 0
+
+    for i, ev in enumerate(kv_events):
+        pc, raw = ev["event_pc_before"], ev["event_insn"]
+        cause = ev["event_trap_cause"]
+        checks = []
+        if ev["event_insn_valid"]:
+            checks.append(("fetch", pc, 4 if raw & 3 == 3 and raw & 31 != 31 else 2))
+        elif cause == 1 and ev["event_kind"] == 1:
+            checks.extend((("fetch", pc, 2), ("fetch fault", ev["event_trap_tval"], 2)))
+        if ev["event_mem_valid"]:
+            checks.append(("data", ev["event_mem_addr"], decode_memory(raw)[1] or 1))
+        for access in checks:
+            if hit := check("kv32", i, pc, *access):
+                return hit
+        if dut_terminal(ev, tohost):
+            break
+    regs = [0] * 32
+    for i, ev in enumerate(sail_events):
+        pc, raw, trap = ev["pc"], ev["insn"], ev["trap"]
+        checks = []
+        if raw is not None:
+            checks.append(("fetch", pc, 4 if raw & 3 == 3 else 2))
+            insn, width = decode_memory(raw)
+            if width:
+                # A failed SC may have no logged memory records.
+                checks.append(("data", memory_address(insn, regs), width))
+        elif trap and trap["cause"] == 1:
+            checks.extend((("fetch", pc, 2), ("fetch fault", trap["tval"], 2)))
+        terminal = False
+        for kind, address, width, value in ev["mem"]:
+            checks.append((kind, address, width))
+            terminal |= (trap is None and kind == "W-write" and address == tohost and width == 4 and value != 0)
+        for access in checks:
+            if hit := check("sail", i, pc, *access):
+                return hit
+        if terminal:
+            break
+        for reg, value in ev["gpr"].items():
+            regs[reg] = value
+    return None
+
+
 def read_kv32_events(path, summary, cfg):
     text = path.read_text()
     require(text.endswith("\n"), "DUT trace empty or lacks final JSONL delimiter")
@@ -578,14 +871,16 @@ def read_kv32_events(path, summary, cfg):
               "trap_cause": WORD, "trap_tval": WORD, "mstatus": WORD, "mepc": WORD, "mcause": WORD, "mtval": WORD,
               **dict.fromkeys(flags, 1)}
     for index, line in enumerate(text.splitlines()):
-        event = json.loads(line)
+        event = json.loads(line, object_pairs_hook=unique_object)
         for field, maximum in fields.items():
             key = "event_" + field
             require(type(event.get(key)) is int and 0 <= event[key] <= maximum, f"DUT event {index}: invalid {key}")
         require(all(type(event.get(k)) is int for k in ("event_order", "epoch", "epoch_start_cycle", "cycle")) and
                 event["event_valid"] == 1 and event["event_order"] == index and event["epoch"] == 0,
                 f"DUT event {index}: invalid validity/order/epoch")
-        require(0 <= event["epoch_start_cycle"] < event["cycle"] <= summary["cycles"], f"DUT event {index}: invalid cycle")
+        require(event["epoch_start_cycle"] == summary["reset_cycles"] and
+                0 < event["epoch_start_cycle"] < event["cycle"] <= summary["cycles"],
+                f"DUT event {index}: invalid cycle or epoch start (must equal --reset-cycles)")
         if events:
             require(event["cycle"] > events[-1]["cycle"] and event["epoch_start_cycle"] == events[0]["epoch_start_cycle"],
                     f"DUT event {index}: nonmonotonic cycle or reset epoch")
@@ -635,20 +930,36 @@ def classify(result, entry):
                                                              "ELF or structured signature changed"))
     elif result.get("error") or result.get("mismatches"):
         result["status"] = "fail"
-    elif result.get("first_incomparable") or result.get("exclusions"):
+    elif result.get("first_incomparable") or (result.get("exclusions") and result.get("termination_matched")):
         result["status"] = "partial"
     else:
         result["status"] = "pass" if result.get("termination_matched") else "fail"
     return result
 
 
-def run_case(sail, config, case, run_dir, timeout, cfg, deviation=None):
+def replay_sail(sail, config, elfs, stem, inst_limit, timeout, evidence):
+    log = stem.with_name(stem.name + ".sail.log")
+    console = stem.with_name(stem.name + ".sail.console")
+    command = [str(sail), "--config", str(config), *map(str, elfs), "--trace-instr", "--trace-reg", "--trace-mem",
+               "--trace-csr", "--trace-exception", "--trace-interrupt", "--trace-step", "--trace-output", str(log),
+               "--inst-limit", str(inst_limit), "--disable-trap-loop-detection"]
+    evidence.update(command=command, sail_trace=str(log), sail_console=str(console))
+    completed = subprocess.run(command, capture_output=True, text=True, timeout=timeout, check=False)
+    evidence["sail_returncode"] = completed.returncode
+    console.write_text(completed.stdout + completed.stderr)
+    require(completed.returncode == 0, f"Sail process exit {completed.returncode}: {completed.stderr.strip()[-300:]}")
+    sail_events = parse_sail(log)
+    evidence.update(sail_events=len(sail_events), sail_trace_sha256=sha256(log))
+    return sail_events
+
+
+def run_case(sail, config, case, run_dir, timeout, cfg, deviation=None, *, startup=None):
     name = case["name"]
     directory = Path(case["directory"])
     result = {"name": name, "status": "fail", "directory": str(directory)}
     start = time.monotonic()
     try:
-        summary = json.loads((directory / "summary.json").read_text())
+        summary = read_json(directory / "summary.json")
         require(summary == case["summary"], "DUT summary differs from recorded summary")
         require(summary["pipeline_version"] == 2 and summary["exit_status"] == case["returncode"],
                 "DUT pipeline version or process status mismatch")
@@ -665,34 +976,48 @@ def run_case(sail, config, case, run_dir, timeout, cfg, deviation=None):
         elf = directory / "program.elf"
         result["elf_sha256"] = sha256(elf)
         kv_events = read_kv32_events(trace, summary, cfg)
-        boot = None
-        if cfg["mtvec_reset"]:
-            original_elf = elf
-            elf = run_dir / (name + ".elf")
-            boot = prepend_mtvec_stub(original_elf, elf, cfg)
-        log = run_dir / (name + ".sail.log")
-        stub_steps = len(boot[2]) if boot else 0
-        command = [str(sail), "--config", str(config), str(elf), "--trace-instr", "--trace-reg", "--trace-mem",
-                   "--trace-csr", "--trace-exception", "--trace-interrupt", "--trace-step", "--trace-output", str(log),
-                   "--inst-limit", str(len(kv_events) * 4 + 64 + stub_steps), "--disable-trap-loop-detection"]
-        result.update(command=command, sail_elf_sha256=sha256(elf), sail_trace=str(log))
-        completed = subprocess.run(command, capture_output=True, text=True, timeout=timeout, check=False)
-        result["sail_returncode"] = completed.returncode
-        (run_dir / (name + ".sail.console")).write_text(completed.stdout + completed.stderr)
-        require(completed.returncode == 0, f"Sail process exit {completed.returncode}: {completed.stderr.strip()[-300:]}")
-        sail_events = parse_sail(log)
-        if boot:
-            check_bootstrap(kv_events, sail_events, boot, cfg)
-        else:
-            require(sail_events[0]["pc"] == cfg["reset_pc"], "Sail trace does not start at reset PC")
-        pending = next((ev["pending"] for ev in reversed(sail_events[:stub_steps]) if ev["pending"] is not None), 0)
-        result.update(dut_events=len(kv_events), sail_events=len(sail_events), sail_bootstrap_steps=stub_steps,
-                      sail_trace_sha256=sha256(log))
-        result.update(compare_case(kv_events[int(bool(boot)):], sail_events[stub_steps:], cfg,
-                                   bootstrap=kv_events[0] if boot else None, sail_pending=pending,
-                                   tohost_value=summary["tohost_value"]))
+        require(not cfg["mtvec_reset"] or startup, "missing checked Sail startup configuration")
+        result.update(sail_elf_sha256=result["elf_sha256"], dut_events=len(kv_events))
+        elfs = [elf]
+        stub_steps, pending = 0, 0
+        if startup:
+            boot_elf, prefix, window, original_config = startup
+            result["sail_guest_image"] = guest_image(elf, cfg)
+            require(result["sail_guest_image"]["sha256"] == result["elf_sha256"], "guest ELF changed during verification")
+            elfs.insert(0, boot_elf)
+            stub_steps = len(prefix)
+        result["sail_bootstrap_steps"] = stub_steps
+        inst_limit = len(kv_events) * 4 + 64
+        sail_events = replay_sail(sail, config, elfs, run_dir / name, inst_limit + stub_steps, timeout, result)
+        require(sha256(elf) == result["elf_sha256"], "guest ELF changed during Sail execution")
+        compare_cfg = cfg
+        if startup:
+            sail_events, pending = check_sail_startup(sail_events, prefix, cfg)
+            initial = {"mstatus": 0x1800, "mtvec": cfg["mtvec_reset"], "mip": pending,
+                       "mtimecmp": 0xFFFFFFFFFFFFFFFF}
+            result["sail_guest_initial"] = initial
+            compare_cfg = dict(cfg, sail_guest_initial=initial)
+            if overlap := startup_page_overlap(kv_events, sail_events, window, cfg["test_tohost"]):
+                result["sail_startup_overlap"] = overlap
+                # The original-only replay preserves the input map, but starts
+                # with Sail's own reset CSRs and cannot redeem this comparison.
+                diagnostic = result["sail_original_replay"] = {"sail_elf_sha256": result["elf_sha256"],
+                    "reset_differences": {"mstatus": 0, "mtvec": 0, "mtimecmp": 0}}
+                try:
+                    diagnostic_dir = run_dir / "original-only"
+                    diagnostic_dir.mkdir(exist_ok=True)
+                    original = replay_sail(sail, original_config, [elf], diagnostic_dir / name,
+                                           inst_limit, timeout, diagnostic)
+                    require(sha256(elf) == result["elf_sha256"], "guest ELF changed during original replay")
+                    diagnostic.update(compare_case(kv_events, original, dict(cfg, sail_guest_initial={
+                        "mstatus": 0, "mtvec": 0, "mtimecmp": 0}), tohost_value=value))
+                except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError) as error:
+                    diagnostic["error"] = str(error)
+                raise ValueError(f"Sail startup input not equivalent: {overlap}")
+        require(sail_events[0]["pc"] == cfg["reset_pc"], "Sail trace does not start at reset PC")
+        result.update(compare_case(kv_events, sail_events, compare_cfg, sail_pending=pending, tohost_value=value))
         if result["termination_matched"]:
-            result["sail_tail_events"] = len(sail_events) - stub_steps - result["events_compared"] + int(bool(boot))
+            result["sail_tail_events"] = len(sail_events) - result["events_compared"]
     except subprocess.TimeoutExpired:
         result["error"] = f"Sail timeout after {timeout}s"
     except (OSError, ValueError, KeyError, TypeError, struct.error, RuntimeError) as error:
@@ -706,7 +1031,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--results", type=Path, required=True, help="run_tests.py results.json")
     parser.add_argument("--sail", type=Path, required=True)
-    parser.add_argument("--config", type=Path, default=DEFAULT_SAIL_CONFIG)
+    parser.add_argument("--config", type=Path, default=DEFAULT_SAIL_CONFIG, help="base Sail ISA configuration")
+    parser.add_argument("--replay-override", type=Path, default=ROOT / "config" / "sail-gate-override.json",
+                        help="dedicated platform override for direct Sail replay (not ACT)")
     parser.add_argument("--build-dir", type=Path, required=True)
     parser.add_argument("--jobs", type=int, default=os.cpu_count() or 1)
     parser.add_argument("--timeout", type=float, default=300.0)
@@ -742,12 +1069,8 @@ def main():
                 continue
             unselected.append({"name": name, "reason": reason})
         require(cases, "no comparable cases in results.json")
-        sail_cfg = json.loads(args.config.read_text())
-        require(sail_cfg["base"]["xlen"] == 32, "Sail config must be RV32")
-        regions = [region for region in sail_cfg["memory"]["regions"]
-                   if int(region["base"]["value"], 16) == cfg["ram_base"]]
-        require(len(regions) == 1, "Sail config RAM base does not match DUT config")
-        regions[0]["size"]["value"] = hex(cfg["ram_bytes"])
+        base_json, override_json = args.config.read_text(), args.replay_override.read_text()
+        original_cfg, sail_cfg, window = prepare_sail_config(json.loads(base_json), json.loads(override_json), cfg)
         sail = args.sail.resolve()
         sail_hash = sha256(sail)
         version = subprocess.run([str(sail), "--version"], check=True, text=True, capture_output=True, timeout=args.timeout)
@@ -756,9 +1079,34 @@ def main():
         run_dir = Path(tempfile.mkdtemp(prefix="sail-diff-", dir=build_dir))
         config_path = run_dir / "sail.json"
         config_path.write_text(json.dumps(sail_cfg, indent=2) + "\n")
+        startup = None
+        model_inputs = {"base_config_sha256": sha256(args.config), "replay_override_sha256": sha256(args.replay_override)}
+        if window:
+            original_path = run_dir / "sail-original.json"
+            original_path.write_text(json.dumps(original_cfg, indent=2) + "\n")
+            for candidate in (config_path, original_path):
+                validation = subprocess.run([str(sail), "--config", str(candidate), "--validate-config"],
+                                            text=True, capture_output=True, timeout=args.timeout, check=False)
+                require(validation.returncode == 0, f"Sail rejected {candidate}: {validation.stdout}{validation.stderr}")
+            build_info = subprocess.run([str(sail), "--build-info"], check=True, text=True,
+                                        capture_output=True, timeout=args.timeout)
+            boot_elf = run_dir / "sail-startup.elf"
+            prefix = write_sail_startup(boot_elf, cfg, window)
+            startup = (boot_elf, prefix, window, original_path)
+            model_inputs.update(build_info=build_info.stdout.strip(), original_config=str(original_path),
+                                original_config_sha256=sha256(original_path), startup_elf=str(boot_elf),
+                                startup_elf_sha256=sha256(boot_elf), startup_guard=list(window),
+                                startup_limitations={
+                                    "counters_and_timer": "Auxiliary instructions advance Sail counters and CLINT time; no DUT-cycle equivalence is asserted.",
+                                    "irq": "Checked prefix sets mtimecmp to all ones and requires mip=0; live time and external IRQ windows are not synchronized.",
+                                    "uart": "Sail PMAs are page-granular and have no KV32 UART device (direction, width, ready, and serial timing).",
+                                    "reservation": "Word-granule same-hart Store invalidation is configured; Sail has no option for KV32 trap/MRET invalidation.",
+                                    "pma": "Only startup page execute permission differs; guest overlap fails and triggers original-only replay.",
+                                    "htif": "Auxiliary ELF is the primary ELF (no HTIF symbol); terminate on the traced store, not HTIF.",
+                                })
         with ThreadPoolExecutor(max_workers=args.jobs) as pool:
             results = list(pool.map(lambda c: run_case(sail, config_path, c, run_dir, args.timeout, cfg,
-                                                       deviations.get(c["name"])), cases))
+                                                       deviations.get(c["name"]), startup=startup), cases))
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
         parser.error(str(error))
     count = Counter(r["status"] for r in results)
@@ -767,8 +1115,11 @@ def main():
     exit_status = int(bool(count["fail"] or count["blocked"] or incomplete or not (count["pass"] or count["xfail"])))
     out = {"schema_version": 2, "suite": "kv32-sail-diff", "exit_status": exit_status,
            "source_results": str(args.results.resolve()), "source_results_sha256": sha256(args.results),
+           "analysis_tool": tool_identity(__file__, ROOT / "tests/kv32_provenance.py", ROOT / "tests/run_tests.py", DEVIATIONS_PATH),
+           "analysis_argv": [sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]],
            "sail": str(sail), "sail_version": version.stdout.strip(), "sail_sha256": sail_hash,
            "sail_config": str(config_path), "sail_config_sha256": sha256(config_path),
+           "sail_model_inputs": model_inputs,
            "exclusions": EXCLUSIONS, "total": len(results), "counts": counts,
            "incomplete_control_flow_cases": incomplete, "unselected": unselected, "events_compared": sum(r.get("events_compared", 0) for r in results),
            "retirements_compared": sum(r.get("retirements_compared", 0) for r in results), "cases": results}

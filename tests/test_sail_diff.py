@@ -58,8 +58,26 @@ def finish(pc):
             pair(pc + 8, 0x01FF2023, addr=TOHOST, data=1, mem="W", width=4)]
 
 
+def set_base(pc, address):
+    upper = (address + 0x800) & 0xFFFFF000
+    return (pair(pc, upper | 0x2B7, rd=5, data=upper),
+            pair(pc + 4, ((address - upper) & 0xFFF) << 20 | 0x28293, rd=5, data=address))
+
+
+def add_source_operands(events):
+    gpr = [0] * 32
+    for event in events:
+        raw = event["event_insn"]
+        insn = sail.decompress(raw) if raw & 3 != 3 else raw
+        for i, r in enumerate(sail.register_roles(insn), 1):
+            event[f"event_rs{i}_addr"] = r
+            event[f"event_rs{i}_data"] = gpr[r]
+        if event["event_rd_write"]:
+            gpr[event["event_rd_addr"]] = event["event_rd_data"]
+
+
 def control(*, addr=DATA, insn=LBU, rd=6, data=128):
-    return list(zip(pair(TEXT, insn, rd=rd, data=data, addr=addr, mem="R"), *finish(TEXT + 4)))
+    return list(zip(*set_base(TEXT - 8, addr), pair(TEXT, insn, rd=rd, data=data, addr=addr, mem="R"), *finish(TEXT + 4)))
 
 
 def step_log(events):
@@ -81,6 +99,8 @@ def step_log(events):
 
 class CompareTests(unittest.TestCase):
     def compare(self, kv, sv, status, field=None):
+        kv = deepcopy(kv)
+        add_source_operands(kv)
         r = sail.classify(sail.compare_case(kv, sv, CFG), None)
         self.assertEqual(status, r["status"], r)
         if field:
@@ -116,27 +136,27 @@ class CompareTests(unittest.TestCase):
                               ({"event_rd_write": 0}, "rd.presence")):
             with self.subTest(fields=fields):
                 kv = deepcopy(dut)
-                kv[0].update(fields)
+                kv[2].update(fields)
                 self.compare(kv, sv, "fail", error)
         wrong_width = deepcopy(sv)
-        wrong_width[0]["mem"][0] = ("R", DATA, 2, 0x80)
+        wrong_width[2]["mem"][0] = ("R", DATA, 2, 0x80)
         self.compare(dut, wrong_width, "fail", "mem.read.width")
         wrong_direction = deepcopy(sv)
-        wrong_direction[0]["mem"][0] = ("W-write", DATA, 1, 0x80)
+        wrong_direction[2]["mem"][0] = ("W-write", DATA, 1, 0x80)
         self.compare(dut, wrong_direction, "fail", "mem.read.presence")
 
     def test_zero_write_nonzero_lane_and_x0_load(self):
         kv, sv = control(addr=DATA + 2, data=0)
         self.compare(kv, sv, "pass")
-        kv[0]["event_rd_write"] = 0
+        kv[2]["event_rd_write"] = 0
         self.compare(kv, sv, "fail", "rd.presence")
         kv, sv = control(addr=DATA + 2, data=0x80)
         self.compare(kv, sv, "pass")
-        kv[0]["event_mem_rdata"] |= 0xA5
+        kv[2]["event_mem_rdata"] |= 0xA5
         self.compare(kv, sv, "fail", "mem.read.unused_lanes")
         kv, sv = control(insn=LBU & ~(31 << 7), rd=0)
         self.compare(kv, sv, "pass")
-        kv[0]["event_mem_rdata"] = 0x81
+        kv[2]["event_mem_rdata"] = 0x81
         self.compare(kv, sv, "fail", "mem.read.data[0]")
 
     def test_csr_intent_address_and_effect(self):
@@ -158,30 +178,31 @@ class CompareTests(unittest.TestCase):
         first[1]["gpr"][7] = first[1]["csr_rd"][0x344] = 0
         store = pair(TEXT + 4, 0x00728123, addr=DATA + 2, data=8, mem="W")  # sb x7,2(x5)
         store[1]["mem"][0] = ("W-write", DATA + 2, 1, 0)
-        load = pair(TEXT + 8, LBU, rd=6, addr=DATA + 2, data=8, mem="R")
+        load = pair(TEXT + 8, LBU | (2 << 20), rd=6, addr=DATA + 2, data=8, mem="R")
         load[1]["gpr"][6] = 0
         load[1]["mem"][0] = ("R", DATA + 2, 1, 0)
         overwrite = pair(TEXT + 12, 0x00028123, addr=DATA + 2, mem="W")  # sb x0,2(x5)
-        deterministic = pair(TEXT + 16, LBU, rd=6, addr=DATA + 2, mem="R")
-        kv, sv = zip(first, store, load, overwrite, deterministic, *finish(TEXT + 20))
+        deterministic = pair(TEXT + 16, LBU | (2 << 20), rd=6, addr=DATA + 2, mem="R")
+        base = set_base(TEXT - 8, DATA)
+        kv, sv = zip(*base, first, store, load, overwrite, deterministic, *finish(TEXT + 20))
         r = self.compare(kv, sv, "partial")
         self.assertTrue(r["termination_matched"])
         self.assertTrue(any(x["field"] == "mem.read.data[0]" and x["sources"] == ["mip"] for x in r["exclusions"]))
         changed = deepcopy(kv)
-        changed[2].update(event_mem_rdata=9 << 16, event_rd_data=9)
+        changed[4].update(event_mem_rdata=9 << 16, event_rd_data=9)
         self.compare(changed, sv, "fail", "mem.read.data[0].replay")
         changed = deepcopy(kv)
-        changed[4].update(event_mem_rdata=1 << 16, event_rd_data=1)
+        changed[6].update(event_mem_rdata=1 << 16, event_rd_data=1)
         self.compare(changed, sv, "fail", "mem.read.data[0]")
         changed = deepcopy(kv)
-        changed[3]["event_pc_before"] += 4
+        changed[5]["event_pc_before"] += 4
         self.compare(changed, sv, "fail", "pc")
         # Replacing x7 itself must clear its provenance even if x6 is still tainted.
         clear = pair(TEXT + 20, 0x00000393, rd=7)
         use = pair(TEXT + 24, 0x00138393, rd=7, data=1)
-        kv, sv = zip(first, store, load, overwrite, deterministic, clear, use, *finish(TEXT + 28))
+        kv, sv = zip(*base, first, store, load, overwrite, deterministic, clear, use, *finish(TEXT + 28))
         self.compare(kv, sv, "partial")
-        kv[6]["event_rd_data"] = 2
+        kv[8]["event_rd_data"] = 2
         self.compare(kv, sv, "fail", "rd.data.x7")
 
     def test_control_boundary_is_verified_never_resynchronized(self):
@@ -198,13 +219,86 @@ class CompareTests(unittest.TestCase):
         self.compare(changed, s, "fail", "snapshot.mstatus.kv32_contract")
         changed = deepcopy(k)
         changed[1]["event_pc_after"] += 2
-        self.compare(changed, s, "fail", "pc_after")
+        self.compare(changed, s, "fail", "pc_after.kv32_contract")
+
+    def test_independent_control_flow_when_reported_targets_agree(self):
+        csr = csr_instruction("CSRRS", 7, 0x300)
+        read = pair(TEXT, csr, rd=7, data=0x1800, csr=(0x300, True, False, 0x1800, 0))
+        read[1]["gpr"][7] = read[1]["csr_rd"][0x300] = 0
+        for raw, target, sequential, field in (
+            (branch(7, 0, 8, not_equal=True), TEXT + 12, TEXT + 8, "pc_after.kv32_contract"),
+            (0x00038367, 0x1800, 0, "pc_after.kv32_contract"),
+        ):
+            with self.subTest(raw=raw):
+                link = {"rd": 6, "data": TEXT + 8} if raw & 127 == 0x67 else {}
+                event = pair(TEXT + 4, raw, after=target, **link)
+                k, s = zip(read, event, *finish(target))
+                s[2]["pc"] = sequential
+                self.compare(k, s, "partial")
+                wrong, _ = zip(read, pair(TEXT + 4, raw, after=sequential, **link), *finish(sequential))
+                self.compare(wrong, s, "fail", field)
+        read8 = pair(TEXT, csr_instruction("CSRRS", 8, 0x300), rd=8, data=0x1800,
+                     csr=(0x300, True, False, 0x1800, 0))
+        read8[1]["gpr"][8] = read8[1]["csr_rd"][0x300] = 0
+        k, s = zip(read8, pair(TEXT + 4, 0xE401, after=TEXT + 12), *finish(TEXT + 12))  # c.bnez x8,+8
+        s[2]["pc"] = TEXT + 6
+        self.compare(k, s, "partial")
+        k[1]["event_pc_after"] = TEXT + 6
+        self.compare(k, s, "fail", "pc_after.kv32_contract")
+
+    def test_independent_load_address_with_different_base(self):
+        addr = CFG['ram_base']
+        read = pair(TEXT, csr_instruction("CSRRS", 5, 0x300), rd=5, data=0x1800,
+                    csr=(0x300, True, False, 0x1800, 0))
+        read[1]["gpr"][5] = read[1]["csr_rd"][0x300] = 0
+        spread = pair(TEXT + 8, 0x005282B3, rd=5, data=addr + 0x1800)  # add x5,x5,x5, fixed below
+        spread[0]["event_insn"] = spread[1]["insn"] = 0x005302B3  # add x5,x6,x5
+        spread[1]["gpr"][5] = addr
+        load = pair(TEXT + 12, LBU, rd=6, data=0x80, addr=addr + 0x1800, mem="R")
+        load[1]["mem"][0] = ("R", addr, 1, 0x80)
+        k, s = zip(read, pair(TEXT + 4, 0x80000337, rd=6, data=addr), spread, load, *finish(TEXT + 16))
+        r = self.compare(k, s, "fail", "mem.read.address")  # no waiver for different memory addresses
+        self.assertNotIn("mem.kv32_effective_address", [m['field'] for m in r['mismatches']])
+        load[0]["event_mem_addr"] = addr
+        self.compare(k, s, "fail", "mem.kv32_effective_address")
+        load[0]["event_mem_addr"] = addr + 0x1800
+        load[1]["mem"][0] = ("R", addr + 0x1800, 1, 0x80)
+        self.compare(k, s, "fail", "mem.read.sail_effective_address")
+
+    def test_inactive_trap_and_store_operands(self):
+        k, s = zip(*finish(TEXT))
+        self.compare(k, s, "pass")
+        for key in ("cause", "tval"):
+            wrong = deepcopy(k)
+            wrong[0]["event_trap_" + key] = 1
+            self.compare(wrong, s, "fail", "trap.inactive_" + key)
+        wrong = deepcopy(k)
+        wrong[-1]["event_mem_wdata"] = 3
+        self.compare(wrong, s, "fail", "mem.write.kv32_operand")
+        add_source_operands(k)
+        wrong = deepcopy(k)
+        wrong[-1]["event_rs2_data"] = 4
+        r = sail.compare_case(wrong, s, CFG)
+        self.assertEqual("rs2.data", r["mismatches"][0]["field"], r)
+
+    def test_counter_checks_even_when_both_return_wrong_value(self):
+        pairs = [pair(TEXT, csr_instruction("CSRRWI", 0, 0x320, 5), csr=(0x320, False, True, 0, 5)),
+                 pair(TEXT + 4, csr_instruction("CSRRWI", 0, 0xB00, 7), csr=(0xB00, False, True, 0, 7)),
+                 pair(TEXT + 8, csr_instruction("CSRRS", 6, 0xB00), rd=6, data=7, csr=(0xB00, True, False, 7, 0)),
+                 *finish(TEXT + 12)]
+        k, s = zip(*pairs)
+        for i, ev in enumerate(k):
+            ev.update(cycle=16 + i * 8, epoch_start_cycle=2, epoch=0)
+        self.compare(k, s, "partial")
+        k[2].update(event_csr_rdata=8, event_rd_data=8)
+        s[2]["csr_rd"][0xB00] = s[2]["gpr"][6] = 8
+        self.compare(k, s, "fail", "csr.rdata.kv32_contract")
 
     def test_completeness_and_sail_long_tail(self):
         kv, sv = control()
         self.compare(kv, (*sv, pair(TEXT + 0x10, NOP)[1]), "pass")
         self.compare([], sv, "fail", "trace.empty")
-        self.compare(kv[:1], sv, "fail", "termination.missing")
+        self.compare(kv[:3], sv, "fail", "termination.missing")
         self.compare(kv, sv[:-1], "fail", "trace.sail_exhausted")
         bad = deepcopy(sv)
         bad[-1]["mem"][0] = ("W-write", TOHOST, 4, 2)
@@ -213,12 +307,13 @@ class CompareTests(unittest.TestCase):
     def test_only_exact_complete_structured_waiver(self):
         kv, sv = control()
         # Use a register whose differing value is not consumed later.
-        k0, s0 = pair(TEXT - 4, 0x00400393, rd=7, data=4)
+        k0, s0 = pair(TEXT - 12, 0x00400393, rd=7, data=4)
         s0["gpr"][7] = 5
         k, s = (k0, *kv), (s0, *sv)
         entry = {"name": "fixture", "elf_sha256": "a" * 64, "class": "unit",
                  "reason": "isolated regression signature", "spec": "fixture", "derived": [],
-                 "signature": sail.mismatch(0, TEXT - 4, "rd.data.x7", 5, 4)}
+                 "signature": sail.mismatch(0, TEXT - 12, "rd.data.x7", 5, 4)}
+        add_source_operands(k)
         actual = sail.compare_case(k, s, CFG)
         actual.update(name="fixture", elf_sha256="a" * 64)
         self.assertEqual("xfail", sail.classify(deepcopy(actual), entry)["status"])
@@ -229,7 +324,7 @@ class CompareTests(unittest.TestCase):
                     bad["mismatches"] = [dict(entry["signature"], expected=6), dict(entry["signature"], event=1, actual=6)]
                 elif variant == "extra":
                     wrong = deepcopy(k)
-                    wrong[1]["event_mem_rmask"] = 3
+                    wrong[3]["event_mem_rmask"] = 3
                     bad.update(sail.compare_case(wrong, s, CFG))
                     self.assertEqual(entry["signature"], bad["mismatches"][0])
                     self.assertIn("mem.read.mask", [m["field"] for m in bad["mismatches"]])
@@ -281,13 +376,18 @@ class RunnerCLITests(unittest.TestCase):
         self.cases = []
 
     def fixture(self, name):
-        start = pair(CFG["reset_pc"], sail.encode_jal(TEXT, CFG["reset_pc"]), after=TEXT)
+        entry = TEXT - 8
+        start = pair(CFG["reset_pc"], sail.encode_jal(entry, CFG["reset_pc"]), after=entry)
         kv_body, sv_body = control()
         kv, sv = [start[0], *kv_body], [start[1], *sv_body]
+        add_source_operands(kv)
         if name == "good":
             sv.append(pair(TEXT + 16, NOP)[1])
         elif name == "bad_address":
-            kv[1]["event_mem_addr"] += 4
+            kv[3]["event_mem_addr"] += 4
+        elif name == "bad_epoch":
+            for event in kv:
+                event["epoch_override"] = 1
         elif name == "sail_no_terminal":
             sv.pop()
         elif name == "sail_non_m":
@@ -326,7 +426,7 @@ class RunnerCLITests(unittest.TestCase):
         summary_path.write_text(json.dumps(summary))
         lines = []
         for i, k in enumerate(kv):
-            k.update(epoch=0, epoch_start_cycle=2, cycle=4 + i, event_order=k.get("event_order", i))
+            k.update(epoch=0, epoch_start_cycle=k.pop("epoch_override", 2), cycle=4 + i, event_order=k.get("event_order", i))
             lines.append(json.dumps(k))
         trace.write_text("".join(line + "\n" for line in lines))
         invocation.validate(0)
@@ -338,6 +438,7 @@ class RunnerCLITests(unittest.TestCase):
         provenance.write_json(path, {"provenance_schema": 1, "pipeline_version": 2, "suite": "kv32-rv32ia",
                                      "sim": str(self.sim), "sim_sha256": self.build.sha256, "config": CFG,
                                      "build": self.build.evidence(), "cases": self.cases, "failed": 0,
+                                     "fixture_generator": provenance.tool_identity(__file__), "execution_argv": [__file__],
                                      "exit_status": 0, "passed": len(self.cases), "run_directory": str(self.results_dir)})
         provenance.seal_regression_results(path)
         run = subprocess.run([sys.executable, "-B", sail.__file__, "--results", str(path), "--sail", str(self.fake_sail),
@@ -358,6 +459,7 @@ class RunnerCLITests(unittest.TestCase):
                     "sail_non_m": "privilege", "bad_count": "summary/trace event counts disagree",
                     "dut_empty": "DUT trace empty", "dut_first_only": "summary/trace event counts disagree",
                     "dut_no_store": "unique matching tohost", "bad_order": "invalid validity/order/epoch",
+                    "bad_epoch": "epoch start (must equal --reset-cycles)",
                     "sail_malformed": "malformed/duplicate record", "sail_empty": "final step delimiter",
                     "sail_truncated": "final step delimiter", "sail_bad_index": "malformed/duplicate record",
                     "bad_process": "Sail process exit 7"}

@@ -1,5 +1,6 @@
 """Tests for build layout, upstream ISA selection and simulator result handling."""
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,19 @@ from unittest.mock import patch
 import run_riscv_tests as suite
 import run_arch_tests as act
 import kv32_provenance as provenance
+
+
+def uart_report(console=""):
+    raw = list(console.encode())
+    return dict(uart_decoded_bytes=raw, uart_tx_bytes=raw.copy(), uart_completed_frames=len(raw),
+                uart_frame_errors=0, uart_aborted_frames=0, uart_pending=False)
+
+
+def elf_image(data=b"\x13\0\0\0", *, entry=0x80000000, flags=0, bss=4):
+    header = struct.pack("<16sHHIIIIIHHHHHH", b"\x7fELF\x01\x01\x01", 2, 243, 1, entry,
+                         52, 0, flags, 52, 32, 1, 0, 0, 0)
+    program = struct.pack("<8I", 1, 84, 0x80000000, 0x80000000, len(data), len(data) + bss, 5, 4)
+    return header + program + data
 
 
 class RiscvTestsRunnerTest(unittest.TestCase):
@@ -31,15 +45,18 @@ class RiscvTestsRunnerTest(unittest.TestCase):
         self.identity = suite.provenance.Build(sim, 2, {"build_id": "test-build", "inputs": {"config": config},
                                                         "sim_sha256": suite.provenance.sha256(sim)})
         self.report = {"schema_version": 1, "exit_status": 0, "outcome": "pass", "pipeline_version": 2,
-                       "tohost_value": 1, **config}
+                       "tohost_value": 1, "cycles": 20, "retirements": 3, **uart_report(), **config}
 
-    def invoke(self, report, returncode=0):
+    def invoke(self, report, returncode=0, duplicate=None):
         directory = Path(tempfile.mkdtemp(dir=self.directory))
 
         def simulate(command, **kwargs):
             params, path = suite.provenance._parameters(command, self.identity.manifest["inputs"]["config"])
             fields = dict(params, build_id="test-build", run_id=kwargs["env"][suite.provenance.RUN_ID_ENV])
-            path.write_text(report if isinstance(report, str) else json.dumps(fields | report))
+            raw = report if isinstance(report, str) else json.dumps(fields | report)
+            if duplicate is not None:
+                raw = "{" + json.dumps(duplicate) + ": null," + raw[1:]
+            path.write_text(raw)
             return subprocess.CompletedProcess(command, returncode, "stdout", "stderr")
         with patch.object(suite.subprocess, "run", side_effect=simulate):
             return suite.run_one(self.identity, self.entry, directory, 1000, 10, 7, 3, 5)
@@ -58,6 +75,26 @@ class RiscvTestsRunnerTest(unittest.TestCase):
                 self.assertEqual(result["status"], "fail")
         self.assertEqual(self.invoke(self.report, returncode=1)["status"], "fail")
         self.assertEqual(self.invoke(self.report, returncode=-9)["status"], "fail")
+
+    def test_ambiguous_or_impossible_summary_is_rejected_for_exact_reason(self):
+        for field, invalid, reason in (
+            ("cycles", True, "invalid execution cycles"), ("cycles", 1001, "invalid execution cycles"),
+            ("retirements", 21, "invalid execution retirements"),
+            ("retirements", 0, "invalid execution retirements"), ("tohost_value", True, "invalid tohost value"),
+            ("uart_tx_bytes", [False], "invalid UART bytes"),
+            ("uart_completed_frames", False, "invalid UART uart_completed_frames"),
+            ("uart_frame_errors", 1, "invalid UART uart_frame_errors"),
+            ("uart_aborted_frames", False, "invalid UART uart_aborted_frames"),
+            ("uart_pending", 0, "pending frame"), ("seed", True, "summary seed mismatch"),
+        ):
+            with self.subTest(field=field, invalid=invalid):
+                self.assertEqual(self.invoke(self.report)["status"], "pass")
+                result = self.invoke(self.report | {field: invalid})
+                self.assertEqual(result["status"], "fail")
+                self.assertIn(reason, result["error"])
+        result = self.invoke(self.report, duplicate="tohost_value")
+        self.assertEqual(result["status"], "fail")
+        self.assertIn("duplicate JSON key: tohost_value", result["error"])
 
     def test_missing_and_invalid_summary(self):
         completed = subprocess.CompletedProcess([], -6, "", "assertion failed")
@@ -122,13 +159,20 @@ class RiscvTestsRunnerTest(unittest.TestCase):
                  "rv32uc": ["rvc"], "rv32mi": ["scall", "breakpoint", "zicntr", "pmpaddr"]}
         versions = ["", "", "/gnu/bin/ld", "gcc version", "GNU ld version"]
 
+        for group, group_names in names.items():
+            group_dir = self.directory / "isa" / group
+            group_dir.mkdir(parents=True)
+            for name in group_names:
+                (group_dir / (name + ".S")).write_text(name)
+
         def compile_elf(command, **kwargs):
-            Path(command[-1]).write_bytes(b"compiled fixture")
+            Path(command[-1]).write_bytes(elf_image(Path(command[-3]).read_bytes()))
             return subprocess.CompletedProcess(command, 0, "", "")
 
         with patch.object(suite.provenance, "checkout_revision", side_effect=[suite.REVISION, suite.ENV_REVISION]), \
                 patch.object(suite, "output", side_effect=versions), \
                 patch.object(suite.shutil, "which", return_value="/gnu/bin/ld"), \
+                patch.object(suite, "tool_identity", return_value={"path": "/gnu/tool", "version": "GNU 1"}), \
                 patch.object(suite, "test_names", side_effect=lambda source, group: names[group]), \
                 patch.object(suite, "tohost_address", return_value=0x80001000), \
                 patch.object(suite.subprocess, "run", side_effect=compile_elf) as compile_test:
@@ -155,7 +199,7 @@ class RiscvTestsRunnerTest(unittest.TestCase):
 
     def manifest(self, entries):
         manifest = self.directory / "manifest.json"
-        manifest.write_text(json.dumps({"schema_version": 2, "suite": "kv32-riscv-tests",
+        manifest.write_text(json.dumps({"schema_version": 3, "suite": "kv32-riscv-tests",
                                         "revision": suite.REVISION, "env_revision": suite.ENV_REVISION,
                                         "tests": entries}))
         return argparse.Namespace(manifest=manifest, build_dir=self.directory, filter="", jobs=1,
@@ -166,7 +210,8 @@ class RiscvTestsRunnerTest(unittest.TestCase):
         skipped = {"test": "rv32ui-p-fence_i", "group": "rv32ui", "status": "skip",
                    "reason": suite.EXCLUSIONS["rv32ui-p-fence_i"]}
         args = self.manifest([dict(self.entry, status="built"), skipped])
-        with patch.object(suite.provenance, "load_build", return_value=self.identity), \
+        with patch.object(suite, "validate_inputs", return_value=[dict(self.entry, status="built"), skipped]), \
+                patch.object(suite.provenance, "load_build", return_value=self.identity), \
                 patch.object(suite, "run_one", return_value=dict(self.entry, status="pass")):
             self.assertEqual(suite.run(args), 0)
         path, = self.directory.glob("riscv-tests-*/results.json")
@@ -175,18 +220,73 @@ class RiscvTestsRunnerTest(unittest.TestCase):
 
     def test_simulation_failure_returns_nonzero(self):
         args = self.manifest([dict(self.entry, status="built")])
-        with patch.object(suite.provenance, "load_build", return_value=self.identity), \
+        with patch.object(suite, "validate_inputs", return_value=[dict(self.entry, status="built")]), \
+                patch.object(suite.provenance, "load_build", return_value=self.identity), \
                 patch.object(suite, "run_one", return_value=dict(self.entry, status="fail", error="bad result")):
             self.assertEqual(suite.run(args), 1)
 
-    def test_empty_filter_and_build_failures_rejected(self):
-        args = self.manifest([dict(self.entry, status="built")])
+    def test_empty_filter_rejected(self):
+        built = dict(self.entry, status="built")
+        args = self.manifest([built])
         args.filter = "no-such-test"
-        with self.assertRaisesRegex(ValueError, "no built tests"):
+        with patch.object(suite, "validate_inputs", return_value=[built]), self.assertRaisesRegex(ValueError, "no built tests"):
             suite.run(args)
-        args = self.manifest([dict(self.entry, status="built"), {"test": "rv32ui-p-sub", "status": "build-fail"}])
-        with self.assertRaisesRegex(ValueError, "build failures"):
-            suite.run(args)
+
+    def test_manifest_binds_payload_and_pinned_inventory_before_filter(self):
+        source = self.directory / "upstream"
+        compiled = self.directory / "riscv-tests" / "compile-fixture"
+        elf_dir = compiled / "elfs"
+        elf_dir.mkdir(parents=True)
+        source.mkdir()
+        expected = {}
+        entries = []
+        for name, code in (("add", b"add!"), ("sub", b"sub!")):
+            test = f"rv32ui-p-{name}"
+            src = source / (name + ".S")
+            src.write_bytes(code)
+            expected[test] = {"test": test, "group": "rv32ui", "source": str(src),
+                              "source_sha256": provenance.sha256(src)}
+            elf = elf_dir / (test + ".elf")
+            elf.write_bytes(elf_image(code))
+            image = act.elf_fingerprint(elf)
+            entries.append(expected[test] | dict(status="built", elf=str(elf), tohost=self.entry["tohost"],
+                                                  elf_sha256=image["raw_sha256"], payload_sha256=image["payload_sha256"],
+                                                  command=suite.compile_command("gcc", source, expected[test], elf)))
+        args = self.manifest(entries)
+        doc = json.loads(args.manifest.read_text())
+        doc.update(source=str(source), compile_directory=str(compiled), compiler_command="gcc",
+                   tools={"nm": {"path": str(self.identity.sim), "sha256": self.identity.sha256}})
+        snapshot = compiled / "manifest.json"
+
+        def validate():
+            snapshot.write_text(json.dumps(doc))
+            return suite.validate_inputs(doc, self.directory, provenance.sha256(snapshot))
+
+        with patch.object(suite, "checked_source"), patch.object(suite, "inventory", return_value=expected), \
+                patch.object(suite, "tohost_address", return_value=self.entry["tohost"]):
+            self.assertEqual(validate(), doc["tests"])
+            first, second = doc["tests"]
+            for field, invalid, reason in (("source", first["source"], "source/name binding"),
+                                           ("elf", first["elf"], "ELF path or compile command"),
+                                           ("status", "build-fail", "manifest contains build failures"),
+                                           ("tohost", True, "tohost symbol binding")):
+                with self.subTest(field=field):
+                    original = second[field]
+                    second[field] = invalid
+                    with self.assertRaisesRegex(ValueError, reason):
+                        validate()
+                    second[field] = original
+            doc["tests"].pop()
+            with self.assertRaisesRegex(ValueError, "inventory differs"):
+                validate()
+            doc["tests"].append(second)
+            Path(second["elf"]).write_bytes(Path(first["elf"]).read_bytes() + b"different debug metadata")
+            image = act.elf_fingerprint(Path(second["elf"]))
+            second.update(elf_sha256=image["raw_sha256"], payload_sha256=image["payload_sha256"])
+            args.manifest.write_text(json.dumps(doc))
+            args.filter = "add"  # Cannot hide a duplicate image outside the selected subset.
+            with self.assertRaisesRegex(ValueError, r"duplicate ELF image \(payload_sha256\): rv32ui-p-add and rv32ui-p-sub"):
+                suite.run(args)
 
     def test_output_scripts_reject_paths_outside_build(self):
         scripts = [("tools/configure.py", []),
@@ -231,6 +331,24 @@ class RiscvTestsRunnerTest(unittest.TestCase):
         self.assertEqual(build.call_args.args[0].build_dir, output.resolve())
         self.assertEqual(build.call_args.args[0].gcc, Path("riscv32-unknown-elf-gcc"))
         self.assertEqual(build.call_args.args[0].nm, Path("riscv32-unknown-elf-nm"))
+
+    def test_runner_cli_limits_fail_for_the_specific_argument(self):
+        base = ["--build-dir", str(self.directory), "--pipeline-version", "2", "--sim", str(self.identity.sim)]
+        shared = [("--timeout", "nan", "must be finite and positive"), ("--jobs", "0", "must be positive"),
+                  ("--max-cycles", str(1 << 64), "must be a positive uint64")]
+        upstream = ["run", "--manifest", str(self.directory / "unused.json"), *base]
+        act_args = ["--elf-dir", str(self.directory), "--act-dir", str(self.directory), *base]
+        for filename, options, invalid in (
+            ("run_arch_tests.py", act_args, shared),
+            ("run_riscv_tests.py", upstream, shared + [("--seed", "-1", "must be uint64"),
+                 ("--req-stall", str(1 << 32), "must be uint32"), ("--rsp-stall", "-1", "must be uint32")]),
+        ):
+            for flag, value, reason in invalid:
+                with self.subTest(filename=filename, flag=flag):
+                    result = subprocess.run([sys.executable, "-B", str(suite.ROOT / "tests" / filename),
+                                             *options, flag, value], capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 2)
+                    self.assertIn(f"{flag} {reason}", result.stderr)
 
     def test_riscv_cli_rejects_llvm_options(self):
         for option in ("--clang", "--lld"):
@@ -285,7 +403,9 @@ class RiscvTestsRunnerTest(unittest.TestCase):
 
 class IdentityAndActTest(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
+        build = Path(os.environ.get("KV32_UNIT_BUILD_DIR", suite.ROOT / "build"))
+        build.mkdir(parents=True, exist_ok=True)
+        self.temp = tempfile.TemporaryDirectory(prefix="unit-identity-", dir=build)
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name).resolve()
         self.elf = self.root / "Sm_mcause-00.elf"
@@ -361,7 +481,7 @@ class IdentityAndActTest(unittest.TestCase):
         digest = provenance.sha256(self.elf)
         success = f'\nRVCP-SUMMARY: TEST PASSED - Test File "{self.elf.stem}.S"\n\n'
 
-        def run(console, process_status=0, tohost=1, summary_status=0):
+        def run(console, process_status=0, tohost=1, summary_status=0, duplicate=None, **changes):
             directory = Path(tempfile.mkdtemp(dir=self.root))
 
             def simulate(command, **kwargs):
@@ -369,10 +489,12 @@ class IdentityAndActTest(unittest.TestCase):
                 params.update(clock_hz=self.config["clock_hz"], uart_div=self.config["uart_div"],
                               schema_version=1, pipeline_version=2, build_id=self.manifest["build_id"],
                               run_id=kwargs["env"][provenance.RUN_ID_ENV], exit_status=summary_status,
-                              cycles=20, retirements=2, outcome="pass", tohost_value=tohost,
-                              uart_decoded_bytes=list(console.encode()), uart_tx_bytes=list(console.encode()),
-                              uart_frame_errors=0, uart_aborted_frames=0, uart_pending=False)
-                provenance.write_json(report_path, params)
+                              cycles=20, retirements=2, outcome="pass", tohost_value=tohost, **uart_report(console))
+                params.update(changes)
+                payload = json.dumps(params)
+                if duplicate is not None:
+                    payload = "{" + json.dumps(duplicate) + ": null," + payload[1:]
+                report_path.write_text(payload)
                 return subprocess.CompletedProcess(command, process_status, "", "")
 
             with patch.object(act.subprocess, "run", side_effect=simulate):
@@ -382,10 +504,51 @@ class IdentityAndActTest(unittest.TestCase):
         for result, reason in ((run(success, process_status=2), "exit_status mismatch"),
                                (run(success, process_status=2, summary_status=2), "process exit 2"),
                                (run(success, tohost=3), "tohost=1"),
+                               (run(success, tohost=True), "invalid tohost value"),
+                               (run(success, cycles=0), "invalid execution cycles"),
+                               (run(success, retirements=True), "invalid execution retirements"),
+                               (run(success, uart_completed_frames=len(success) - 1), "uart_completed_frames"),
+                               (run(success, uart_frame_errors=False), "uart_frame_errors"),
+                               (run(success, duplicate="tohost_value"), "duplicate JSON key: tohost_value"),
                                (run(success + "RVCP-SUMMARY: TEST FAILED"), "UART success record"),
                                (run("no mark"), "UART success record")):
             self.assertEqual(result["status"], "fail")
             self.assertIn(reason, result["error"])
+
+    def test_act_fingerprint_distinguishes_raw_identity_from_loaded_bytes(self):
+        image = elf_image()
+        self.elf.write_bytes(image)
+        initial = act.elf_fingerprint(self.elf)
+        segment, = initial["load_segments"]
+        self.assertEqual(segment["zero_fill_bytes"], 4)
+        self.assertEqual(segment["loaded_bytes_sha256"], hashlib.sha256(image[-4:] + bytes(4)).hexdigest())
+        self.elf.write_bytes(image + b"new debug data")
+        annotated = act.elf_fingerprint(self.elf)
+        self.assertNotEqual(initial["raw_sha256"], annotated["raw_sha256"])
+        self.assertEqual(initial["ordered_load_sha256"], annotated["ordered_load_sha256"])
+        for variant in (elf_image(bss=8), elf_image(b"\x13\0\0\x01"), elf_image(flags=1),
+                        elf_image(entry=0x80000002)):
+            self.elf.write_bytes(variant)
+            self.assertNotEqual(initial["ordered_load_sha256"], act.elf_fingerprint(self.elf)["ordered_load_sha256"])
+        self.elf.write_bytes(image[:-1])
+        with self.assertRaisesRegex(ValueError, "invalid or oversized ELF PT_LOAD"):
+            act.elf_fingerprint(self.elf)
+
+    def test_act_rejects_copied_payload_under_another_valid_source_name(self):
+        elfs = self.root / "elfs"
+        tests = self.root / "tests"
+        for path in (elfs / "priv" / "Sm", tests / "priv" / "Sm"):
+            path.mkdir(parents=True)
+        for name, data in (("First", b"abcd"), ("Second", b"wxyz")):
+            (elfs / "priv" / "Sm" / (name + ".elf")).write_bytes(elf_image(data))
+            (tests / "priv" / "Sm" / (name + ".S")).write_text(name)
+        case, = act.selected_images(elfs, self.root, "First").values()
+        self.assertEqual(case["source"], "tests/priv/Sm/First.S")
+        second = elfs / "priv" / "Sm" / "Second.elf"
+        for metadata, reason in ((b"", "raw_sha256"), (b"different debug section", "payload_sha256")):
+            second.write_bytes(elf_image(b"abcd") + metadata)
+            with self.assertRaisesRegex(ValueError, f"duplicate ELF image.*{reason}.*First.elf and .*Second.elf"):
+                act.selected_images(elfs, self.root, "First")
 
     def test_act_one_structured_exact_xfail(self):
         deviation, = provenance.read_json(act.DEVIATIONS_PATH)["deviations"]
@@ -397,17 +560,13 @@ class IdentityAndActTest(unittest.TestCase):
                    'RVCP: Register: x6\nRVCP: Bad Value:      0x00000000\nRVCP: Expected Value: 0x00000008\n'
                    'RVCP: END OF DEBUG INFORMATION')
 
-        header = struct.pack("<16sHHIIIIIHHHHHH", b"\x7fELF\x01\x01\x01", 2, 243, 1, 0x80000000,
-                             52, 0, 0, 52, 32, 1, 0, 0, 0)
-        program = struct.pack("<8I", 1, 84, 0x80000000, 0x80000000, 4, 4, 5, 4)
-        image = header + program + b"\x13\0\0\0"
+        image = elf_image()
         self.elf.write_bytes(image)
         deviation["elf_sha256"] = provenance.sha256(self.elf)
 
         def result(console, tohost=3):
             report = dict(outcome="fail", tohost_value=tohost, cycles=100, retirements=13,
-                          uart_decoded_bytes=list(console.encode()), uart_tx_bytes=list(console.encode()),
-                          uart_frame_errors=0, uart_aborted_frames=0, uart_pending=False)
+                          max_cycles=100, **uart_report(console))
             return act.classify(self.elf, 1, report, deviation)
 
         self.assertEqual(result(failure)["status"], "known-deviation")

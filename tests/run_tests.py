@@ -4638,6 +4638,7 @@ def main():
     extra_seeds = tuple(dict.fromkeys(seed for seed in args.random_seed if seed not in ROBUST_DEFAULT_RANDOM_SEEDS))
     firmware_elf = args.firmware_elf.expanduser().resolve() if args.firmware_elf is not None else None
     runner = Runner(build, build_dir, cfg, args.timeout, extra_seeds, firmware_elf)
+    generator = provenance.tool_identity(__file__, provenance.__file__, platform_config.__file__)
     firmware_input = {"path": str(runner.firmware_elf), "sha256": provenance.sha256(runner.firmware_elf)} if runner.firmware_elf.is_file() else None
     fatal = None
     try:
@@ -4645,6 +4646,7 @@ def main():
     except Exception as error:
         fatal = f"{type(error).__name__}: {error}"
         runner.results.append({"name": "fixture_runner", "status": "fail", "error": fatal})
+    provenance.verify_tool_identity(generator)
     coverage = runner.coverage()
     runner.results.append({"name": "required_rv32i_coverage", "status": "fail" if coverage["missing"] else "pass",
                            "missing": coverage["missing"],
@@ -4688,6 +4690,7 @@ def main():
             "read_fault_probe": "Persistent load-address faults are checked with upper-byte loads plus execution/fetch of a known RAM instruction and return word",
         },
         "provenance_schema": 1, "build": build.evidence(), "firmware_input": firmware_input,
+        "fixture_generator": generator, "execution_argv": [sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]],
         "config": cfg.__dict__, "sim": str(sim), "sim_sha256": build.sha256,
         "python": sys.version, "host": platform.platform(), "run_directory": str(runner.run_dir),
         "coverage": coverage, "csr_coverage": csr_coverage, "platform_coverage": platform_coverage,

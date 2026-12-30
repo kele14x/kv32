@@ -12,6 +12,7 @@ import tempfile
 import time
 
 import kv32_provenance as provenance
+from run_arch_tests import elf_fingerprint, execution_evidence, register_elf, tool_identity
 
 ROOT = provenance.ROOT
 REVISION = "61d7d4863db26c864aeeb84c8381b614b762085e"
@@ -49,8 +50,7 @@ def tohost_address(nm, elf):
     return addresses[0]
 
 
-def build(args):
-    source = args.riscv_tests_dir.resolve()
+def checked_source(source):
     if not source.is_dir():
         raise ValueError("missing upstream checkout; run make riscv-tests-fetch first")
     revision = provenance.checkout_revision(source)
@@ -60,6 +60,37 @@ def build(args):
     for checkout in (source, source / "env"):
         if output(["git", "-C", str(checkout), "status", "--porcelain", "--untracked-files=normal"]):
             raise ValueError(f"dirty upstream checkout: {checkout}; pinned tests must be unmodified")
+    return revision, env_revision
+
+
+def inventory(source):
+    tests = {}
+    for group in GROUPS:
+        for name in test_names(source, group):
+            test = f"{group}-p-{name}"
+            if test in tests:
+                raise ValueError(f"duplicate pinned upstream test: {test}")
+            src = source / "isa" / group / (name + ".S")
+            tests[test] = {"test": test, "group": group, "source": str(src),
+                           "source_sha256": provenance.sha256(src)}
+    unknown = set(EXCLUSIONS) - tests.keys()
+    if unknown:
+        raise ValueError("exclusions absent from pinned suite: " + ", ".join(sorted(unknown)))
+    return tests
+
+
+def compile_command(compiler, source, entry, elf):
+    march = "rv32iac_zicsr" if entry["group"] == "rv32uc" else "rv32ia_zicsr"
+    return [str(compiler), "-fno-pie", "-no-pie", "-nostartfiles", "-march=" + march,
+            "-mabi=ilp32", "-mcmodel=medany", "-mno-relax", "-nostdlib", "-static",
+            "-Wl,--no-relax", "-I" + str(source / "env" / "p"),
+            "-I" + str(source / "isa" / "macros" / "scalar"),
+            "-Wl,-T," + str(source / "env" / "p" / "link.ld"), entry["source"], "-o", str(elf)]
+
+
+def build(args):
+    source = args.riscv_tests_dir.resolve()
+    revision, env_revision = checked_source(source)
     compiler = args.gcc
     linker_name = output([str(compiler), "-print-prog-name=ld"])
     linker = shutil.which(linker_name)
@@ -70,34 +101,31 @@ def build(args):
     compiled = Path(tempfile.mkdtemp(prefix="compile-", dir=suite_dir))
     elf_dir = compiled / "elfs"
     elf_dir.mkdir()
-    tests = []
-    for group in GROUPS:
-        march = "rv32iac_zicsr" if group == "rv32uc" else "rv32ia_zicsr"
-        for name in test_names(source, group):
-            test = f"{group}-p-{name}"
-            entry = {"test": test, "group": group}
-            tests.append(entry)
-            if test in EXCLUSIONS:
-                entry.update(status="skip", reason=EXCLUSIONS[test])
-                continue
-            elf = elf_dir / (test + ".elf")
-            command = [str(compiler), "-fno-pie", "-no-pie", "-nostartfiles", "-march=" + march,
-                       "-mabi=ilp32", "-mcmodel=medany", "-mno-relax", "-nostdlib", "-static",
-                       "-Wl,--no-relax", "-I" + str(source / "env" / "p"),
-                       "-I" + str(source / "isa" / "macros" / "scalar"),
-                       "-Wl,-T," + str(source / "env" / "p" / "link.ld"),
-                       str(source / "isa" / group / (name + ".S")), "-o", str(elf)]
-            entry.update(command=command, elf=str(elf))
-            completed = subprocess.run(command, capture_output=True, text=True, timeout=120, check=False)
-            (elf_dir / (test + ".build.log")).write_text(completed.stdout + completed.stderr)
-            if completed.returncode:
-                entry.update(status="build-fail", error=completed.stderr.strip())
-            else:
-                entry.update(status="built", tohost=tohost_address(args.nm, elf), elf_sha256=provenance.sha256(elf))
-    unknown = set(EXCLUSIONS) - {entry["test"] for entry in tests}
-    if unknown:
-        raise ValueError("exclusions absent from pinned suite: " + ", ".join(sorted(unknown)))
-    report = {"schema_version": 2, "suite": "kv32-riscv-tests", "revision": revision,
+    tools = {name: tool_identity(command) for name, command in (("gcc", compiler), ("ld", linker), ("nm", args.nm))}
+    if any(not tool or not tool["version"] for tool in tools.values()):
+        raise ValueError("cannot identify upstream GCC, linker or nm tools")
+    tests = list(inventory(source).values())
+    seen = {}
+    for entry in tests:
+        test = entry["test"]
+        if test in EXCLUSIONS:
+            entry.update(status="skip", reason=EXCLUSIONS[test])
+            continue
+        elf = elf_dir / (test + ".elf")
+        command = compile_command(compiler, source, entry, elf)
+        entry.update(command=command, elf=str(elf))
+        completed = subprocess.run(command, capture_output=True, text=True, timeout=120, check=False)
+        (elf_dir / (test + ".build.log")).write_text(completed.stdout + completed.stderr)
+        if completed.returncode:
+            entry.update(status="build-fail", error=completed.stderr.strip())
+        else:
+            image = elf_fingerprint(elf)
+            register_elf(seen, test, image)
+            entry.update(status="built", tohost=tohost_address(tools["nm"]["path"], elf),
+                         elf_sha256=image["raw_sha256"], payload_sha256=image["payload_sha256"])
+    report = {"schema_version": 3, "suite": "kv32-riscv-tests", "revision": revision,
+              "compile_directory": str(compiled), "tools": tools, "compiler_command": str(compiler),
+              "builder_sha256": provenance.sha256(Path(__file__)),
               "env_revision": env_revision, "source": str(source), "groups": list(GROUPS),
               "environment": "upstream env/p, executed in KV32's machine-only mode",
               "coverage_notes": ["U/S-dependent branches in machine tests are feature-detected and skipped upstream.",
@@ -138,9 +166,8 @@ def run_one(build_identity, entry, run_dir, max_cycles, timeout, seed=1, req_sta
         result["returncode"] = completed.returncode
         report = invocation.validate(completed.returncode)
         result["summary"] = report
-        if (completed.returncode == 0 and report["schema_version"] == 1 and report["exit_status"] == 0
-                and report["outcome"] == "pass" and report["tohost_value"] == 1
-                and report["test_tohost"] == entry["tohost"]):
+        execution_evidence(report, max_cycles)
+        if completed.returncode == 0 and report["outcome"] == "pass" and report["tohost_value"] == 1:
             result["status"] = "pass"
         else:
             result["error"] = (f"simulator outcome {report.get('outcome')}, exit {completed.returncode}, "
@@ -156,25 +183,65 @@ def run_one(build_identity, entry, run_dir, max_cycles, timeout, seed=1, req_sta
     return result
 
 
+def validate_inputs(manifest, build_dir, manifest_hash):
+    if (manifest["schema_version"] != 3 or manifest["suite"] != "kv32-riscv-tests"
+            or manifest["revision"] != REVISION or manifest["env_revision"] != ENV_REVISION):
+        raise ValueError("manifest does not match the pinned riscv-tests suite with source and ELF fingerprints")
+    source = Path(manifest["source"])
+    if source != source.resolve():
+        raise ValueError("manifest upstream source must be an absolute canonical path")
+    checked_source(source)
+    expected = inventory(source)
+    entries = manifest["tests"]
+    names = [entry["test"] for entry in entries]
+    if names != list(expected):
+        raise ValueError("manifest test inventory differs from pinned upstream Makefrags (missing, extra or duplicate name)")
+    compiled = Path(manifest["compile_directory"])
+    if (compiled != compiled.resolve() or compiled.parent != build_dir / "riscv-tests"
+            or not compiled.name.startswith("compile-")):
+        raise ValueError("manifest compile directory is not from the selected upstream build")
+    nm = manifest["tools"]["nm"]
+    seen = {}
+    elfs = []
+    for entry in entries:
+        test = entry["test"]
+        if any(entry.get(key) != value for key, value in expected[test].items()):
+            raise ValueError(f"riscv-tests source/name binding mismatch: {test}")
+        registered = EXCLUSIONS.get(test)
+        if (entry["status"] == "skip") != (registered is not None) or (registered and entry.get("reason") != registered):
+            raise ValueError(f"unregistered riscv-tests exclusion: {test}")
+        if entry["status"] == "skip":
+            continue
+        if entry["status"] != "built":
+            raise ValueError(f"manifest contains build failures; rebuild the suite: {test}")
+        elf = compiled / "elfs" / (test + ".elf")
+        if (entry["elf"] != str(elf) or elf.resolve() != elf or
+                entry["command"] != compile_command(manifest["compiler_command"], source, entry, elf)):
+            raise ValueError(f"riscv-tests ELF path or compile command does not bind to test {test}")
+        image = elf_fingerprint(elf)
+        if (image["raw_sha256"], image["payload_sha256"]) != (entry["elf_sha256"], entry["payload_sha256"]):
+            raise ValueError(f"riscv-tests ELF differs from the selected build manifest: {test}")
+        register_elf(seen, test, image)
+        elfs.append((elf, entry))
+    if provenance.sha256(compiled / "manifest.json") != manifest_hash:
+        raise ValueError("upstream manifest differs from the original compile manifest")
+    nm_path = Path(nm["path"])
+    if nm_path != nm_path.resolve() or provenance.sha256(nm_path) != nm["sha256"]:
+        raise ValueError("upstream nm differs from the compile manifest")
+    for elf, entry in elfs:
+        if type(entry["tohost"]) is not int or entry["tohost"] != tohost_address(nm_path, elf):
+            raise ValueError(f"riscv-tests tohost symbol binding mismatch: {entry['test']}")
+    return entries
+
+
 def run(args):
     manifest_path = args.manifest.resolve()
     manifest_hash = provenance.sha256(manifest_path)
     manifest = provenance.read_json(manifest_path)
-    if (manifest["schema_version"] != 2 or manifest["suite"] != "kv32-riscv-tests"
-            or manifest["revision"] != REVISION or manifest["env_revision"] != ENV_REVISION):
-        raise ValueError("manifest does not match the pinned riscv-tests suite with ELF fingerprints")
-    entries = [entry for entry in manifest["tests"] if args.filter in entry["test"]]
-    names = [entry["test"] for entry in entries]
-    if len(set(names)) != len(names) or any(not re.fullmatch(r"rv32(u[iac]|mi)-p-[a-z0-9_-]+", name) for name in names):
-        raise ValueError("manifest contains duplicate or invalid riscv-tests names")
+    entries = [entry for entry in validate_inputs(manifest, args.build_dir, manifest_hash)
+               if args.filter in entry["test"]]
     if not any(entry["status"] == "built" for entry in entries):
         raise ValueError("no built tests match the filter; run make riscv-tests-elfs first")
-    if any(entry["status"] not in ("built", "skip") for entry in entries):
-        raise ValueError("manifest contains build failures; rebuild the suite")
-    for entry in entries:
-        registered = EXCLUSIONS.get(entry["test"])
-        if (entry["status"] == "skip") != (registered is not None) or (registered and entry.get("reason") != registered):
-            raise ValueError(f"unregistered riscv-tests exclusion: {entry['test']}")
     build_identity = provenance.load_build(args.sim, args.pipeline_version, build_dir=args.build_dir)
     args.build_dir.mkdir(parents=True, exist_ok=True)
     run_dir = Path(tempfile.mkdtemp(prefix="riscv-tests-", dir=args.build_dir))
@@ -193,6 +260,8 @@ def run(args):
     report = {key: value for key, value in manifest.items() if key != "tests"}
     report.update(sim=str(build_identity.sim), filter=args.filter, pipeline_version=build_identity.pipeline_version,
                   build=build_identity.evidence(), run_directory=str(run_dir),
+                  runner_sha256=provenance.sha256(Path(__file__)),
+                  evidence_checker_sha256=provenance.sha256(Path(__file__).with_name("run_arch_tests.py")),
                   input_manifest=str(input_manifest), input_manifest_sha256=manifest_hash,
                   max_cycles=args.max_cycles, timeout=args.timeout,
                   seed=args.seed, req_stall=args.req_stall, rsp_stall=args.rsp_stall,
@@ -236,10 +305,16 @@ def main():
     args.build_dir = args.build_dir.resolve()
     if args.build_dir != ROOT / "build" and ROOT / "build" not in args.build_dir.parents:
         parser.error("--build-dir must be under the repository's build/ directory")
-    if args.command == "run" and (args.max_cycles <= 0 or args.timeout <= 0 or args.jobs <= 0
-                                   or not 0 <= args.seed < 1 << 64
-                                   or not 0 <= args.req_stall < 1 << 32 or not 0 <= args.rsp_stall < 1 << 32):
-        parser.error("invalid cycle/timeout/jobs, seed or stall limits")
+    if args.command == "run":
+        if not 0 < args.max_cycles < 1 << 64:
+            parser.error("--max-cycles must be a positive uint64")
+        if not 0 < args.timeout < float("inf"):
+            parser.error("--timeout must be finite and positive")
+        if args.jobs <= 0:
+            parser.error("--jobs must be positive")
+        for key, bits in (("seed", 64), ("req_stall", 32), ("rsp_stall", 32)):
+            if not 0 <= getattr(args, key) < 1 << bits:
+                parser.error(f"--{key.replace('_', '-')} must be uint{bits}")
     try:
         return build(args) if args.command == "build" else run(args)
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:

@@ -6,6 +6,8 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -32,6 +34,89 @@ FAIL_RECORD = re.compile(
     r'RVCP: Expected Value: (?P<expected>0x[0-9a-f]{8})\n'
     r'RVCP: END OF DEBUG INFORMATION'
 )
+
+
+def execution_evidence(report, max_cycles):
+    cycles = report.get("cycles")
+    retirements = report.get("retirements")
+    if type(cycles) is not int or not 0 < cycles <= max_cycles:
+        raise ValueError("invalid execution cycles (must be positive and within the cycle limit)")
+    if type(retirements) is not int or not 0 < retirements <= cycles:
+        raise ValueError("invalid execution retirements (must be positive and no more than cycles)")
+    tohost = report.get("tohost_value")
+    if type(tohost) is not int or not 0 <= tohost < 1 << 32:
+        raise ValueError("invalid tohost value (must be an unsigned 32-bit integer)")
+    decoded, tx = (report.get(key) for key in ("uart_decoded_bytes", "uart_tx_bytes"))
+    for raw in (decoded, tx):
+        if not isinstance(raw, list) or any(type(byte) is not int or not 0 <= byte <= 255 for byte in raw):
+            raise ValueError("invalid UART bytes (must be lists of unsigned 8-bit integers)")
+    for key, expected in (("uart_completed_frames", len(decoded)), ("uart_frame_errors", 0),
+                          ("uart_aborted_frames", 0)):
+        value = report.get(key)
+        if type(value) is not int or value != expected:
+            raise ValueError(f"invalid UART {key}: expected {expected}, got {value!r}")
+    if tx != decoded or report.get("uart_pending") is not False:
+        raise ValueError("inconsistent UART transmit/decode bytes or pending frame")
+    return bytes(decoded)
+
+
+def elf_fingerprint(path):
+    """Describe a KV32 ELF32 RISC-V executable without changing the waiver identity."""
+    with path.open("rb") as stream:
+        raw = stream.read(16 * 1024 * 1024 + 1)
+    if not 52 <= len(raw) <= 16 * 1024 * 1024 or raw[:7] != b"\x7fELF\x01\x01\x01":
+        raise ValueError(f"expected a bounded ELF32 little-endian v1 image: {path}")
+    etype, machine, version, entry, phoff, _, flags, ehsize, phsize, phnum, *_ = struct.unpack_from(
+        "<HHIIIIIHHHHHH", raw, 16)
+    if (etype, machine, version, ehsize, phsize) != (2, 243, 1, 52, 32):
+        raise ValueError(f"expected an ELF32 RISC-V executable: {path}")
+    if not 0 < phnum < 0xffff or phoff < ehsize or phoff + phnum * phsize > len(raw):
+        raise ValueError(f"invalid ELF program header table: {path}")
+    segments = []
+    total_memsz = 0
+    for index in range(phnum):
+        kind, offset, vaddr, paddr, filesz, memsz, perms, align = struct.unpack_from(
+            "<8I", raw, phoff + index * phsize)
+        if kind != 1:
+            continue
+        total_memsz += memsz
+        if (filesz > memsz or offset + filesz > len(raw) or paddr + memsz > 1 << 32
+                or total_memsz > 16 * 1024 * 1024):
+            raise ValueError(f"invalid or oversized ELF PT_LOAD #{index}: {path}")
+        data = raw[offset:offset + filesz]
+        bss = memsz - filesz
+        loaded = hashlib.sha256(data)
+        zeros = bytes(min(bss, 64 * 1024))
+        for position in range(0, bss, 64 * 1024):
+            loaded.update(zeros[:min(bss - position, len(zeros))])
+        segments.append({"program_header_index": index, "file_offset": offset,
+                         "virtual_address": vaddr, "physical_address": paddr,
+                         "file_size": filesz, "memory_size": memsz, "flags": perms,
+                         "alignment": align, "zero_fill_bytes": bss,
+                         "file_bytes_sha256": hashlib.sha256(data).hexdigest(),
+                         "loaded_bytes_sha256": loaded.hexdigest()})
+    if not segments:
+        raise ValueError(f"ELF has no PT_LOAD segments: {path}")
+    header = {"elf_class": 32, "byte_order": "little", "machine": machine, "type": etype,
+              "version": version, "entry": entry, "flags": flags,
+              "os_abi": raw[7], "abi_version": raw[8]}
+    ordered_loads = [{k: v for k, v in s.items() if k not in ("file_offset", "program_header_index")}
+                     for s in segments]
+    # Duplicate check ignores file layout, metadata, and BSS representation. Neither
+    # digest can substitute for an exact raw ELF SHA-256 when applying a waiver.
+    mapped = sorted((s["physical_address"], s["memory_size"], s["loaded_bytes_sha256"])
+                    for s in segments if s["memory_size"])
+    return {"raw_sha256": hashlib.sha256(raw).hexdigest(), "header": header, "load_segments": segments,
+            "ordered_load_sha256": provenance.digest_json({"header": header, "segments": ordered_loads}),
+            "payload_sha256": provenance.digest_json({"entry": entry, "segments": mapped})}
+
+
+def register_elf(seen, name, image):
+    for key in ("raw_sha256", "payload_sha256"):
+        identity = key, image[key]
+        if identity in seen:
+            raise ValueError(f"duplicate ELF image ({key}): {seen[identity]} and {name}")
+        seen[identity] = name
 
 
 def tool_version(command):
@@ -75,15 +160,23 @@ def pinned_archive_manifest(root, *, generated=False):
     return manifest
 
 
+def config_identity():
+    return {p.name: provenance.sha256(p) for p in sorted(ACT_CONFIG.iterdir()) if p.is_file()}
+
+
 def act_identity(root, archive_manifest=None, *, generated=False):
     if archive_manifest is not None:
         actual = pinned_archive_manifest(root, generated=generated)
         additions = actual.pop("generated_tests", {})
-        if provenance.read_json(archive_manifest) != actual:
+        recorded = provenance.read_json(archive_manifest)
+        config_at_archive = recorded.pop("test_config_files", None)
+        if recorded != actual:
             raise ValueError("ACT archive manifest mismatch")
+        if config_at_archive is not None and config_at_archive != config_identity():
+            raise ValueError("ACT configuration changed after the source archive was prepared")
         return {"kind": "verified archive", "revision": ACT_REVISION, "path": str(root),
                 "manifest": str(archive_manifest), "manifest_sha256": provenance.sha256(archive_manifest),
-                "generated_tests": additions}
+                "config_at_archive": config_at_archive, "generated_tests": additions}
     revision = provenance.checkout_revision(root)
     if revision != ACT_REVISION:
         raise ValueError(f"expected pinned ACT checkout {ACT_REVISION}, got {revision}")
@@ -93,20 +186,9 @@ def act_identity(root, archive_manifest=None, *, generated=False):
 
 
 def classify(elf, returncode, report, deviation):
-    if (type(report.get("cycles")) is not int or report["cycles"] <= 0 or
-            type(report.get("retirements")) is not int or report["retirements"] <= 0):
-        raise ValueError("missing or invalid ACT execution counters")
-    raw = report["uart_decoded_bytes"]
-    if not isinstance(raw, list) or any(type(byte) is not int or not 0 <= byte <= 255 for byte in raw):
-        raise ValueError("invalid ACT decoded UART bytes")
-    console = bytes(raw).decode("ascii")
-    if (report.get("uart_tx_bytes") != raw or report.get("uart_pending") is not False or
-            report.get("uart_frame_errors") != 0 or report.get("uart_aborted_frames") != 0):
-        raise ValueError("ACT UART pin/time/frame evidence is inconsistent")
+    console = execution_evidence(report, report["max_cycles"]).decode("ascii").strip("\r\n")
     tohost = report["tohost_value"]
     outcome = report["outcome"]
-    if type(tohost) is not int:
-        raise ValueError("invalid ACT tohost value")
     if returncode == 0:
         if outcome != "pass" or tohost != 1:
             raise ValueError(f"ACT PASS requires outcome=pass and tohost=1, got {outcome}, {tohost}")
@@ -147,9 +229,20 @@ def run_one(build, elf, out_dir, max_cycles, timeout, *, elf_sha256, deviation=N
         (out_dir / (elf.stem + ".stderr.txt")).write_text(completed.stderr)
         result["returncode"] = completed.returncode
         report = invocation.validate(completed.returncode)
+        console = execution_evidence(report, max_cycles).decode("ascii")
         result.update(outcome=report["outcome"], cycles=report["cycles"], retirements=report["retirements"],
-                      tohost_value=report["tohost_value"], message=report.get("message", ""),
-                      console=bytes(report["uart_decoded_bytes"]).decode(errors="replace"))
+                      tohost_value=report["tohost_value"], message=report.get("message", ""), console=console)
+        observed = FAIL_RECORD.fullmatch(console.strip("\r\n"))
+        if observed is not None:
+            result["observed_failure_record"] = observed.groupdict()
+        if deviation is not None:
+            result["registered_identity_check"] = {
+                "raw_elf_sha256": {"expected": deviation["elf_sha256"], "actual": elf_sha256},
+                "returncode": {"expected": deviation["returncode"], "actual": completed.returncode},
+                "tohost_value": {"expected": deviation["tohost_value"], "actual": report["tohost_value"]},
+                "failure_record": {"expected": deviation["failure_record"],
+                                   "actual": result.get("observed_failure_record")},
+            }
         result.update(classify(elf, completed.returncode, report, deviation))
     except subprocess.TimeoutExpired:
         result["error"] = f"host timeout after {timeout}s"
@@ -162,30 +255,75 @@ def run_one(build, elf, out_dir, max_cycles, timeout, *, elf_sha256, deviation=N
     return result
 
 
+def selected_images(elf_dir, act_dir, image_filter):
+    cases = {}
+    names = set()
+    seen = {}
+    for elf in sorted(elf_dir.rglob("*.elf")):
+        if elf.name.endswith(".sig.elf"):
+            continue
+        relative = elf.relative_to(elf_dir)
+        if elf.name in names or elf.resolve() != elf or not re.fullmatch(r"[a-zA-Z0-9_.-]+\.elf", elf.name):
+            raise ValueError(f"ACT needs uniquely named, non-symlink ELF files: {relative}")
+        names.add(elf.name)
+        candidates = [relative.with_suffix(suffix) for suffix in (".S", ".c")]
+        sources = [act_dir / "tests" / name for name in candidates if (act_dir / "tests" / name).is_file()]
+        if len(sources) != 1 or sources[0].resolve() != sources[0]:
+            raise ValueError(f"ACT ELF has no unique matching ACT test source: {relative}")
+        src, = sources
+        image = elf_fingerprint(elf)
+        register_elf(seen, str(relative), image)
+        if image_filter in elf.name:
+            cases[elf] = {"source": str(src.relative_to(act_dir)), "source_sha256": provenance.sha256(src),
+                          "image": image}
+    if not cases:
+        raise ValueError(f"no ACT ELF matches the filter under {elf_dir}")
+    return cases
+
+
+def tool_identity(command):
+    executable = shutil.which(str(command))
+    if executable is None:
+        return None
+    path = Path(executable).resolve()
+    return {"path": str(path), "version": tool_version([str(path), "--version"]),
+            "sha256": provenance.sha256(path)}
+
+
 def run(args):
-    act = act_identity(args.act_dir.resolve(), args.act_archive_manifest, generated=args.elf_origin == "generated")
+    act_dir = args.act_dir.resolve()
+    act = act_identity(act_dir, args.act_archive_manifest, generated=args.elf_origin == "generated")
     build = provenance.load_build(args.sim, args.pipeline_version, build_dir=args.build_dir)
     cfg_path = ACT_CONFIG / "platform.json"
     if build.manifest["inputs"]["config_sha256"] != provenance.sha256(cfg_path):
         raise ValueError("ACT requires the ACT-specific platform configuration")
     elf_dir = args.elf_dir.resolve()
-    elfs = sorted(p for p in elf_dir.rglob("*.elf") if not p.name.endswith(".sig.elf") and args.filter in p.name)
-    if not elfs or len({p.name for p in elfs}) != len(elfs):
-        raise ValueError(f"ACT needs a non-empty set of uniquely named ELFs under {elf_dir}")
-    deviations = {entry["test"]: entry for entry in provenance.read_json(DEVIATIONS_PATH)["deviations"]}
-    files = {p: provenance.sha256(p) for p in elfs}
-    input_manifest = {"schema_version": 1, "act": act, "elf_dir": str(elf_dir), "filter": args.filter,
-                      "elfs": {str(p.relative_to(elf_dir)): digest for p, digest in files.items()},
-                      "test_config_files": {p.name: provenance.sha256(p) for p in ACT_CONFIG.iterdir() if p.is_file()},
+    cases = selected_images(elf_dir, act_dir, args.filter)
+    records = provenance.read_json(DEVIATIONS_PATH)["deviations"]
+    deviations = {entry["test"]: entry for entry in records}
+    if len(deviations) != len(records):
+        raise ValueError("duplicate ACT known deviation names")
+    sail = tool_identity(args.sail) if args.sail else None
+    gcc = tool_identity(args.gcc)
+    if args.elf_origin == "generated" and (not sail or not sail["version"] or not gcc or not gcc["version"]):
+        raise ValueError("cannot identify ACT generation tools")
+    input_manifest = {"schema_version": 2, "act": act, "elf_dir": str(elf_dir), "filter": args.filter,
+                      "elfs": {str(p.relative_to(elf_dir)): case["image"]["raw_sha256"] for p, case in cases.items()},
+                      "cases": {str(p.relative_to(elf_dir)): case for p, case in cases.items()},
+                      "test_config_files": config_identity(), "test_config_directory": str(ACT_CONFIG),
                       "elf_origin": args.elf_origin, "elf_build_command": args.elf_build_command,
-                      "sail": {"version": tool_version([str(args.sail), "--version"]), "sha256": provenance.sha256(args.sail)}
-                      if args.sail else None, "gcc": tool_version([args.gcc, "--version"])}
+                      "elf_build_cwd": str(act_dir) if args.elf_origin == "generated" else None,
+                      "runner_sha256": provenance.sha256(Path(__file__)),
+                      "sail": sail, "gcc": gcc}
     run_dir = Path(tempfile.mkdtemp(prefix="arch-", dir=args.build_dir))
     manifest_path = run_dir / "input-manifest.json"
     provenance.write_json(manifest_path, input_manifest)
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
         results = list(pool.map(lambda elf: run_one(build, elf, run_dir, args.max_cycles, args.timeout,
-                                                   elf_sha256=files[elf], deviation=deviations.get(elf.name)), elfs))
+                                                   elf_sha256=cases[elf]["image"]["raw_sha256"],
+                                                   deviation=deviations.get(elf.name)), cases))
+    for elf, result in zip(cases, results):
+        result["input_case"] = str(elf.relative_to(elf_dir))
     failed = [r for r in results if r["status"] == "fail"]
     known = [r for r in results if r["status"] == "known-deviation"]
     report = {"schema_version": 2, "suite": "kv32-act4", "config": "arch-test/kv32-rv32ia",
@@ -213,12 +351,13 @@ def main():
     parser.add_argument("--sim", type=Path)
     parser.add_argument("--pipeline-version", type=int, choices=(2,))
     parser.add_argument("--elf-dir", type=Path, help="ACT $WORKDIR/<config>/elfs")
-    parser.add_argument("--build-dir", type=Path, required=True, help="simulator build directory under build/")
+    parser.add_argument("--build-dir", type=Path, help="simulator build directory under build/")
+    parser.add_argument("--fingerprint-elf", type=Path, action="append", help="print read-only ELF diagnostics and exit")
     parser.add_argument("--max-cycles", type=int, default=50_000_000)
     parser.add_argument("--timeout", type=float, default=900.0, help="host timeout per ELF in seconds")
     parser.add_argument("--jobs", type=int, default=os.cpu_count() or 1)
     parser.add_argument("--filter", default="", help="only run ELFs whose name contains this text")
-    parser.add_argument("--act-dir", type=Path, required=True, help="pinned ACT checkout or verified archive root")
+    parser.add_argument("--act-dir", type=Path, help="pinned ACT checkout or verified archive root")
     parser.add_argument("--act-archive-manifest", type=Path)
     parser.add_argument("--write-act-archive-manifest", type=Path, help="verify a pristine archive and write its manifest, then exit")
     parser.add_argument("--elf-origin", choices=("reused", "generated"), default="reused")
@@ -226,6 +365,14 @@ def main():
     parser.add_argument("--sail", type=Path, help="Sail executable used for ELF generation")
     parser.add_argument("--gcc", default="riscv32-unknown-elf-gcc")
     args = parser.parse_args()
+    if args.fingerprint_elf:
+        try:
+            print(json.dumps({str(path): elf_fingerprint(path) for path in args.fingerprint_elf}, indent=2))
+            return 0
+        except (OSError, ValueError) as error:
+            parser.exit(2, f"ACT: {error}\n")
+    if args.build_dir is None or args.act_dir is None:
+        parser.error("ACT generation or execution requires --build-dir and --act-dir")
     args.build_dir = args.build_dir.resolve()
     if args.build_dir != ROOT / "build" and ROOT / "build" not in args.build_dir.parents:
         parser.error("--build-dir must be under the repository's build/ directory")
@@ -234,12 +381,18 @@ def main():
             path = args.write_act_archive_manifest.resolve()
             if ROOT / "build" not in path.parents:
                 raise ValueError("archive manifest output must be under the repository's build/ directory")
-            provenance.write_json(path, pinned_archive_manifest(args.act_dir.resolve()))
+            manifest = pinned_archive_manifest(args.act_dir.resolve())
+            manifest["test_config_files"] = config_identity()
+            provenance.write_json(path, manifest)
             return 0
         if args.sim is None or args.elf_dir is None or args.pipeline_version != 2:
             parser.error("ACT execution requires --sim, --elf-dir and explicit --pipeline-version 2")
-        if args.jobs <= 0 or args.max_cycles <= 0 or not 0 < args.timeout < float("inf"):
-            parser.error("invalid cycle/timeout/jobs limits")
+        if not 0 < args.max_cycles < 1 << 64:
+            parser.error("--max-cycles must be a positive uint64")
+        if not 0 < args.timeout < float("inf"):
+            parser.error("--timeout must be finite and positive")
+        if args.jobs <= 0:
+            parser.error("--jobs must be positive")
         if args.elf_origin == "generated" and (not args.elf_build_command or not args.sail):
             parser.error("generated ACT ELFs require --elf-build-command and --sail")
         return run(args)

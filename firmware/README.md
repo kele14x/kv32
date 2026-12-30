@@ -1,6 +1,6 @@
 # KV32 bare-metal boot firmware
 
-The default [M2 core](../KV32-M2-Design-Spec.md) inherits the boot ABI from [M1 §3.3](../KV32-M1-Design-Spec.md). The current `link.ld` places a 16-byte-aligned 8 KiB stack above BSS, not at the RAM limit required by that ABI. This is a tracked discrepancy, not evidence of a stack overflow. See the [Gate G task](../KV32-M2-Gate-G-Closure-Task.md).
+The default [M2 core](../KV32-M2-Design-Spec.md) inherits the boot ABI from [M1 §3.3](../KV32-M1-Design-Spec.md): reset initializes `sp` to the 16-byte-aligned RAM limit (`0x80020000` on the default platform).
 Cross-compiled with GNU GCC (`-march=rv32iac_zicsr -mabi=ilp32`), linked with GNU ld.
 
 ## Build and run
@@ -33,11 +33,15 @@ override its prefix with `CROSS_COMPILE`.
 
 Reset entry at RAM base, trap entry at +0x100, text/rodata below +0x1000
 (the tohost word reserved by the default platform config), data/bss from
-+0x1040, 8 KiB stack. Linker asserts keep text below tohost and everything
-inside RAM.
++0x1040. The stack grows down through the last 8 KiB of RAM
+(`[0x8001e000, 0x80020000)`); the ELF does not load that range. The linker keeps
+text below tohost and allocated sections below the stack reserve.
 
 ## Image audit
 
 `make firmware` audits the linked image (spec 3.3: audit the image, not only
 compiler flags): ELF flags must be 0 or 1 (RVC allowed; no float/RVE/TSO),
-and the disassembly must contain no M/F/D instructions.
+and the disassembly must contain no M/F/D instructions. The audit also checks
+stack bounds and the reset instructions that initialize `sp`. Run
+`make -C firmware test-stack` with the same GNU toolchain to verify that static
+data ending at the stack bottom links and that a one-byte overlap is rejected.

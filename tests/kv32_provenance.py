@@ -26,8 +26,17 @@ def digest_json(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+def unique_object(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate JSON key: {key}")
+        obj[key] = value
+    return obj
+
+
 def read_json(path):
-    doc = json.loads(Path(path).read_text())
+    doc = json.loads(Path(path).read_text(), object_pairs_hook=unique_object)
     if not isinstance(doc, dict):
         raise ValueError(f"expected JSON object: {path}")
     return doc
@@ -51,6 +60,21 @@ def checkout_revision(root):
     if actual != root:
         raise ValueError(f"Git root {actual} is not checkout {root}")
     return git(root, "rev-parse", "HEAD").decode().strip()
+
+
+def tool_identity(*paths):
+    inputs = {str(Path(path).resolve().relative_to(ROOT)): sha256(path) for path in paths}
+    return {"sources": inputs, "sha256": digest_json(inputs)}
+
+
+def verify_tool_identity(identity):
+    inputs = identity["sources"]
+    if not inputs or identity["sha256"] != digest_json(inputs):
+        raise ValueError("invalid runner source identity")
+    for path, expected in inputs.items():
+        source = (ROOT / path).resolve()
+        if not source.is_relative_to(ROOT) or not source.is_file() or sha256(source) != expected:
+            raise ValueError(f"runner input changed since execution: {path}")
 
 
 def build_sidecar(sim):
@@ -288,4 +312,11 @@ def load_regression_results(results_path, *, build_dir=None):
         _verify_summary(raw_summary, case["returncode"], build, params, run_id)
     if not seen:
         raise ValueError("regression report contains no identity-bearing simulator invocations")
+    verify_tool_identity(report["fixture_generator"])
+    argv = report["execution_argv"]
+    if not isinstance(argv, list) or not argv or not all(isinstance(arg, str) for arg in argv):
+        raise ValueError("invalid regression runner execution arguments")
+    firmware = report.get("firmware_input")
+    if firmware is not None and sha256(firmware["path"]) != firmware["sha256"]:
+        raise ValueError("firmware input hash differs from regression execution")
     return report

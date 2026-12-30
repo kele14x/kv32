@@ -38,6 +38,7 @@ help:
 	@printf '  %-26s %s\n' \
 		'docker-toolchains'       'Initialize dependencies and build the GNU/Sail/ACT4 image' \
 		'docker-test'             'Run the full regression with GNU-built firmware' \
+		'docker-gate-g'           'Run all Gate G tracks offline in the existing toolchain image' \
 		'docker-firmware'         'Compile and audit bare-metal firmware' \
 		'docker-test-elfs'        'Compile both upstream test suites' \
 		'docker-riscv-tests'      'Compile and run upstream RV32I/A/C tests' \
@@ -62,6 +63,8 @@ help:
 		'compressed-test'        'Exhaustively test compressed instruction expansion' \
 		'm2-test'                'Test pipeline modules and integrated control races' \
 		'review-fix-unit'        'Run lightweight review controls without external tools' \
+		'gate-g-unit'            'Run Gate G controls in a fresh BUILD_DIR=build/gate-g-*' \
+		'gate-g'                 'Run Gate G and write its ledger in a fresh BUILD_DIR=build/gate-g-*' \
 		'review-fix-test'        'Replay review controls, fixed-M1 UART and board simulation/synthesis' \
 		'firmware'               'Compile and audit firmware with GNU tools' \
 		'firmware-bench'         'Alias for firmware' \
@@ -147,25 +150,34 @@ test: build compressed-test peripheral-test ram-test m2-test review-fix-unit $(i
 	$(PYTHON) "$(ROOT)/tests/run_tests.py" --pipeline-version $(PIPELINE_VERSION) --sim "$(OBJ_DIR)/kv32_sim" --build-dir "$(BUILD_DIR)" --firmware-elf "$(abspath $(FIRMWARE_ELF))"
 	@printf 'Results: see the per-run JSON path above.\nTools: %s\n' "$(BUILD_DIR)/tool_versions.json"
 
-.PHONY: review-fix-unit review-fix-test
+.PHONY: review-fix-unit review-fix-test gate-g-unit gate-g docker-gate-g
 review-fix-unit:
 	$(PYTHON) -B "$(ROOT)/tests/run_tests.py" --self-test
-	$(PYTHON) -B "$(ROOT)/tests/run_m1_m2_diff.py" --self-test
 	@mkdir -p "$(BUILD_DIR)"
+	@set -eu; work=$$(mktemp -d "$(BUILD_DIR)/m1-controls-XXXXXXXX"); \
+		$(PYTHON) -B "$(ROOT)/tests/run_m1_m2_diff.py" --self-test --out-dir "$$work/result"
 	$(PYTHON) -B "$(ROOT)/tests/run_platform_review.py" --self-test --scratch-dir "$(BUILD_DIR)"
-	KV32_UNIT_BUILD_DIR="$(BUILD_DIR)" $(PYTHON) -B -m unittest discover -s "$(ROOT)/tests" -p 'test_*.py'
+	KV32_UNIT_BUILD_DIR="$(BUILD_DIR)" $(PYTHON) -B -m unittest discover -v -s "$(ROOT)/tests" -p 'test_*.py'
+
+gate-g-unit:
+	$(PYTHON) -B "$(ROOT)/tests/run_gate_g.py" unit --build-dir "$(BUILD_DIR)" --make "$(MAKE)"
+
+gate-g:
+	$(PYTHON) -B "$(ROOT)/tests/run_gate_g.py" run --build-dir "$(BUILD_DIR)" --make "$(MAKE)" \
+		--verilator "$(VERILATOR)" --cxx "$(CXX)" --cross-compile "$(CROSS_COMPILE)" \
+		--deps-dir "$(DEPS_DIR)" --sail-dir "$(SAIL_DIR)" --jobs "$(ACT_JOBS)"
+
+docker-gate-g:
+	$(PYTHON) -B "$(ROOT)/tests/run_gate_g.py" docker --build-dir "$(BUILD_DIR)" \
+		--docker "$(DOCKER)" --image "$(TOOLCHAIN_IMAGE)" --cross-compile "$(CROSS_COMPILE)" --jobs "$(ACT_JOBS)"
 
 REVIEW_BOARD_DIR ?=
 review-fix-test: review-fix-unit lint build m2-commit-test m2-lsu-test ram-test
 	@set -eu; run=$$(mktemp -d "$(BUILD_DIR)/review-fix-XXXXXXXX"); \
 		printf 'Review evidence: %s\n' "$$run"; \
-		mkdir "$$run/m1-src"; \
-		git -C "$(ROOT)" archive --output="$$run/m1.tar" 6634fdbc1f3da8d1bea8595feb1ade5247608c80; \
-		tar -xf "$$run/m1.tar" -C "$$run/m1-src"; \
-		$(MAKE) -C "$$run/m1-src" build BUILD_DIR="$$run/m1-src/build/fixed" VERILATOR="$(VERILATOR)" CXX="$(CXX)"; \
 		$(PYTHON) -B "$(ROOT)/tests/run_m1_m2_diff.py" --make-uart-fixtures "$$run/fixtures"; \
-		$(PYTHON) -B "$(ROOT)/tests/run_m1_m2_diff.py" --m1 "$$run/m1-src/build/fixed/obj/kv32_sim" \
-			--m2 "$(OBJ_DIR)/kv32_sim" --manifest "$$run/fixtures/manifest.json" --out-dir "$$run/m1-m2"; \
+		$(PYTHON) -B "$(ROOT)/tests/run_m1_m2_diff.py" --verilator "$(VERILATOR)" --cxx "$(CXX)" \
+			--platform "$(PLATFORM_CONFIG)" --m2 "$(OBJ_DIR)/kv32_sim" --manifest "$$run/fixtures/manifest.json" --out-dir "$$run/m1-m2"; \
 		board="$(REVIEW_BOARD_DIR)"; \
 		if test -z "$$board"; then \
 			board="$$run/board"; \
@@ -247,7 +259,7 @@ arch-test-elfs arch-test:
 			$(MAKE) build PLATFORM_CONFIG="$(ACT_CONFIG)/platform.json" BUILD_DIR="$(ACT_BUILD_DIR)"; \
 			PATH="$(ACT_PATH)" $(PYTHON) "$(ROOT)/tests/run_arch_tests.py" --pipeline-version $(PIPELINE_VERSION) --sim "$(ACT_BUILD_DIR)/obj/kv32_sim" \
 				--elf-dir "$$work/kv32-rv32ia/elfs" --build-dir "$(ACT_BUILD_DIR)" --act-dir "$$src" --act-archive-manifest "$$run/source-manifest.json" \
-				--elf-origin generated --elf-build-command '$(ACT_GENERATE)' --sail "$(SAIL_DIR)/bin/sail_riscv_sim" --gcc "$(CROSS_COMPILE)gcc"; \
+				--elf-origin generated --elf-build-command "$(subst ",\",$(ACT_GENERATE))" --sail "$(SAIL_DIR)/bin/sail_riscv_sim"; \
 		fi
 
 RISCV_TESTS_DIR ?= $(DEPS_DIR)/riscv-tests

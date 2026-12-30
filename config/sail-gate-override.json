@@ -1,0 +1,12 @@
+{
+  "platform": {
+    "reservation": {
+      "reservation_set_size_exp": 2,
+      "require_exact_reservation_addr": false,
+      "invalidate_on_same_hart_store": true
+    },
+    "simple_interrupt_generator": {
+      "supported": false
+    }
+  }
+}

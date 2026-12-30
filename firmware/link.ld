@@ -4,17 +4,21 @@
  *   [0x0000,0x0100) reset entry      [0x0100,0x0200) trap entry
  *   [0x0200,0x1000) .text/.rodata    0x1000: tohost word (bench convention,
  *   reserved by the default platform config; firmware must not place anything
- *   there)                         [0x1040,...) .data/.bss, stack below RAM top.
+ *   there)                         [0x1040,...) .data/.bss
+ *   [0x1e000,0x20000) downward-growing stack (not loaded from the ELF).
  */
 RAM_ORIGIN = 0x80000000;
 RAM_LENGTH = 0x00020000;
+__stack_top = (RAM_ORIGIN + RAM_LENGTH) & ~0xF;
+__stack_bottom = __stack_top - 0x2000;
 
 OUTPUT_ARCH("riscv")
 ENTRY(_reset)
 
 MEMORY
 {
-  ram (rwx) : ORIGIN = RAM_ORIGIN, LENGTH = RAM_LENGTH
+  /* Only the part below the stack is available to allocated sections. */
+  ram (rwx) : ORIGIN = RAM_ORIGIN, LENGTH = __stack_bottom - RAM_ORIGIN
 }
 
 SECTIONS
@@ -40,9 +44,5 @@ SECTIONS
     __bss_end = .;
   } > ram
 
-  . = ALIGN(16);
-  __stack_bottom = .;
-  . += 0x2000;
-  __stack_top = .;
-  ASSERT(__stack_top <= RAM_ORIGIN + RAM_LENGTH, "firmware exceeds RAM")
+  ASSERT(__bss_end <= __stack_bottom, "firmware static data overlaps the stack reserve")
 }

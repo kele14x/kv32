@@ -7,9 +7,10 @@ Pass ELF paths directly, or use --manifest with e.g.:
              {"elf": "timer.elf", "skip_reason": "mtime read is not boundary-aligned"}]}
 Paths in a manifest are relative to the manifest. The default expected tohost
 word is 1; set a nonzero alternative for a deliberately failing guest.
-There is no architecture-mapped input replay interface in the two simulators.
-Declare known timing-dependent fixtures in the manifest, especially if they can
-hang without their original inputs. A skip never counts as a comparison pass.
+The runner builds the fixed M1 Git revision in the new output directory;
+--m2 selects the current M2 build. Declare unsupported external stimuli in the
+manifest, especially if a fixture can hang without them. A skipped case or a
+compared prefix ending in differing time samples is not a comparison pass.
 """
 
 import argparse
@@ -18,6 +19,7 @@ import hashlib
 from itertools import zip_longest
 import json
 import math
+import os
 from pathlib import Path
 import shlex
 import subprocess
@@ -25,6 +27,7 @@ import sys
 import tempfile
 
 import kv32_provenance as provenance
+from run_tests import decompress
 
 ROOT = Path(__file__).resolve().parents[1]
 PREFIX = "G-m1-m2"
@@ -57,8 +60,8 @@ EXCLUSIONS = {
     "irq": "IRQ input is not mapped to a common architectural boundary",
     "reset": "runtime reset is tied to a physical cycle or bus request",
     "fault": "injected error is not mapped to a dynamic instruction/halfword/AMO phase; address alone is not a replay mapping",
-    "counter": "cycle/time CSR sample is not mapped to a common architectural boundary",
-    "timer": "live mtime read or timer-compare write uses an unaligned time base",
+    "counter": "mcycle samples differ because the elapsed clocks are not aligned",
+    "timer": "live mtime samples differ on an unaligned time base",
     "uart_status": "UART status samples transmitter progress at a physical cycle",
 }
 
@@ -141,10 +144,10 @@ def read_summary(path, status, version, elf, cfg):
     require(type(summary.get("exit_status")) is int and summary["exit_status"] == status and
             status in STATUS and summary.get("outcome") == STATUS[status], "process/summary status or outcome mismatch")
     require(status in (0, 1), f"simulator {STATUS[status]}: {summary.get('message', '')}")
-    reported = summary.get("pipeline_version", 1)
+    reported = summary.get("pipeline_version", 1 if version == 1 else None)
     require(type(reported) is int and reported == version, f"expected pipeline version {version}, got {reported}")
     require(summary.get("elf") == elf, "summary ELF differs from the input image")
-    require(summary.get("clock_hz") == cfg["clock_hz"] and summary.get("uart_div") == cfg["uart_div"],
+    require(all(uint(summary.get(key), 32) and summary[key] == cfg[key] for key in ("clock_hz", "uart_div")),
             "summary platform clock/UART configuration differs from --platform")
     for key in (*COUNTS, "cycles", "resets", "reset_cycles", "uart_completed_frames", "uart_frame_errors", "uart_aborted_frames"):
         require(uint(summary.get(key)), f"missing/invalid summary {key}")
@@ -189,6 +192,7 @@ def validate_event(row, previous, summary, version, reset_pc):
              row["event_rd_addr"] == row["event_rd_data"] == 0), "invalid destination effect")
     require(kind == 0 or not (row["event_csr_valid"] or row["event_mem_rmask"] or row["event_mem_wmask"]),
             "trap carries explicit CSR or successful memory effects")
+    require(kind != 0 or row["event_trap_cause"] == row["event_trap_tval"] == 0, "retirement carries trap payload")
     for group, flag, fields in (("CSR", "csr_valid", "csr_addr csr_read csr_write csr_rdata csr_wdata"),
                                  ("memory", "mem_valid", "mem_kind mem_addr mem_rmask mem_wmask mem_rdata mem_wdata"),
                                  ("CSR read", "csr_read", "csr_rdata"), ("CSR write", "csr_write", "csr_wdata"),
@@ -200,22 +204,128 @@ def validate_event(row, previous, summary, version, reset_pc):
             require(row[f"event_mem_{mode}data"] & ~mask == 0, f"M2 raw trace has nonzero inactive {mode}data lane")
 
 
-def timing_dependency(row, cfg):
-    if row["event_kind"] == 2:
-        return "irq"
-    if row["event_csr_read"]:
-        addr = row["event_csr_addr"]
-        if addr in (0xB00, 0xB80, 0xC00, 0xC80, 0xC01, 0xC81):
-            return "counter"
-        if addr == 0x344:
-            return "irq"  # mip can sample MEIP/MTIP before an interrupt is taken.
-    addr = row["event_mem_addr"]
-    if ((row["event_mem_rmask"] and addr in (cfg["mtime_addr"], cfg["mtime_addr"] + 4)) or
-            (row["event_mem_wmask"] and addr in (cfg["mtimecmp_addr"], cfg["mtimecmp_addr"] + 4))):
-        return "timer"
-    if row["event_mem_rmask"] and addr == cfg["uart_status_addr"]:
-        return "uart_status"
-    return None
+MASK32, MASK64 = (1 << 32) - 1, (1 << 64) - 1
+COUNTER_CSRS = {0xB00: (0, 0), 0xB80: (0, 32), 0xB02: (1, 0), 0xB82: (1, 32)}
+INHIBIT, MIP = 0x320, 0x344
+MODELED_CSRS = {*COUNTER_CSRS, INHIBIT, MIP}
+
+
+def check_rd(row, rd, value, source):
+    expected = (int(rd != 0), rd, value if rd else 0)
+    actual = tuple(row["event_" + key] for key in ("rd_write", "rd_addr", "rd_data"))
+    require(actual == expected, f"{source} writeback: expected {expected}, got {actual}")
+
+
+def mmio_sample(row, insn, gprs, cfg):
+    """Validate STATUS/mtime accesses before classifying live samples."""
+    rs1, rd = (insn >> 15) & 31, (insn >> 7) & 31
+    op = insn & 0x7f
+    imm = ((insn >> 25) << 5 | rd) if op == 0x23 else insn >> 20
+    imm -= 4096 if insn >> 31 else 0
+    decoded_address = (gprs[rs1] + imm) & MASK32 if op in (3, 0x23) else None
+    addresses = {cfg["uart_status_addr"]: "uart_status", cfg["mtime_addr"]: "timer", cfg["mtime_addr"] + 4: "timer"}
+    traced_address = row["event_mem_addr"] if row["event_mem_valid"] else None
+    category = addresses.get(decoded_address) or addresses.get(traced_address)
+    if not category:
+        return None
+    source = "UART STATUS" if category == "uart_status" else "mtime"
+    if category == "timer" and insn & 0x707f == 0x2023:
+        rs2 = (insn >> 20) & 31
+        require(decoded_address == traced_address and row["event_mem_kind"] == 2 and
+                row["event_mem_wmask"] == 15 and not row["event_mem_rmask"],
+                "mtime retirement must be an aligned SW at its decoded address")
+        require((row["event_rs1_addr"], row["event_rs1_data"], row["event_rs2_addr"], row["event_rs2_data"],
+                 row["event_mem_wdata"]) == (rs1, gprs[rs1], rs2, gprs[rs2], gprs[rs2]), "mtime SW operands/data")
+        check_rd(row, 0, 0, "mtime SW")
+        return None
+    require(insn & 0x707f == 0x2003 and decoded_address == traced_address and
+            row["event_mem_kind"] == 1 and row["event_mem_rmask"] == 15 and not row["event_mem_wmask"],
+            f"{source} retirement must be an aligned LW at its decoded address")
+    require((row["event_rs1_addr"], row["event_rs1_data"]) == (rs1, gprs[rs1]), f"{source} LW base operand")
+    value = row["event_mem_rdata"]
+    require(category != "uart_status" or value in (0, 1), "UART STATUS reserved bits must be zero")
+    check_rd(row, rd, value, source)
+    return category, "event_mem_rdata", {"event_rd_data"} if rd else set()
+
+
+class CounterOracle:
+    """Pre-edge CSR values from reset, elapsed edges and retired CSR encodings.
+
+    Trace CSR/readback payloads are assertions, never inputs to the counters.
+    mcycle halves are timing-dependent until explicitly re-seeded while held.
+    minstret is determined by retirement, including across traps and stalls.
+    """
+
+    def __init__(self, reset_end):
+        self.previous_cycle = reset_end
+        self.inhibit = 0
+        self.counters = [0, 0]
+        self.cycle_seeded = {0, 32}
+
+    def step(self, row, insn, gprs):
+        old_inhibit = self.inhibit
+        gap = row["cycle"] - self.previous_cycle - 1
+        self.previous_cycle = row["cycle"]
+        if not old_inhibit & 1 and gap:
+            self.counters[0] = (self.counters[0] + gap) & MASK64
+            self.cycle_seeded.clear()
+
+        retired = row["event_kind"] == 0
+        addr, funct3 = insn >> 20, (insn >> 12) & 7
+        decoded = insn & 0x7f == 0x73 and funct3 in (1, 2, 3, 5, 6, 7) and addr in MODELED_CSRS
+        traced = row["event_csr_valid"] and row["event_csr_addr"] in MODELED_CSRS
+        sample, written_counter = None, None
+        if retired and (decoded or traced):
+            rd, rs1, operation = (insn >> 7) & 31, (insn >> 15) & 31, funct3 & 3
+            read, write = operation != 1 or rd != 0, operation == 1 or rs1 != 0
+            label = f"CSR 0x{addr:03x}"
+            require(decoded and row["event_csr_valid"] and row["event_csr_addr"] == addr and
+                    row["event_csr_read"] == read and row["event_csr_write"] == write, f"{label} trace intents/address")
+            source = rs1 if funct3 & 4 else gprs[rs1]
+            operands = (0, 0) if funct3 & 4 else (rs1, source)
+            require((row["event_rs1_addr"], row["event_rs1_data"]) == operands, f"{label} source operand")
+            counter, shift = COUNTER_CSRS.get(addr, (None, 0))
+            if counter is not None:
+                old = (self.counters[counter] >> shift) & MASK32
+            elif addr == INHIBIT:
+                old = old_inhibit
+            else:
+                # The platform supplies live mip. Writes are accepted but
+                # ignored, and report the unchanged pending-bit snapshot.
+                old = row["event_csr_rdata" if read else "event_csr_wdata"]
+                require(old & ~0x888 == 0, "mip reserved bits must be zero")
+            if read:
+                require(row["event_csr_rdata"] == old,
+                        f"{label} pre-edge sample: expected 0x{old:08x}, got 0x{row['event_csr_rdata']:08x}")
+            check_rd(row, rd, old, label)
+            dependent_write = write and (addr == MIP or operation != 1)
+            if read and (addr == MIP or (counter == 0 and shift not in self.cycle_seeded)):
+                fields = ({"event_rd_data"} if rd else set()) | ({"event_csr_wdata"} if dependent_write else set())
+                sample = ("irq" if addr == MIP else "counter", "event_csr_rdata", fields)
+            elif addr == MIP and write:
+                sample = ("irq", "event_csr_wdata", set())
+            if write:
+                value = source if operation == 1 else old | source if operation == 2 else old & ~source
+                if addr == INHIBIT:
+                    value &= 5
+                elif addr == MIP:
+                    value = old
+                require(row["event_csr_wdata"] == value,
+                        f"{label} effective write: expected 0x{value:08x}, got 0x{row['event_csr_wdata']:08x}")
+                if addr == INHIBIT:
+                    self.inhibit = value
+                elif counter is not None:
+                    written_counter = counter
+                    self.counters[counter] = (self.counters[counter] & ~(MASK32 << shift)) | (value << shift)
+                    if counter == 0 and (operation == 1 or shift in self.cycle_seeded):
+                        self.cycle_seeded.add(shift)
+
+        if written_counter != 0 and not old_inhibit & 1:
+            self.counters[0] = (self.counters[0] + 1) & MASK64
+            self.cycle_seeded.clear()
+        if written_counter != 1 and retired and not old_inhibit & 4:
+            self.counters[1] = (self.counters[1] + 1) & MASK64
+        return sample
 
 
 class Trace:
@@ -229,6 +339,8 @@ class Trace:
         self.counts = [0, 0, 0]
         self.gprs, self.csr_writes, self.ram, self.uart = [0] * 32, {}, {}, []
         self.reservation = None
+        self.counter_oracle = CounterOracle(summary["reset_cycles"])
+        self.sample = None
 
     def __iter__(self):
         with self.path.open() as stream:
@@ -237,11 +349,18 @@ class Trace:
                     row = json.loads(line, object_pairs_hook=unique_object)
                     row.update(self.mutations.get(lineno - 1, {}))
                     validate_event(row, self.last, self.summary, self.version, self.cfg["reset_pc"])
+                    if self.version == 1:
+                        for mode in ("r", "w"):
+                            row[f"event_mem_{mode}data"] &= lane_word_mask(row[f"event_mem_{mode}mask"])
+                    raw = row["event_insn"]
+                    insn = raw if raw & 3 == 3 else decompress(raw & 0xffff)
+                    self.sample = self.counter_oracle.step(row, insn, self.gprs)
+                    if row["event_kind"] == 0:
+                        memory_sample = mmio_sample(row, insn, self.gprs, self.cfg)
+                        require(not (self.sample and memory_sample), "CSR and MMIO samples in the same retirement")
+                        self.sample = self.sample or memory_sample
                 except ValueError as exc:
                     raise ValueError(f"{self.path}:{lineno}: {exc}") from exc
-                if self.version == 1:
-                    for mode in ("r", "w"):
-                        row[f"event_mem_{mode}data"] &= lane_word_mask(row[f"event_mem_{mode}mask"])
                 self.last = row
                 self.length += 1
                 self.counts[row["event_kind"]] += 1
@@ -308,19 +427,14 @@ def compare(left, right, result, expected):
         changes = ({"length": {"m1_has_event": m1 is not None, "m2_has_event": m2 is not None}}
                    if m1 is None or m2 is None else
                    {key: {"m1": m1[key], "m2": m2[key]} for key in ARCH_FIELDS if m1[key] != m2[key]})
-        if m1 is not None and m2 is not None:
-            reason = timing_dependency(m1, left.cfg)
-            if reason and reason == timing_dependency(m2, right.cfg):
-                # Only sampled values (and their immediate writeback) are uncertain at this event.
-                fields = set()
-                if reason in ("uart_status", "timer") and m1["event_mem_rmask"] and m2["event_mem_rmask"]:
-                    fields.update(("event_mem_rdata", "event_rd_data"))
-                if reason in ("counter", "irq") and m1["event_csr_read"] and m2["event_csr_read"]:
-                    fields.update(("event_csr_rdata", "event_rd_data"))
-                    if (m1["event_insn"] == m2["event_insn"] and
-                            (m1["event_insn"] >> 12) & 3 in (2, 3) and
-                            m1["event_csr_write"] and m2["event_csr_write"]):
-                        fields.add("event_csr_wdata")
+        if (m1 is not None and m2 is not None and left.sample and right.sample and
+                left.sample[:2] == right.sample[:2] and
+                not changes.keys() & {"epoch", "event_order", "event_pc_before", "event_kind", "event_insn", "event_insn_valid"}):
+            reason, sampled_field, dependent_fields = left.sample
+            # A shared event sampling the same value is an ordinary comparison.
+            # Only an actual input difference permits excluding its validated effects.
+            if sampled_field in changes:
+                fields = {sampled_field} | (dependent_fields & right.sample[2])
                 sampled = {key: changes.pop(key) for key in sorted(fields & changes.keys())}
                 result["input_boundary"] = {"category": reason, "reason": EXCLUSIONS[reason],
                                              "uncertain_fields": sorted(fields), "sampled_differences": sampled,
@@ -352,44 +466,58 @@ def compare(left, right, result, expected):
     elif "termination_error" in result:
         result.update(status="fail", error=result["termination_error"])
     elif first_input:
-        result.update(status="skip", exclusions={first_input["category"]: first_input["reason"]})
+        result.update(status="partial", exclusions={first_input["category"]: first_input["reason"]})
     else:
         result["status"] = "pass"
     return result
 
 
-def uart_boundary_controls(traces, baseline, expected):
-    boundary = baseline.get("first_unaligned_input", {})
-    require(baseline["status"] == "skip" and boundary.get("category") == "uart_status",
-            "UART control did not reach a validated status-read boundary")
-    i, row = boundary["event_index"], boundary["m2"]
-    require(i > 0 and row["event_rd_write"] and row["event_mem_rmask"] == 15,
-            "UART control requires a prefix and a full-word load into a register")
-    with traces[1].path.open() as stream:
-        before = json.loads(next(line for j, line in enumerate(stream) if j == i - 1))
-    sample = boundary["m1"]["event_mem_rdata"] ^ 1
-    sample_only = {"event_mem_rdata": sample, "event_rd_data": sample}
-    variations = (
-        ("sample-only", {i: sample_only}, expected, "skip", None),
-        ("prefix-mstatus", {i - 1: {"event_mstatus": before["event_mstatus"] ^ 8}}, expected, "fail", i - 1),
-        ("boundary-mstatus", {i: sample_only | {"event_mstatus": row["event_mstatus"] ^ 8}}, expected, "fail", i),
-        ("wrong-tohost", {i: sample_only}, 2 if expected == 1 else 1, "fail", None),
-    )
-    checks = {}
-    for name, mutations, tohost, status, index in variations:
-        left, right = traces
-        observed = compare(Trace(left.path, left.summary, 1, left.cfg),
-                           Trace(right.path, right.summary, 2, right.cfg, mutations), {}, tohost)
-        difference = observed.get("first_difference", {})
-        require(observed["status"] == status and
-                (index is None or (difference.get("event_index") == index and set(difference["fields"]) == {"event_mstatus"})) and
-                (name != "wrong-tohost" or "termination_error" in observed) and
-                (name != "sample-only" or observed["last_consistent_event"] == i - 1),
-                f"UART boundary negative control {name} failed: {observed}")
-        checks[name] = {"status": status, "mutations": mutations, "expected_tohost": tohost,
-                        "difference": difference, "termination_error": observed.get("termination_error"),
-                        "boundary": observed.get("first_unaligned_input")}
-    return checks
+class FixedM1Build(provenance.Build):
+    def __init__(self, sim, record):
+        super().__init__(sim, 1, None)
+        self.record = dict(record, pipeline_version=1, sim_sha256=self.sha256)
+
+    def evidence(self):
+        return self.record
+
+
+def build_fixed_m1(directory, cfg, verilator, cxx):
+    """Create and consume the executable in one operation; accept no external M1 binary."""
+    directory.mkdir()
+    source = directory / "source"
+    source.mkdir()
+    archive, log = directory / "source.tar", directory / "build.log"
+    build = source / "build" / "fixed"
+    pin = provenance.M1_REVISION
+    tree = provenance.git(ROOT, "rev-parse", "--verify", pin + "^{tree}").decode().strip()
+    sim = build / "obj" / "kv32_sim"
+    require(not sim.exists(), "fixed M1 build output is not fresh")
+    commands = [
+        ["git", "-C", str(ROOT), "archive", "--format=tar", f"--output={archive}", pin],
+        ["tar", "-xf", str(archive), "-C", str(source)],
+        ["make", "-C", str(source), "build", f"BUILD_DIR={build}", f"VERILATOR={verilator}",
+         f"CXX={cxx}", f"PYTHON={sys.executable}", f"PLATFORM_CONFIG={source / 'config/platform.json'}"],
+    ]
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+    for option in ("MAKEFLAGS", "MFLAGS", "MAKEOVERRIDES", "GNUMAKEFLAGS", "MAKEFILES"):
+        env.pop(option, None)
+    with log.open("xb") as output:
+        for argv in commands:
+            output.write((shlex.join(argv) + "\n").encode())
+            output.flush()
+            subprocess.run(argv, env=env, stdout=output, stderr=subprocess.STDOUT, check=True)
+    generated = build / "generated"
+    require(load_json(generated / "platform.json") == cfg,
+            "fixed M1 compiled platform differs from the selected configuration")
+    require(os.access(sim, os.X_OK), "fixed M1 build did not produce an executable")
+    return FixedM1Build(sim, {"mode": "fresh build from fixed Git archive", "revision": pin, "git_tree": tree,
+                             "archive": {"path": str(archive), "sha256": digest_file(archive)},
+                             "log": {"path": str(log), "sha256": digest_file(log)}, "commands": commands,
+                             "tools": load_json(build / "tool_versions.json"), "config": cfg,
+                             "build_environment": {key: env[key] for key in (
+                                 "AR", "CC", "CFLAGS", "CPPFLAGS", "CXXFLAGS", "LDFLAGS", "OBJCACHE",
+                                 "SYSTEMC_HOME", "VERILATOR_ROOT") if key in env},
+                             "generated": {name: digest_file(generated / name) for name in provenance.GENERATED}})
 
 
 def run_case(case, binaries, directory, timeout, cfg):
@@ -400,7 +528,8 @@ def run_case(case, binaries, directory, timeout, cfg):
         return dict(result, error=str(exc))
     directory.mkdir()
     traces, errors = [], []
-    for version, (side, build) in enumerate(binaries.items(), 1):
+    for side, build in binaries.items():
+        version = build.pipeline_version
         work = directory / side
         work.mkdir()
         trace, summary = work / "trace.jsonl", work / "summary.json"
@@ -433,10 +562,7 @@ def run_case(case, binaries, directory, timeout, cfg):
     if errors:
         return dict(result, error="; ".join(errors))
     try:
-        compare(*traces, result, case["expect_tohost"])
-        if case["name"] == "platform_uart_string_zero":
-            result["uart_boundary_controls"] = uart_boundary_controls(traces, result, case["expect_tohost"])
-        return result
+        return compare(*traces, result, case["expect_tohost"])
     except (OSError, ValueError) as exc:
         return dict(result, status="fail", error=str(exc))
 
@@ -465,33 +591,119 @@ def self_test(directory, cfg):
     diff = checks["mutated_rd_data"].get("first_difference") or {}
     passed = (checks["equal"]["status"] == "pass" and checks["mutated_rd_data"]["status"] == "fail" and
               diff.get("fields") == {"event_rd_data": {"m1": 1, "m2": 2}} and diff.get("event_index") == 0)
-    uart = dict(write, cycle=18, event_order=1, event_pc_before=pc + 4, event_pc_after=pc + 8,
-                event_insn=0x0042a303, event_rd_addr=6, event_rd_data=0, event_mem_valid=1,
-                event_mem_kind=1, event_mem_addr=cfg["uart_status_addr"], event_mem_rmask=15)
-    uart_end = dict(store, event_order=2, event_pc_before=pc + 8, event_pc_after=pc + 12)
-    uart_summary = dict(summary, retirements=3)
-
-    def uart_trace(name, head, sample, version):
-        fields = dict.fromkeys(BUS_FIELDS[2][len(BUS_FIELDS[1]):], 0) if version == 2 else {}
-        path = directory / f"uart-{name}.jsonl"
+    def trace(name, rows, version, mutations=None, stretch=0):
+        fields = {k: 0 for k in BUS_FIELDS[2] if k not in BUS_FIELDS[1]} if version == 2 else {}
+        path = directory / f"{name}-m{version}.jsonl"
         with path.open("x") as stream:
-            for row in (head, sample, uart_end):
-                stream.write(json.dumps(row | fields) + "\n")
-        return Trace(path, uart_summary, version, cfg)
+            for i, row in enumerate(rows):
+                stream.write(json.dumps(row | fields | {"cycle": row["cycle"] + stretch * (i + 1)}) + "\n")
+        totals = dict(summary, retirements=len(rows), cycles=rows[-1]["cycle"] + stretch * len(rows))
+        return Trace(path, totals, version, cfg, mutations)
 
-    samples = (
-        ("sample-only", {}, {"event_mem_rdata": 1, "event_rd_data": 1}, 1, "skip", None),
-        ("prefix-mstatus", {"event_mstatus": 8}, {}, 1, "fail", "event_mstatus"),
-        ("boundary-mstatus", {}, {"event_mstatus": 8, "event_rd_data": 1}, 1, "fail", "event_mstatus"),
-        ("wrong-tohost", {}, {"event_rd_data": 1}, 2, "fail", "termination_error"),
-    )
-    for name, head, sample, expected, status, field in samples:
-        result = compare(uart_trace(name + "-m1", write, uart, 1),
-                         uart_trace(name + "-m2", write | head, uart | sample, 2), {}, expected)
-        checks[name] = result
-        passed &= result["status"] == status and (field is None or field in result or
-                                                   field in result.get("first_difference", {}).get("fields", {}))
+    def control(name, rows, *, m1=None, m2=None, expected=1, status="pass", difference=None,
+                boundary=None, reject=None, stretch=0):
+        nonlocal passed
+        result = {}
+        try:
+            compare(trace(name, rows, 1, m1), trace(name, rows, 2, m2, stretch), result, expected)
+        except ValueError as exc:
+            result.update(status="fail", error=str(exc))
+        diff = result.get("first_difference", {})
+        input_boundary = result.get("first_unaligned_input", {})
+        okay = result["status"] == status
+        okay &= ((diff.get("event_index"), set(diff.get("fields", {}))) == difference
+                 if difference else not diff)
+        okay &= ((input_boundary.get("event_index"), input_boundary.get("last_consistent_event")) == boundary
+                 if boundary else not input_boundary)
+        okay &= (reject in result.get("error", "") if reject else (expected == 1 or "termination_error" in result))
+        checks[name] = {"control_passed": okay, **result}
+        passed &= okay
+
+    uart_address = cfg["uart_status_addr"]
+    uart_base = uart_address & ~0xfff
+    uart_offset = uart_address - uart_base
+    if uart_offset >= 0x800:
+        uart_offset -= 0x1000
+        uart_base = (uart_base + 0x1000) & MASK32
+    uart_head = dict(write, event_insn=uart_base | 0x2b7, event_rd_data=uart_base)
+    uart = dict(write, cycle=18, event_order=1, event_pc_before=pc + 4, event_pc_after=pc + 8,
+                event_insn=(uart_offset & 0xfff) << 20 | 0x2a303, event_rs1_addr=5, event_rs1_data=uart_base,
+                event_rd_addr=6, event_rd_data=0, event_mem_valid=1, event_mem_kind=1,
+                event_mem_addr=uart_address, event_mem_rmask=15)
+    uart_end = dict(store, event_order=2, event_pc_before=pc + 8, event_pc_after=pc + 12)
+    uart_rows = [uart_head, uart, uart_end]
+    busy_ready = {"event_mem_rdata": 1, "event_rd_data": 1}
+    found_mstatus = {"event_mstatus"}
+    control("uart-equal", uart_rows)
+    control("uart-equal-then-mismatch", uart_rows, m2={2: {"event_mstatus": 8}}, status="fail", difference=(2, found_mstatus))
+    control("uart-sample-only", uart_rows, m2={1: busy_ready}, status="partial", boundary=(1, 0))
+    control("uart-prefix-mstatus", uart_rows, m2={0: {"event_mstatus": 8}, 1: busy_ready}, status="fail",
+            difference=(0, found_mstatus))
+    control("uart-boundary-mstatus", uart_rows, m2={1: busy_ready | {"event_mstatus": 8}}, status="fail",
+            difference=(1, found_mstatus))
+    control("uart-wrong-tohost", uart_rows, m2={1: busy_ready}, expected=2, status="fail", boundary=(1, 0))
+    for side in ("m1", "m2"):
+        control(f"uart-writeback-{side}", uart_rows, status="fail", reject="UART STATUS writeback",
+                **{side: {1: {"event_rd_data": 1}}})
+        control(f"uart-reserved-{side}", uart_rows, status="fail", reject="UART STATUS reserved bits",
+                **{side: {1: {"event_mem_rdata": 2, "event_rd_data": 2}}})
+    control("uart-address", uart_rows, m2={1: {"event_mem_addr": uart_address + 4}}, status="fail",
+            reject="UART STATUS retirement must be an aligned LW at its decoded address")
+
+    timer = cfg["mtime_addr"]
+    timer_base = (timer + 0x800) & ~0xfff
+    imm = (timer - timer_base) & 0xfff
+    timer_head = dict(uart_head, event_insn=timer_base | 0x2b7, event_rd_data=timer_base)
+    timer_store = dict(uart, event_insn=((imm >> 5) << 25) | 0x2a023 | ((imm & 31) << 7),
+                       event_rs1_data=timer_base, event_rd_addr=0, event_rd_write=0,
+                       event_mem_kind=2, event_mem_addr=timer, event_mem_wmask=15, event_mem_rmask=0)
+    timer_rows = [timer_head, timer_store, uart_end]
+    control("timer-write-is-not-a-sample", timer_rows)
+    control("timer-write-wrong-data", timer_rows, status="fail", reject="mtime SW operands/data",
+            m2={1: {"event_mem_wdata": 1}})
+    control("timer-write-wrong-address", timer_rows, status="fail", m2={1: {"event_mem_addr": timer + 4}},
+            reject="mtime retirement must be an aligned SW at its decoded address")
+
+    def csr(addr, operation, rd, source, *, before=None, after=None):
+        index = len(counter_rows)
+        counter_rows.append(dict(base, cycle=10 + 4 * index, epoch=0, epoch_start_cycle=2,
+                                 event_valid=1, event_insn_valid=1, event_order=index,
+                                 event_pc_before=pc + 4 * index, event_pc_after=pc + 4 * (index + 1),
+                                 event_insn=addr << 20 | source << 15 | operation << 12 | rd << 7 | 0x73,
+                                 event_csr_valid=1, event_csr_addr=addr, event_csr_read=int(before is not None),
+                                 event_csr_rdata=before or 0, event_csr_write=int(after is not None),
+                                 event_csr_wdata=after or 0, event_rd_write=int(bool(rd)), event_rd_addr=rd,
+                                 event_rd_data=(before or 0) if rd else 0))
+
+    counter_rows = []
+    csr(INHIBIT, 5, 0, 5, after=5)
+    csr(0xB80, 5, 0, 3, after=3)
+    csr(0xB00, 5, 0, 7, after=7)
+    csr(0xB00, 7, 6, 2, before=7, after=5)  # Read before the clear, not after it.
+    csr(0xB00, 2, 6, 0, before=5)
+    csr(0xB80, 2, 6, 0, before=3)
+    csr(0xB82, 5, 0, 3, after=3)
+    csr(0xB02, 5, 0, 7, after=7)
+    csr(INHIBIT, 5, 3, 0, before=5, after=0)
+    csr(0xB02, 2, 6, 0, before=7)  # Clearing IR did not increment on the write edge.
+    csr(INHIBIT, 5, 0, 4, after=4)
+    csr(0xB02, 2, 6, 0, before=9)  # Setting IR still increments using the old IR.
+    csr(0xB82, 2, 6, 0, before=3)
+    n = len(counter_rows)
+    counter_rows.append(dict(store, cycle=10 + 4 * n, event_order=n,
+                             event_pc_before=pc + 4 * n, event_pc_after=pc + 4 * (n + 1)))
+    control("counter-frozen", counter_rows, stretch=3)
+    for index, addr in ((3, 0xB00), (5, 0xB80), (9, 0xB02), (12, 0xB82)):
+        wrong = counter_rows[index]["event_csr_rdata"] ^ 1
+        mutation = {index: {"event_csr_rdata": wrong, "event_rd_data": wrong}}
+        control(f"counter-{addr:03x}-both-sides-wrong", counter_rows, m1=mutation, m2=mutation, status="fail",
+                reject=f"CSR 0x{addr:03x} pre-edge sample", stretch=3)
+    control("counter-wrong-effective-write", counter_rows, m2={3: {"event_csr_wdata": 7}}, status="fail",
+            reject="CSR 0xb00 effective write", stretch=3)
+    control("counter-wrong-inhibit-write", counter_rows, m2={0: {"event_csr_wdata": 4}}, status="fail",
+            reject="CSR 0x320 effective write", stretch=3)
     raw = dict(uart, event_mem_rmask=4, event_mem_rdata=0x5a8034d2, ex_accept_cycle=0, mem_present_cycle=0)
+    uart_summary = dict(summary, retirements=3)
     try:
         validate_event(raw, write, uart_summary, 2, pc)
     except ValueError as exc:
@@ -506,20 +718,24 @@ def self_test(directory, cfg):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("elf", nargs="*", type=Path, help="shared deterministic ELF(s)")
-    parser.add_argument("--m1", type=Path, help="pinned native M1 kv32_sim")
-    parser.add_argument("--m2", type=Path, help="M2 kv32_sim")
+    parser.add_argument("--m1", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--m2", type=Path, help="M2 kv32_sim from make build")
+    parser.add_argument("--verilator", default=os.environ.get("VERILATOR", "verilator"), help="fixed M1 build tool")
+    parser.add_argument("--cxx", default=os.environ.get("CXX", "clang++"), help="fixed M1 build C++ compiler")
     parser.add_argument("--manifest", type=Path, help="JSON fixture manifest (instead of positional ELFs)")
     parser.add_argument("--out-dir", type=Path, help="new, nonexistent output directory (required for simulator runs)")
     parser.add_argument("--platform", type=Path, default=ROOT / "config/platform.json", help="shared platform config")
     parser.add_argument("--expect-tohost", type=number, default=1, help="expected tohost word for positional ELFs")
     parser.add_argument("--timeout", type=float, default=60, help="wall-clock timeout per simulator in seconds")
     parser.add_argument("--self-test", action="store_true", help="check identical and mutated traces")
-    parser.add_argument("--make-uart-fixtures", type=Path, help="write a new portable UART boundary replay directory")
+    parser.add_argument("--make-uart-fixtures", type=Path, help="write a new portable UART and frozen-counter replay directory")
     args = parser.parse_args()
+    if args.m1:
+        parser.error("--m1 no longer accepts prebuilt binaries; omit it to build the fixed M1 Git object")
     if args.make_uart_fixtures:
-        if args.self_test or args.elf or args.manifest or args.m1 or args.m2 or args.out_dir:
+        if args.self_test or args.elf or args.manifest or args.m2 or args.out_dir:
             parser.error("--make-uart-fixtures does not accept comparison arguments")
-        from run_tests import Code, Config, fixture, uart_fixture
+        from run_tests import Code, Config, counter_frozen_fixture, fixture, uart_fixture
         cfg = Config.load(args.platform)
         directory = args.make_uart_fixtures.resolve()
         directory.mkdir()
@@ -527,18 +743,20 @@ def main():
         code.finish(cfg)
         cases = []
         for name, image in (("tohost-control", fixture(cfg, code)),
-                            ("platform_uart_string_zero", uart_fixture(cfg, b"KV32 UART\r\n"))):
+                            ("platform_uart_string_zero", uart_fixture(cfg, b"KV32 UART\r\n")),
+                            ("csr_counter_frozen", counter_frozen_fixture(cfg))):
             elf = directory / (name + ".elf")
             elf.write_bytes(image.elf)
             cases.append({"name": name, "elf": elf.name, "args": ["--seed", "0", "--max-cycles", "100000",
                                                                   "--req-stall", "0", "--rsp-stall", "0"]})
-        dump_json(directory / "manifest.json", {"cases": cases})
+        dump_json(directory / "manifest.json", {"cases": cases, "fixture_sources": {
+            path.name: digest_file(path) for path in (Path(__file__), ROOT / "tests/run_tests.py")}})
         return 0
     if args.self_test:
-        if args.elf or args.manifest or args.m1 or args.m2:
+        if args.elf or args.manifest or args.m2:
             parser.error("--self-test does not accept simulators or fixtures")
-    elif not (args.m1 and args.m2 and args.out_dir and bool(args.elf) != bool(args.manifest)):
-        parser.error("provide --m1, --m2, --out-dir and either ELF paths or --manifest")
+    elif not (args.m2 and args.out_dir and bool(args.elf) != bool(args.manifest)):
+        parser.error("provide --m2, --out-dir and either ELF paths or --manifest")
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         parser.error("--timeout must be positive and finite")
     try:
@@ -554,19 +772,22 @@ def main():
         parser.error(str(exc))
     if args.self_test:
         result = self_test(directory, cfg)
-        lines = [f"{result['status'].upper()}: equal trace and mutated rd_data negative control"]
+        lines = [f"{result['status'].upper()}: M1/M2 comparator controls"]
     else:
-        binaries = {side: path.resolve() for side, path in (("m1", args.m1), ("m2", args.m2))}
+        m2_path = args.m2.resolve()
         builds, unavailable = {}, []
-        for side, path in binaries.items():
+        if any(not exclusions for _, exclusions in cases):
             try:
-                build = provenance.load_build(path, int(side[1]))
-                if side == "m2":
-                    require(build.manifest["inputs"]["config"] == cfg,
-                            "M2 compiled platform differs from the selected configuration")
-                builds[side] = build
+                builds["m1"] = build_fixed_m1(directory / "m1-fixed", cfg, args.verilator, args.cxx)
             except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
-                unavailable.append(f"{side}: {exc}")
+                unavailable.append(f"m1: {exc} (see {directory / 'm1-fixed' / 'build.log'})")
+            try:
+                build = provenance.load_build(m2_path, 2)
+                require(build.manifest["inputs"]["config"] == cfg,
+                        "M2 compiled platform differs from the selected configuration")
+                builds["m2"] = build
+            except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+                unavailable.append(f"m2: {exc}")
         results, lines = [], []
         for i, (case, exclusions) in enumerate(cases, 1):
             if exclusions:
@@ -580,15 +801,21 @@ def main():
             lines.append(f"{item['status'].upper()} {item['name']}" + (f": {detail}" if detail else ""))
         counts = Counter(item["status"] for item in results)
         exit_status = 1 if counts["fail"] else 2 if counts["blocked"] or not counts["pass"] else 0
-        result = {"schema_version": 1, "mode": "comparison", "exit_status": exit_status, "cases": results,
-                  "platform": str(args.platform.resolve()), "manifest": str(args.manifest.resolve()) if args.manifest else None,
+        checker_sources = (Path(__file__), ROOT / "tests/run_tests.py", Path(provenance.__file__))
+        result = {"schema_version": 2, "mode": "comparison", "exit_status": exit_status, "cases": results,
+                  "platform": str(args.platform.resolve()), "platform_sha256": digest_file(args.platform),
+                  "manifest": str(args.manifest.resolve()) if args.manifest else None,
                   "manifest_sha256": digest_file(args.manifest) if args.manifest else None,
-                  "simulators": {side: {"path": str(path), "build": builds[side].evidence() if side in builds else None}
-                                 for side, path in binaries.items()},
-                  "counts": {key: counts[key] for key in ("pass", "fail", "skip", "blocked")},
+                  "comparator": {"command": [sys.executable, *sys.argv],
+                                 "sources": {path.name: digest_file(path) for path in checker_sources}},
+                  "simulators": {"m1": {"path": str(builds["m1"].sim) if "m1" in builds else None,
+                                        "build": builds["m1"].evidence() if "m1" in builds else None},
+                                 "m2": {"path": str(m2_path), "build": builds["m2"].evidence() if "m2" in builds else None}},
+                  "counts": {key: counts[key] for key in ("pass", "fail", "partial", "skip", "blocked")},
                   "exclusions_by_category": dict(Counter(key for item in results for key in item.get("exclusions", {}))),
-                  "comparison_scope": "all event fields and epoch; retired UART TX stream with per-run serial validation; "
-                                      "cycles, bus counts and unfinished UART frame progress are diagnostic only"}
+                  "comparison_scope": "all event fields and epoch through the aligned prefix; both runs independently "
+                                      "validate tohost and UART TX/serial consistency; cycles used by the mcycle oracle, "
+                                      "not compared across simulators"}
         lines.append(f"Totals: {result['counts']}; exit status {exit_status}")
     report = directory / f"{PREFIX}-results.json"
     dump_json(report, result)
