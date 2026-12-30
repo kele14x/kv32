@@ -3,9 +3,11 @@
 #include "kv32_config.h"
 
 #include <algorithm>
+#include <array>
 #include <climits>
 #include <cstdint>
 #include <cstdio>
+#include <deque>
 #include <memory>
 #include <filesystem>
 #include <fstream>
@@ -288,6 +290,7 @@ struct ResetPoint {
     uint64_t cycle = 0, events = 0, accepted = 0, completed = 0, epoch_start_cycle = 0;
     uint64_t fetch_accept_cycle = 0, mem_accept_cycle = 0, mem_complete_cycle = 0;
     uint64_t mem_write_accept_cycle = 0, mem_write_complete_cycle = 0;
+    uint64_t data_accepted = 0, data_completed = 0, data_errors = 0;
     std::string state;
     bool uart_active = false;
 };
@@ -296,6 +299,8 @@ struct Counters {
     uint64_t cycles = 0, retirements = 0, exceptions = 0, interrupts = 0;
     uint64_t accepted_requests = 0, completed_responses = 0, successful_stores = 0;
     uint64_t resets = 0, cancelled_requests = 0, faulted_requests = 0, error_responses = 0;
+    uint64_t fetch_accepted_requests = 0, fetch_completed_responses = 0, fetch_cancelled_requests = 0;
+    uint64_t fetch_faulted_requests = 0, fetch_error_responses = 0;
     uint64_t req_stall_cycles = 0, rsp_stall_cycles = 0, stallcycles = 0, outstanding_requests = 0;
     uint64_t uart_completed_frames = 0, uart_frame_errors = 0, uart_aborted_frames = 0;
     std::vector<uint8_t> uart_tx_bytes, uart_decoded_bytes;
@@ -461,6 +466,45 @@ AtomicKind atomic_kind(uint32_t insn) {
     }
 }
 
+uint32_t selected_bytes(uint32_t data, unsigned mask) {
+    uint32_t result = 0;
+    for (unsigned i = 0; i < 4; ++i)
+        if (mask & (1u << i)) result |= data & (0xffu << (8 * i));
+    return result;
+}
+
+bool reserved_compressed(uint32_t raw) {
+    if ((raw & 0xffe3) == 0) return true;  // C.ADDI4SPN with zero immediate.
+    const unsigned rd = (raw >> 7) & 31;
+    return ((raw & 0xe003) == 0x4002 && rd == 0) ||  // C.LWSP x0
+           raw == 0x8002 ||  // C.JR x0
+           ((raw & 0xef83) == 0x6101 && (raw & 0x107c) == 0);  // zero C.ADDI16SP
+}
+
+struct ScalarLoad {
+    unsigned rs1, rd, size;
+    uint32_t offset;
+    bool sign;
+};
+
+std::optional<ScalarLoad> scalar_load(uint32_t raw) {
+    if ((raw & 3) == 3) {
+        const unsigned f3 = (raw >> 12) & 7;
+        if ((raw & 0x7f) == 3 && (f3 <= 2 || f3 == 4 || f3 == 5)) {
+            const uint32_t imm = raw >> 20;
+            return ScalarLoad{(raw >> 15) & 31, (raw >> 7) & 31, f3 & 3,
+                              (imm ^ 0x800u) - 0x800u, f3 < 4};
+        }
+    } else if ((raw & 0xe003) == 0x4000) {  // C.LW
+        return ScalarLoad{8 + ((raw >> 7) & 7), 8 + ((raw >> 2) & 7), 2,
+                          ((raw >> 4) & 4) | ((raw >> 7) & 0x38) | ((raw << 1) & 0x40), false};
+    } else if ((raw & 0xe003) == 0x4002 && ((raw >> 7) & 31)) {  // C.LWSP
+        return ScalarLoad{2, (raw >> 7) & 31, 2,
+                          ((raw >> 2) & 0x1c) | ((raw >> 7) & 0x20) | ((raw << 4) & 0xc0), false};
+    }
+    return std::nullopt;
+}
+
 class Simulator {
     const Options& o_;
     Counters& c_;
@@ -483,7 +527,118 @@ class Simulator {
     uint64_t mem_write_accept_cycle_ = 0, mem_write_complete_cycle_ = 0;
     bool reset_pending_ = false, fetched_ = false, response_error_ = false, irq_level_ = false;
     uint32_t fetched_pc_ = 0, fetched_insn_ = 0;
-    bool fetch_partial_ = false;
+    std::array<uint32_t, 32> committed_gprs_{};
+    std::optional<ScalarLoad> load_;
+    uint32_t load_addr_ = 0;
+    bool reserved_compressed_ = false;
+    struct ParcelInstruction {
+        uint32_t pc, raw, tval;
+        uint64_t first_edge;
+        unsigned cause;
+    };
+    struct FetchedInstruction {
+        ParcelInstruction parcel;
+        uint32_t expanded;
+    };
+    std::deque<ParcelInstruction> fetch_queue_;
+    std::optional<ParcelInstruction> first_half_, commit_fetch_fault_;
+    std::optional<FetchedInstruction> ex_slot_;
+    std::optional<uint32_t> ifu_pending_;
+    uint32_t next_fetch_ = kv32::RESET_PC, arch_pc_ = kv32::RESET_PC;
+    bool discard_fetch_ = false, fetch_stopped_ = false, memory_authorized_ = false;
+    uint64_t ex_accept_cycle_ = 0, mem_present_cycle_ = 0;
+
+    void check_pipeline_input(uint64_t edge) {
+        if (top_.pipe_ex_cm) {
+            require(ex_slot_ && !ex_accept_cycle_ && !top_.pipe_flush && !top_.pipe_trap && !top_.pipe_retire,
+                    "EX/CM accepted out of order, on retirement or during flush");
+            const auto instruction = *ex_slot_;
+            const auto& p = instruction.parcel;
+            require(p.pc == arch_pc_ && p.pc == top_.pipe_ex_pc && p.raw == top_.pipe_ex_raw &&
+                    (p.cause != 1) == bool(top_.pipe_ex_insn_valid), "EX/CM lost dynamic instruction identity");
+            ex_accept_cycle_ = edge;
+            fetched_ = p.cause != 1;
+            fetched_pc_ = p.pc;
+            fetched_insn_ = p.raw;
+            fetch_accept_cycle_ = p.first_edge;
+            if (!fetched_) commit_fetch_fault_ = p;
+            reserved_compressed_ = p.cause == 2 && (p.raw & 3) != 3;
+            load_ = !p.cause ? scalar_load(p.raw) : std::nullopt;
+            if (load_) load_addr_ = committed_gprs_[load_->rs1] + load_->offset;
+            atomic_ = fetched_ ? atomic_kind(p.raw) : AtomicKind::None;
+            const unsigned opcode = instruction.expanded & 127;
+            const unsigned f3 = (instruction.expanded >> 12) & 7;
+            memory_authorized_ = fetched_ && !p.cause &&
+                ((opcode == 3 && (f3 <= 2 || f3 == 4 || f3 == 5)) ||
+                 (opcode == 0x23 && f3 <= 2) ||
+                 (opcode == 0x2f && atomic_ != AtomicKind::Invalid && atomic_ != AtomicKind::None));
+            require(bool(top_.pipe_memory) == memory_authorized_, "EX/CM memory authorization disagrees with encoding");
+            ex_slot_.reset();
+        }
+        if (top_.pipe_if_ex) {
+            require(!top_.pipe_redirect && !ex_slot_ && !fetch_queue_.empty(), "IF/EX delivered wrong-path or unqueued instruction");
+            const auto p = fetch_queue_.front();
+            fetch_queue_.pop_front();
+            require(p.pc == top_.pipe_if_pc && p.raw == top_.pipe_if_raw &&
+                    (p.cause != 1) == bool(top_.pipe_if_insn_valid), "IF/EX does not match accepted halfword(s)");
+            require(!p.cause || (p.cause == top_.pipe_if_cause && p.tval == top_.pipe_if_tval),
+                    "IF/EX fault lost cause or address");
+            require((p.raw & 3) != 3 || p.cause || p.raw == top_.pipe_if_word,
+                    "32-bit IF/EX instruction differs from assembled raw word");
+            // The standalone exhaustive decompressor test independently checks the expanded instruction.
+            ex_slot_ = FetchedInstruction{p, top_.pipe_if_word};
+        }
+        if (top_.pipe_redirect) {
+            require(!top_.pipe_if_req && !top_.pipe_if_pma_fault &&
+                    (top_.pipe_flush || top_.pipe_ex_cm), "redirect did not suppress new fetch work");
+            discard_fetch_ = ifu_pending_.has_value();
+            next_fetch_ = top_.pipe_redirect_pc;
+            fetch_queue_.clear();
+            first_half_.reset();
+            fetch_stopped_ = false;
+            if (top_.pipe_flush) ex_slot_.reset();
+        }
+        if (top_.pipe_if_pma_fault) {
+            const uint32_t address = top_.pipe_if_pma_addr;
+            require(!ifu_pending_ && !fetch_stopped_ && address == next_fetch_ && !ram_span(address, 2),
+                    "unexpected local fetch PMA fault");
+            fetch_fault(address, first_half_ ? first_half_->first_edge : 0);
+        }
+    }
+
+    void fetch_fault(uint32_t address, uint64_t first_edge) {
+        fetch_queue_.push_back({first_half_ ? first_half_->pc : address, 0, address, first_edge, 1});
+        first_half_.reset();
+        fetch_stopped_ = true;
+    }
+
+    void fetch_response(const MonPending& pending, const Response& response) {
+        const uint32_t address = pending.request.addr;
+        require(ifu_pending_ && *ifu_pending_ == address, "response does not match IFU request register");
+        ifu_pending_.reset();
+        if (discard_fetch_) {
+            discard_fetch_ = false;
+            return;
+        }
+        const uint64_t first_edge = first_half_ ? first_half_->first_edge : pending.accepted_cycle;
+        if (response.error) {
+            fetch_fault(address, first_edge);
+            return;
+        }
+        const uint32_t half = (response.data >> (8 * (address & 3))) & 0xffff;
+        if (first_half_) {
+            require(address == first_half_->pc + 2u, "non-consecutive halfwords in 32-bit fetch");
+            fetch_queue_.push_back({first_half_->pc, first_half_->raw | (half << 16), 0, first_edge, 0});
+            first_half_.reset();
+        } else if ((half & 3) == 3 && (half & 0x1f) != 0x1f) {
+            first_half_ = ParcelInstruction{address, half, 0, first_edge, 0};
+        } else {
+            const bool illegal = (half & 3) == 3 || reserved_compressed(half);
+            fetch_queue_.push_back({address, half, 0, first_edge, illegal ? 2u : 0u});
+            if (illegal) fetch_stopped_ = true;
+
+        }
+    }
 
     void evaluate() {
         top_.eval();
@@ -529,6 +684,7 @@ class Simulator {
         if (o_.fault == kind && (!o_.fault_addr || *o_.fault_addr == r.addr)) {
             p.error = true;
             ++c_.faulted_requests;
+            if (r.instr) ++c_.fetch_faulted_requests;
         }
         if (!p.error && !r.write) {
             const size_t offset = size_t(uint64_t(r.addr) - kv32::RAM_BASE);
@@ -540,17 +696,16 @@ class Simulator {
 
     void check_request(const Request& r) const {
         require(!mon_pending_, "new request while globally outstanding");
-        require(!response_error_ && !effect_, "new request before completed data instruction event");
         require(permitted(r), "misaligned or PMA-denied request escaped core preflight");
         if (r.instr) {
-            require(!fetched_ && (!fetch_accept_cycle_ ||
-                    (fetch_partial_ && r.addr == fetched_pc_ + 2)) && data_phase_ == DataPhase::None &&
-                    !data_request_ && !amo_read_ && !mem_accept_cycle_ && !mem_complete_cycle_ &&
-                    !mem_write_accept_cycle_ && !mem_write_complete_cycle_,
-                    "fetch before previous instruction event");
+            require(ifu_pending_ && *ifu_pending_ == r.addr && data_phase_ != DataPhase::AMOReadComplete,
+                    "fetch lacks a matching arbiter grant or interrupts an AMO pair");
             return;
         }
-        require(fetched_, "data request without a fetched instruction");
+        require(!response_error_ && !effect_ && ex_accept_cycle_ && memory_authorized_,
+                "data request without a live, authorized Commit instruction");
+        if (load_) require(!r.write && r.size == load_->size && r.addr == load_addr_,
+                           "scalar load request differs from independently decoded address/width");
         require(atomic_ != AtomicKind::Invalid, "malformed atomic issued a data request");
         if (atomic_ != AtomicKind::None)
             require(r.size == 2 && (r.addr & 3) == 0 && ram_span(r.addr, 4) &&
@@ -576,10 +731,7 @@ class Simulator {
     void monitor_accept(const Request& r) {
         check_request(r);
         if (r.instr) {
-            if (!fetch_partial_) {
-                fetch_accept_cycle_ = c_.cycles;
-                fetched_pc_ = r.addr;
-            }
+            ++c_.fetch_accepted_requests;
         } else if (data_phase_ == DataPhase::AMOReadComplete) {
             require(c_.cycles > mem_complete_cycle_, "AMO write accepted on or before read completion");
             mem_write_accept_cycle_ = c_.cycles;
@@ -628,24 +780,13 @@ class Simulator {
             }
             data_phase_ = DataPhase::Complete;
         }
-        if (response.error) {
+        if (response.error) ++c_.error_responses;
+        if (r.instr) {
+            ++c_.fetch_completed_responses;
+            if (response.error) ++c_.fetch_error_responses;
+            fetch_response(p, response);
+        } else if (response.error) {
             response_error_ = true;
-            ++c_.error_responses;
-        } else if (r.instr) {
-            require(!fetched_ && fetch_accept_cycle_ && r.size == 1 &&
-                    r.addr == fetched_pc_ + (fetch_partial_ ? 2u : 0u),
-                    "instruction completion without its accepted halfword fetch");
-            const uint32_t halfword = (response.data >> (8 * (r.addr & 3))) & 0xffff;
-            if (fetch_partial_) {
-                fetched_insn_ |= halfword << 16;
-                fetched_ = true;
-                fetch_partial_ = false;
-            } else {
-                fetched_insn_ = halfword;
-                fetch_partial_ = (halfword & 3) == 3 && (halfword & 0x1f) != 0x1f;
-                fetched_ = !fetch_partial_;
-            }
-            if (fetched_) atomic_ = atomic_kind(fetched_insn_);
         } else {
             uint32_t tohost = 0;
             if (r.write) {
@@ -684,6 +825,8 @@ class Simulator {
         out << "{\"cycle\":" << c_.cycles << ",\"epoch\":" << c_.resets
             << ",\"epoch_start_cycle\":" << epoch_start_cycle_
             << ",\"fetch_accept_cycle\":" << fetch_accept_cycle_
+            << ",\"ex_accept_cycle\":" << ex_accept_cycle_
+            << ",\"mem_present_cycle\":" << mem_present_cycle_
             << ",\"mem_accept_cycle\":" << mem_accept_cycle_
             << ",\"mem_complete_cycle\":" << mem_complete_cycle_
             << ",\"mem_write_accept_cycle\":" << mem_write_accept_cycle_
@@ -733,8 +876,14 @@ class Simulator {
         save_event();
         require(top_.event_order == order_++, "event_order is not contiguous in reset epoch");
         require(top_.event_kind <= 2, "invalid event_kind");
-        require(!mon_pending_ && !pending_RAM_, "architectural event while request outstanding");
-        require(!response_error_ || top_.event_kind == 1, "bus error did not produce a synchronous exception");
+        require(top_.event_pc_before == arch_pc_, "architectural PC discontinuity");
+        arch_pc_ = top_.event_pc_after;
+        require(!mon_pending_ || mon_pending_->request.instr, "architectural event with outstanding data");
+        require(!response_error_ || top_.event_kind == 1, "data bus error did not produce a synchronous exception");
+        require(bool(ex_accept_cycle_) == (top_.event_kind != 2), "event has no matching Commit ownership");
+        if (commit_fetch_fault_)
+            require(top_.event_kind == 1 && top_.event_trap_cause == 1 &&
+                    top_.event_trap_tval == commit_fetch_fault_->tval, "fetch fault changed or was lost in Commit");
         if (top_.event_kind == 0) ++c_.retirements;
         else if (top_.event_kind == 1) ++c_.exceptions;
         else {
@@ -752,25 +901,59 @@ class Simulator {
         }
         require(data_request_.has_value() == (mem_accept_cycle_ != 0) &&
                 (mem_accept_cycle_ ? (mem_complete_cycle_ > mem_accept_cycle_ &&
-                 mem_complete_cycle_ < c_.cycles && data_phase_ == DataPhase::Complete) :
+                 mem_complete_cycle_ <= c_.cycles && data_phase_ == DataPhase::Complete) :
                  (!mem_complete_cycle_ && data_phase_ == DataPhase::None)),
                 "data event has invalid first-request timing or incomplete phases");
         require(mem_write_accept_cycle_ ? (atomic_ == AtomicKind::AMO && amo_read_ &&
                 mem_accept_cycle_ && mem_write_accept_cycle_ > mem_complete_cycle_ &&
                 mem_write_complete_cycle_ > mem_write_accept_cycle_ &&
-                mem_write_complete_cycle_ < c_.cycles) : !mem_write_complete_cycle_,
+                mem_write_complete_cycle_ <= c_.cycles) : !mem_write_complete_cycle_,
                 "data event has invalid AMO write handshake timing");
         if (top_.event_kind != 0)
             require(!top_.event_csr_valid && !top_.event_csr_addr && !top_.event_csr_read &&
                     !top_.event_csr_write && !top_.event_csr_rdata && !top_.event_csr_wdata,
                     "trap contains an explicit CSR effect");
+        if (top_.event_kind != 2)
+            require(top_.event_pc_before == fetched_pc_, "event PC differs from accepted EX/CM instruction");
         if (top_.event_insn_valid) {
-            require(fetched_ && top_.event_pc_before == fetched_pc_ && top_.event_insn == fetched_insn_,
-                    "event does not match completed instruction fetch");
+            require(fetched_ && top_.event_insn == fetched_insn_, "event does not match completed instruction fetch");
         } else require(!fetched_ && top_.event_kind != 0 && top_.event_insn == 0,
                        "invalid instruction validity in event");
+        if (response_error_) {
+            const bool store_class = atomic_ == AtomicKind::AMO || data_request_->write;
+            require(top_.event_trap_cause == (store_class ? 7u : 5u) &&
+                    top_.event_trap_tval == data_request_->addr &&
+                    c_.cycles == (mem_write_complete_cycle_ ? mem_write_complete_cycle_ : mem_complete_cycle_) + 1,
+                    "data error did not enter Trap with the correct cause/address on the following edge");
+        }
         require(!top_.event_rd_write || (top_.event_kind == 0 && top_.event_rd_addr != 0),
                 "trap/x0 attempted architectural GPR write");
+        require(top_.event_mem_rdata == selected_bytes(top_.event_mem_rdata, top_.event_mem_rmask) &&
+                top_.event_mem_wdata == selected_bytes(top_.event_mem_wdata, top_.event_mem_wmask),
+                "M2 trace reports data outside selected lanes");
+        if (reserved_compressed_)
+            require(top_.event_kind == 1 && top_.event_trap_cause == 2 && !top_.event_trap_tval &&
+                    !data_request_, "reserved compressed instruction did not trap");
+        if (load_) {
+            const unsigned bytes = 1u << load_->size;
+            require(top_.event_mem_valid && top_.event_mem_kind == 1 && top_.event_mem_addr == load_addr_,
+                    "scalar load event differs from independently decoded address");
+            if (top_.event_kind == 0) {
+                require(effect_ && !effect_->request.write, "scalar load retired without a successful read");
+                if (ram_span(load_addr_, bytes)) {
+                    const uint32_t value_mask = ~0u >> (32 - 8 * bytes);
+                    const unsigned shift = (load_addr_ & 3) * 8;
+                    const uint32_t raw = (word(ram_, load_addr_ & ~3u) >> shift) & value_mask;
+                    const uint32_t sign_bit = 1u << (8 * bytes - 1);
+                    const uint32_t value = load_->sign ? (raw ^ sign_bit) - sign_bit : raw;
+                    require(top_.event_mem_rdata == (raw << shift), "scalar load data differs from RAM bytes");
+                    require(bool(top_.event_rd_write) == (load_->rd != 0) && top_.event_rd_addr == load_->rd &&
+                            top_.event_rd_data == (load_->rd ? value : 0),
+                            "scalar load writeback differs from independently extended RAM bytes");
+                }
+            }
+        }
+        if (top_.event_rd_write) committed_gprs_[top_.event_rd_addr] = top_.event_rd_data;
         const unsigned atomic_mem_kind = atomic_ == AtomicKind::LR ? 3 :
             atomic_ == AtomicKind::SC ? 4 : atomic_ == AtomicKind::AMO ? 5 : 0;
         if (atomic_ == AtomicKind::Invalid)
@@ -830,12 +1013,12 @@ class Simulator {
                         top_.event_mem_rdata == amo_read_->data && top_.event_mem_wdata == r.data,
                         "retired AMO differs from its completed read and committed write");
             } else if (r.write) {
-                require(top_.event_mem_wmask == r.strobe && top_.event_mem_wdata == r.data &&
+                require(top_.event_mem_wmask == r.strobe && top_.event_mem_wdata == selected_bytes(r.data, r.strobe) &&
                         top_.event_mem_rmask == 0 && top_.event_mem_rdata == 0,
                         "retired store differs from committed bus effect");
             } else {
                 const unsigned mask = ((1u << (1u << r.size)) - 1) << (r.addr & 3);
-                require(top_.event_mem_rmask == mask && top_.event_mem_rdata == e.data &&
+                require(top_.event_mem_rmask == mask && top_.event_mem_rdata == selected_bytes(e.data, mask) &&
                         top_.event_mem_wmask == 0 && top_.event_mem_wdata == 0,
                         "retired load differs from completed bus read");
             }
@@ -847,11 +1030,15 @@ class Simulator {
         amo_read_.reset();
         data_request_.reset();
         atomic_ = AtomicKind::None;
+        load_.reset();
+        reserved_compressed_ = false;
         data_phase_ = DataPhase::None;
-        fetched_ = fetch_partial_ = response_error_ = false;
+        fetched_ = response_error_ = memory_authorized_ = false;
         fetched_pc_ = fetched_insn_ = 0;
+        ex_accept_cycle_ = mem_present_cycle_ = 0;
         fetch_accept_cycle_ = mem_accept_cycle_ = mem_complete_cycle_ = 0;
         mem_write_accept_cycle_ = mem_write_complete_cycle_ = 0;
+        commit_fetch_fault_.reset();
         if (!outcome.empty() && (o_.reset_after_request || o_.reset_at_cycle))
             require(c_.resets == 1, "program ended before requested midflight reset");
         return outcome;
@@ -863,6 +1050,9 @@ class Simulator {
         p.events = order_;
         p.accepted = c_.accepted_requests;
         p.completed = c_.completed_responses;
+        p.data_accepted = c_.accepted_requests - c_.fetch_accepted_requests;
+        p.data_completed = c_.completed_responses - c_.fetch_completed_responses;
+        p.data_errors = c_.error_responses - c_.fetch_error_responses;
         p.epoch_start_cycle = epoch_start_cycle_;
         p.fetch_accept_cycle = fetch_accept_cycle_;
         p.mem_accept_cycle = mem_accept_cycle_;
@@ -874,7 +1064,7 @@ class Simulator {
         else if (data_phase_ == DataPhase::AMOReadComplete) p.state = "amo_between_phases";
         else if (mon_held_) p.state = is_ram(*mon_held_) ? "ram_request_wait" : "mmio_request_wait";
         else if (effect_ || response_error_) p.state = "response_to_event";
-        else if (fetched_) p.state = "decode_execute";
+        else if (ex_accept_cycle_ || ex_slot_ || first_half_) p.state = "decode_execute";
         else p.state = "boundary";
         c_.reset_point = p;
     }
@@ -882,7 +1072,10 @@ class Simulator {
     bool reset(bool runtime) {
         if (runtime) {
             ++c_.resets;
-            if (mon_pending_) ++c_.cancelled_requests;
+            if (mon_pending_) {
+                ++c_.cancelled_requests;
+                if (mon_pending_->request.instr) ++c_.fetch_cancelled_requests;
+            }
         }
         pending_RAM_.reset();
         mon_pending_.reset();
@@ -894,11 +1087,22 @@ class Simulator {
         amo_read_.reset();
         data_request_.reset();
         atomic_ = AtomicKind::None;
+        load_.reset();
+        reserved_compressed_ = false;
         data_phase_ = DataPhase::None;
-        fetched_ = fetch_partial_ = response_error_ = false;
+        fetched_ = response_error_ = memory_authorized_ = false;
         fetched_pc_ = fetched_insn_ = 0;
+        ex_accept_cycle_ = mem_present_cycle_ = 0;
         fetch_accept_cycle_ = mem_accept_cycle_ = mem_complete_cycle_ = 0;
         mem_write_accept_cycle_ = mem_write_complete_cycle_ = 0;
+        commit_fetch_fault_.reset();
+        ifu_pending_.reset();
+        ex_slot_.reset();
+        first_half_.reset();
+        fetch_queue_.clear();
+        discard_fetch_ = fetch_stopped_ = false;
+        next_fetch_ = arch_pc_ = kv32::RESET_PC;
+        committed_gprs_.fill(0);
         request_delay_ = order_ = 0;
         c_.outstanding_requests = 0;
         reset_pending_ = false;
@@ -939,6 +1143,7 @@ public:
                 reset_pending_ = true;
             }
             if (reset_pending_) {
+                if (!c_.reset_point) record_reset_point();
                 if (!reset(true)) return "timeout";
                 continue;
             }
@@ -1013,9 +1218,26 @@ public:
                 std::optional<Response>(ram_response()) : std::nullopt;
             const Request accepted = mon_request();
             const Response response = mon_response();
-            const bool store_commit_due = effect_ && effect_->request.write;
+            const bool internal_fetch = top_.pipe_if_req;
+            const uint32_t internal_fetch_addr = top_.pipe_if_req_addr;
+            require(bool(top_.pipe_if_response) == (mon_rsp_fire && mon_pending_ && mon_pending_->request.instr) &&
+                    bool(top_.pipe_data_response) == (mon_rsp_fire && mon_pending_ && !mon_pending_->request.instr),
+                    "response routed to the wrong internal owner");
+            const bool should_retire = top_.pipe_retire;
+            const bool should_trap = top_.pipe_trap;
+            const bool data_fault_due = response_error_;
+            if (top_.mon_req_valid && !accepted.instr && !mem_present_cycle_) mem_present_cycle_ = edge;
+            check_pipeline_input(edge);
             rising();
             if (mon_rsp_fire) complete(response);
+            if (internal_fetch) {
+                require(!ifu_pending_ && !fetch_stopped_ && internal_fetch_addr == next_fetch_ &&
+                        ram_span(internal_fetch_addr, 2), "invalid IFU halfword grant");
+                ifu_pending_ = internal_fetch_addr;
+                next_fetch_ += 2u;
+            }
+            require(fetch_queue_.size() + (ifu_pending_ && !discard_fetch_ ? 1 : 0) <= 2,
+                    "IFU exceeded FIFO reservation");
             if (mon_req_fire) {
                 monitor_accept(accepted);
                 mon_held_.reset();
@@ -1025,8 +1247,13 @@ public:
                 pending_RAM_ = accept(accepted);
                 ram_held_.reset();
             }
-            require(!store_commit_due || (top_.event_valid && top_.event_kind == 0),
-                    "successful store/SC/AMO write did not retire at the next COMMIT edge");
+            require(bool(top_.event_valid) == (should_retire || should_trap) &&
+                    (!top_.event_valid || (top_.event_kind == 0) == should_retire),
+                    "event does not match the pre-edge retire/Trap decision");
+            require(!effect_ || (top_.event_valid && top_.event_kind == 0),
+                    "final successful data response did not retire on the same edge");
+            require(!data_fault_due || (top_.event_valid && top_.event_kind == 1),
+                    "data fault did not enter Trap on the next edge");
             const auto outcome = event();
             require(c_.outstanding_requests == uint64_t(mon_pending_.has_value()) &&
                     c_.accepted_requests == c_.completed_responses + c_.cancelled_requests +
@@ -1037,10 +1264,16 @@ public:
     }
 };
 
+#include "kv32_build_id.h"
 std::string summary(const Options& o, const Counters& c, const std::string& outcome,
                     const std::string& message, int status) {
+    const char* run_id = std::getenv("KV32_RUN_ID");
     std::ostringstream out;
-    out << "{\"schema_version\":1,\"outcome\":" << quote(outcome)
+    out << "{\"schema_version\":1,\"pipeline_version\":2,\"build_id\":" << quote(KV32_BUILD_ID)
+        << ",\"run_id\":" << (run_id ? quote(run_id) : "null")
+        << ",\"trace\":" << (o.trace.empty() ? "null" : quote(o.trace))
+        << ",\"irq_ctrl\":" << (o.irq_ctrl ? std::to_string(*o.irq_ctrl) : "null")
+        << ",\"outcome\":" << quote(outcome)
         << ",\"exit_status\":" << status << ",\"message\":" << quote(message)
         << ",\"elf\":" << quote(o.elf) << ",\"seed\":" << o.seed
         << ",\"max_cycles\":" << o.max_cycles << ",\"req_stall\":" << o.req_stall
@@ -1069,6 +1302,11 @@ std::string summary(const Options& o, const Counters& c, const std::string& outc
     KV32_COUNT(cancelled_requests);
     KV32_COUNT(faulted_requests);
     KV32_COUNT(error_responses);
+    KV32_COUNT(fetch_accepted_requests);
+    KV32_COUNT(fetch_completed_responses);
+    KV32_COUNT(fetch_cancelled_requests);
+    KV32_COUNT(fetch_faulted_requests);
+    KV32_COUNT(fetch_error_responses);
     KV32_COUNT(req_stall_cycles);
     KV32_COUNT(rsp_stall_cycles);
     KV32_COUNT(stallcycles);
@@ -1084,6 +1322,8 @@ std::string summary(const Options& o, const Counters& c, const std::string& outc
         const auto& p = *c.reset_point;
         out << "{\"cycle\":" << p.cycle << ",\"events\":" << p.events << ",\"accepted\":" << p.accepted
             << ",\"completed\":" << p.completed << ",\"epoch_start_cycle\":" << p.epoch_start_cycle
+            << ",\"data_accepted\":" << p.data_accepted << ",\"data_completed\":" << p.data_completed
+            << ",\"data_errors\":" << p.data_errors
             << ",\"fetch_accept_cycle\":" << p.fetch_accept_cycle
             << ",\"mem_accept_cycle\":" << p.mem_accept_cycle
             << ",\"mem_complete_cycle\":" << p.mem_complete_cycle

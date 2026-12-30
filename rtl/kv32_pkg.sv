@@ -31,6 +31,70 @@ package kv32_pkg;
   } pma_req_t;
 
   typedef struct packed {
+    logic valid;
+    logic [3:0] cause;
+    logic [31:0] tval;
+  } exception_t;
+
+  typedef struct packed {
+    logic [31:0] pc, inst, raw_inst;
+    logic is_compressed, inst_valid;
+    exception_t exception;
+  } if_ex_t;
+
+  typedef enum logic [2:0] {
+    CM_OP_NORMAL, CM_OP_LSU, CM_OP_CSR, CM_OP_MRET, CM_OP_FENCE
+  } commit_op_t;
+
+  typedef enum logic [3:0] {
+    AMO_SWAP, AMO_ADD, AMO_XOR, AMO_AND, AMO_OR,
+    AMO_MIN, AMO_MAX, AMO_MINU, AMO_MAXU
+  } amo_op_t;
+
+  typedef enum logic [1:0] { CSR_WRITE, CSR_SET, CSR_CLEAR } csr_op_t;
+
+  typedef struct packed {
+    pma_kind_t kind;
+    logic [31:0] addr, store_data;
+    logic [1:0] size;
+    logic is_unsigned;
+    amo_op_t amo_op;
+    logic aq, rl;
+  } lsu_desc_t;
+
+  typedef struct packed {
+    logic [11:0] addr;
+    csr_op_t op;
+    logic [31:0] src;
+    logic read_en, write_en;
+  } csr_desc_t;
+
+  typedef struct packed {
+    logic [31:0] pc, next_pc, raw_inst;
+    logic inst_valid;
+    commit_op_t op;
+    logic rd_write;
+    logic [4:0] rd_addr;
+    logic [31:0] rd_data;
+    lsu_desc_t lsu;
+    csr_desc_t csr;
+    exception_t exception;
+    logic [4:0] rs1_addr, rs2_addr;
+    logic [31:0] rs1_data, rs2_data;
+  } ex_cm_t;
+
+  typedef struct packed {
+    logic [3:0] rmask, wmask;
+    logic [31:0] rdata, wdata;
+  } mem_effect_t;
+
+  typedef struct packed {
+    logic [31:0] data;
+    exception_t exception;
+    mem_effect_t mem;
+  } lsu_result_t;
+
+  typedef struct packed {
     event_kind_t kind;
     logic [63:0] order;
     logic [31:0] pc_before, pc_after;

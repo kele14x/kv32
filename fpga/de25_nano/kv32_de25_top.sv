@@ -1,32 +1,41 @@
 // SPDX-License-Identifier: Apache-2.0
-// DE25-Nano (Terasic, Agilex 5 A5EB013BB23B) top level for KV32 M1.
-//
-// Clock: CLOCK1_50 (50 MHz board oscillator, PIN_V16).
-// Reset: KEY[0] (active-low pushbutton) synchronized into the clock domain;
-//        held asserted for >= 2 clocks after configuration (spec 2.2).
-// UART:  TX only, routed to a 40-pin GPIO header pin (see kv32_de25.qsf;
-//        connect a 3.3 V USB-UART adapter, 115200-ish baud at DIV=434).
-// LEDs:  LEDR[0] heartbeat, LEDR[1] firmware "PASS" (tohost word == 1),
-//        LEDR[2] any trap event observed. Active-low on this board.
-//
-// The whole KV32 platform resets together with the RAM wrapper (spec 2.2);
-// no asynchronous input enters core control directly.
+// DE25-Nano (Terasic, Agilex 5 A5EB013BB23B) top level for KV32 M2.
+// CLOCK1_50 is the nominal 50 MHz clock; KEY[0] is the active-low reset input.
+// Logical LEDs (active-low): [0] heartbeat, [1] firmware PASS, [2] firmware FAIL.
+// UART_TX is TX-only. Gate H electrical assignments are not signed off.
 
-module kv32_de25_top (
+module kv32_de25_top #(
+  parameter int unsigned RAM_WORDS = kv32_pkg::RAM_BYTES / 4
+) (
   input  logic CLOCK1_50,
   input  logic [1:0] KEY,        // active-low
   output logic [7:0] LEDR,       // active-low
-  output logic UART_TX           // to GPIO header (3.3 V)
+  output logic UART_TX
 );
   import kv32_pkg::*;
+  // Fixed firmware ABI; preparation also checks test_tohost == ram_base + 0x1000.
+  localparam logic [31:0] BOARD_TOHOST = RAM_BASE + 32'h1000;
 
-  // ---- Reset synchronization (board wrapper owns it, spec 2.2) ----
-  logic [3:0] rst_pipe_q;
+  // Fail elaboration (including synthesis) if the preparation script was
+  // bypassed with an unsupported address layout or a mismatched RAM depth.
+  if (RAM_BASE != 32'h8000_0000 || RAM_BYTES != 32'h0002_0000 ||
+      RESET_PC != RAM_BASE || MTVEC_RESET != RAM_BASE + 32'h100 ||
+      RAM_WORDS != RAM_BYTES / 4) begin : bad_configuration
+    kv32_de25_requires_default_128KiB_layout_and_matching_RAM_WORDS invalid_configuration();
+  end
+
+  // FPGA configuration must initialize these registers to zero. With a
+  // valid clock, release takes two synchronization clocks and four hold
+  // clocks even when the button starts released. Any sampled button press
+  // reloads the hold chain; reset delivered to platform and RAM is synchronous.
+  logic [1:0] key_sync_q = '0;
+  logic [3:0] release_q = '0;
   logic rst;
   always_ff @(posedge CLOCK1_50) begin
-    rst_pipe_q <= {rst_pipe_q[2:0], KEY[0]};   // KEY[0]=1 released
+    key_sync_q <= {key_sync_q[0], KEY[0]};
+    release_q <= key_sync_q[1] ? {release_q[2:0], 1'b1} : '0;
   end
-  assign rst = !rst_pipe_q[3];                 // active-high, >= 4 clocks
+  assign rst = !release_q[3];
 
   // ---- Platform + RAM ----
   logic ram_req_valid, ram_req_ready, ram_rsp_valid, ram_rsp_ready;
@@ -54,7 +63,7 @@ module kv32_de25_top (
   );
 
   kv32_ram #(
-    .WORDS(32768),                             // 128 KiB (default platform.json)
+    .BASE(RAM_BASE), .WORDS(RAM_WORDS),
     .INIT_FILE("firmware.hex")
   ) ram (
     .clk(CLOCK1_50), .rst,
@@ -63,21 +72,30 @@ module kv32_de25_top (
   );
 
   // ---- Status LEDs ----
-  // The tohost word (RAM+0x1000) is observed on the RAM write port; the
-  // firmware writes 1 on success. No extra bus master touches RAM (spec 3.1).
-  logic pass_q, fail_q;
+  // Latch address/size/enable qualification and data from the accepted RAM
+  // request, but change status only when its successful response commits.
+  logic pass_q, fail_q, tohost_write_q;
+  logic [31:0] tohost_data_q;
   logic [25:0] heartbeat_q;
   always_ff @(posedge CLOCK1_50) begin
     if (rst) begin
       pass_q <= 1'b0;
       fail_q <= 1'b0;
+      tohost_write_q <= 1'b0;
+      tohost_data_q <= '0;
       heartbeat_q <= '0;
     end else begin
       heartbeat_q <= heartbeat_q + 26'd1;
-      if (ram_req_valid && ram_req_ready && ram_req.write
-          && ram_req.addr == 32'h80001000) begin
-        pass_q <= (ram_req.wdata == 32'd1);
-        fail_q <= (ram_req.wdata != 32'd1) && (ram_req.wdata != 32'd0);
+      if (ram_req_valid && ram_req_ready) begin
+        tohost_write_q <= ram_req.write && !ram_req.instr && ram_req.addr == BOARD_TOHOST
+                          && ram_req.size == 2'd2 && ram_req.wstrb == 4'hf;
+        tohost_data_q <= ram_req.wdata;
+      end else if (ram_rsp_valid && ram_rsp_ready) begin
+        if (tohost_write_q && !ram_rsp.error) begin
+          pass_q <= tohost_data_q == 32'd1;
+          fail_q <= tohost_data_q != 32'd1 && tohost_data_q != 32'd0;
+        end
+        tohost_write_q <= 1'b0;
       end
     end
   end

@@ -16,6 +16,7 @@ from dataclasses import dataclass, replace
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 import kv32_platform_config as platform_config  # noqa: E402
+import kv32_provenance as provenance  # noqa: E402
 
 MASK = 0xFFFFFFFF
 EVENT_FIELDS = (
@@ -118,6 +119,10 @@ CSR_ADDRESSES = frozenset((0x300, 0x301, 0x304, 0x305, 0x320, 0x340, 0x341, 0x34
 BUS_TIMING_KEYS = {"fetch_accept_cycle", "mem_accept_cycle", "mem_complete_cycle",
                    "mem_write_accept_cycle", "mem_write_complete_cycle"}
 TIMING_KEYS = {"cycle", "epoch", "epoch_start_cycle"} | BUS_TIMING_KEYS
+M2_TIMING_KEYS = TIMING_KEYS | {"ex_accept_cycle", "mem_present_cycle"}
+BUS_COUNTERS = ("accepted_requests", "completed_responses", "cancelled_requests",
+                "faulted_requests", "error_responses")
+RESET_DATA_KEYS = ("data_accepted", "data_completed", "data_errors")
 REQUIRED_IRQ_CAUSES = (0x8000000B, 0x80000003, 0x80000007)
 REQUIRED_PLATFORM_CASES = frozenset("""
     msip_mask mip_live timer_halves timer_rollover timer_compare timer_inhibit
@@ -161,10 +166,11 @@ def csr_normalize(address, candidate):
     return candidate
 
 
-def validate_timings(timings, initial_start=2):
+def validate_timings(timings, initial_start=2, pipeline_version=1):
+    keys = M2_TIMING_KEYS if pipeline_version == 2 else TIMING_KEYS
     previous = None
     for index, timing in enumerate(timings):
-        check(set(timing) == TIMING_KEYS, f"timing field set at event {index}")
+        check(set(timing) == keys, f"timing field set at event {index}")
         check(all(type(value) is int and 0 <= value < 1 << 64 for value in timing.values()),
               "invalid unsigned timing metadata")
         cycle, epoch, start = (timing[key] for key in ("cycle", "epoch", "epoch_start_cycle"))
@@ -189,9 +195,39 @@ def validate_timings(timings, initial_start=2):
         write_accept, write_complete = timing["mem_write_accept_cycle"], timing["mem_write_complete_cycle"]
         check((write_accept == write_complete == 0) or 0 < complete < write_accept < write_complete <= cycle,
               "second AMO write must follow a completed first data request")
-        if accept:
+        if pipeline_version == 2:
+            ex, present = timing["ex_accept_cycle"], timing["mem_present_cycle"]
+            fetch = timing["fetch_accept_cycle"]
+            idle = previous["cycle"] if previous and previous["epoch"] == epoch else start
+            check(idle < ex < cycle if ex else idle < cycle - 1,
+                  "EX/CM acceptance or IRQ selection is not after the previous event/reset")
+            check(fetch == 0 or 0 < fetch < ex, "associated fetch must precede EX/CM acceptance")
+            check(ex < present <= accept and ex > 0 if accept else present == 0,
+                  "external data presentation must follow EX/CM acceptance and precede or coincide with data acceptance")
+        elif accept:
             check(0 < timing["fetch_accept_cycle"] < accept, "data request precedes instruction fetch")
         previous = timing
+
+
+def check_m2_event_timing(event, timing):
+    check((timing["ex_accept_cycle"] == 0) == (event["event_kind"] == 2),
+          "EX/CM acceptance must exist for all instruction events, never for IRQ")
+    if event["event_kind"] == 2:
+        check(all(timing[key] == 0 for key in BUS_TIMING_KEYS), "IRQ must not carry instruction bus timing")
+    final = timing["mem_write_complete_cycle"] or timing["mem_complete_cycle"]
+    if final:
+        check(event["event_kind"] in (0, 1) and timing["cycle"] == final + event["event_kind"],
+              "final data response must retire on its edge or trap on the following edge")
+
+
+def eligible_irq(bank, peripheral, first, last):
+    if bank.values[0x300] & 8 and bank.values[0x304] & 0x888:
+        for edge in range(first, last + 1):
+            pending = peripheral.pending(edge) & bank.values[0x304]
+            for cause in REQUIRED_IRQ_CAUSES:
+                if pending & (1 << (cause & 31)):
+                    return edge, cause, pending
+    return None
 
 
 class PlatformModel:
@@ -263,7 +299,9 @@ class PlatformModel:
                 self.time, self.clock = updated, complete
         else:
             check(accept > self.busy_end, "TXDATA incorrectly accepted while UART was busy")
-            if self.frames and timing["fetch_accept_cycle"] < self.busy_end and accept == self.busy_end + 1:
+            during_busy = (timing["mem_present_cycle"] <= self.busy_end if "mem_present_cycle" in timing
+                           else timing["fetch_accept_cycle"] < self.busy_end)
+            if self.frames and during_busy and accept == self.busy_end + 1:
                 self.backpressure += 1
             self.busy_end = complete + 10 * self.cfg.uart_div
             self.tx_bytes.append(value & 255)
@@ -776,12 +814,12 @@ class Reference:
 
 
 def reference(cfg, image, fault=None, fault_addr=None, reset_after=None, event_limit=2000, prefix=False,
-              timings=None, irq_start=None, irq_end=None, reset_at=None, initial_epoch_start=2):
-    # reset_at: {"events", "accepted", "completed", "timing"} describes the stimulus point observed by
-    # the bench at --reset-at-cycle. State advances monotonically only on request acceptance/completion or events,
-    # so the triplet uniquely locates reset in the sequential model: reset replaces the next action (request acceptance
-    # or event). An accepted but incomplete request (accepted == completed + 1) is cancelled; timing is partial
-    # timing for the interrupted instruction.
+              timings=None, irq_start=None, irq_end=None, reset_at=None, initial_epoch_start=2, pipeline_version=1):
+    # M1 uses the sequential (events, accepted, completed) cut, including fetches.
+    # M2 uses an architectural event cut and replays only the possible unretired data
+    # prefix of the next instruction. Its fetches below are logical reads, not bus predictions.
+    m2 = pipeline_version == 2
+    partial = None
     ram = bytearray(image.ram)
     events = []
     requests = []
@@ -800,7 +838,8 @@ def reference(cfg, image, fault=None, fault_addr=None, reset_after=None, event_l
     preempted = []
     prior_tx, prior_frames = [], []
     if timings is not None:
-        validate_timings(timings, initial_epoch_start)
+        validate_timings(timings, initial_epoch_start, pipeline_version)
+    check(not m2 or reset_after is None, "M2 reset requires an observed architectural cut")
     if reset_at is not None:
         check(reset_after is None, "reset_after and reset_at are mutually exclusive")
         check(reset_at["accepted"] in (reset_at["completed"], reset_at["completed"] + 1),
@@ -820,9 +859,19 @@ def reference(cfg, image, fault=None, fault_addr=None, reset_after=None, event_l
         return struct.unpack_from("<I", ram, address - cfg.ram_base)[0]
 
     def at_reset_point():
-        return (reset_at is not None and counts["resets"] == 0 and
+        return (not m2 and reset_at is not None and counts["resets"] == 0 and
                 (len(events), counts["accepted_requests"], counts["completed_responses"]) ==
                 (reset_at["events"], reset_at["accepted"], reset_at["completed"]))
+
+    def data_position():
+        return tuple(counts[key] for key in ("accepted_requests", "completed_responses", "error_responses"))
+
+    def finish_m2_reset(awaiting_trap=False):
+        check(data_position() == partial, f"unretired data at reset: modeled {data_position()} != observed {partial}")
+        check((reset_at["state"] == "response_to_event") == awaiting_trap,
+              "reset response-to-event state must identify precisely a completed data error awaiting Trap")
+        counts["resets"] += 1
+        raise ResetEpoch()
 
     def restart_epoch():
         nonlocal registers, pc, order, epoch, bank, epoch_start, peripheral
@@ -836,23 +885,36 @@ def reference(cfg, image, fault=None, fault_addr=None, reset_after=None, event_l
         epoch_start = upcoming["epoch_start_cycle"] if upcoming is not None else 2
         peripheral = PlatformModel(cfg, epoch_start, irq_start, irq_end)
 
-    def bus(kind, address, instruction_pc, value=0):
+    def bus(kind, address, instruction_pc, value=0, final=True):
+        injected = cfg.contains(address, 1) and fault == kind and (fault_addr is None or fault_addr == address)
+        if m2 and kind == "fetch":
+            requests.append({"kind": kind, "addr": address, "pc": instruction_pc, "value": value,
+                             "cancelled": False, "error": injected})
+            return injected
+        if partial is not None and counts["accepted_requests"] == partial[0]:
+            finish_m2_reset()  # A successful AMO read, but no external acceptance of its write.
         if at_reset_point():
             # Reset before request acceptance: count neither acceptance nor cancellation.
             counts["resets"] += 1
             raise ResetEpoch()
         counts["accepted_requests"] += 1
-        injected = cfg.contains(address, 1) and fault == kind and (fault_addr is None or fault_addr == address)
         counts["faulted_requests"] += int(injected)
-        cancelled = (counts["resets"] == 0 and counts["accepted_requests"] == reset_after) or at_reset_point()
+        cancelled = ((counts["resets"] == 0 and counts["accepted_requests"] == reset_after) or at_reset_point() or
+                     (partial is not None and counts["completed_responses"] == partial[1]))
         requests.append({"kind": kind, "addr": address, "pc": instruction_pc, "value": value,
                          "cancelled": cancelled, "error": injected})
         if cancelled:
-            counts["resets"] += 1
             counts["cancelled_requests"] += 1
+            if partial is not None:
+                finish_m2_reset()
+            counts["resets"] += 1
             raise ResetEpoch()
         counts["completed_responses"] += 1
         counts["error_responses"] += int(injected)
+        if partial is not None:
+            if injected:
+                finish_m2_reset(awaiting_trap=True)
+            check(not final, "successful final data response at reset has no corresponding retirement")
         return injected
 
     while len(events) < event_limit:
@@ -864,7 +926,8 @@ def reference(cfg, image, fault=None, fault_addr=None, reset_after=None, event_l
         prepared = False
         fetched = data_requested = write_requested = False
         timing = timings[len(events)] if timings is not None and len(events) < len(timings) else None
-        if reset_at is not None and counts["resets"] == 0 and len(events) == reset_at["events"]:
+        at_cut = reset_at is not None and counts["resets"] == 0 and len(events) == reset_at["events"]
+        if at_cut:
             timing = reset_at["timing"]  # Partial timing for an instruction interrupted by reset, producing no event
         boundary = (bank.previous_cycle if bank.previous_cycle is not None else epoch_start) + 1
 
@@ -876,21 +939,39 @@ def reference(cfg, image, fault=None, fault_addr=None, reset_after=None, event_l
                 prepared = True
 
         try:
-            if bank.values[0x300] & 8 and bank.values[0x304] & 0x888:
-                require_timing(timings is not None, "boundary prediction with IRQs enabled requires actual bench timing")
-                pending = peripheral.pending(boundary) & bank.values[0x304]
-                cause = next((cause for cause in REQUIRED_IRQ_CAUSES if pending & (1 << (cause & 31))), None)
-                if cause is not None:
-                    if timing is not None and timing is (reset_at or {}).get("timing"):
-                        # Reset at or before the expected TRAP edge replaces the interrupt event; do not count an IRQ boundary.
-                        check(at_reset_point() and timing["cycle"] <= boundary + 1,
-                              f"reset point inconsistent with IRQ boundary={boundary}")
+            if m2 and at_cut:
+                partial = tuple(reset_at[key] for key in RESET_DATA_KEYS)
+                check(all(actual >= seen for actual, seen in zip(partial, data_position())),
+                      "reset data totals omit architecturally accounted phases")
+                if partial == data_position():
+                    # The first post-event edge is definitely idle. Do not infer a later
+                    # reset-preempted IRQ from an edge that may already have accepted EX.
+                    if timing["cycle"] in (boundary, boundary + 1) and eligible_irq(bank, peripheral, boundary, boundary):
                         preempted.append(boundary)
+                    finish_m2_reset()
+                check(not eligible_irq(bank, peripheral, boundary, boundary),
+                      "unretired data cannot precede IRQ selection on the first idle edge")
+            else:
+                if bank.values[0x300] & 8 and bank.values[0x304] & 0x888:
+                    require_timing(timing is not None, "boundary prediction with IRQs enabled requires actual bench timing")
+                last_idle = boundary
+                if m2 and timing is not None:
+                    last_idle = timing["ex_accept_cycle"] or timing["cycle"] - 1
+                irq = eligible_irq(bank, peripheral, boundary, last_idle)
+                if irq is not None:
+                    selected, cause, pending = irq
+                    if at_cut:
+                        # M1 reset at or before the expected TRAP edge replaces the IRQ event.
+                        check(at_reset_point() and timing["cycle"] <= selected + 1,
+                              f"reset point inconsistent with IRQ boundary={selected}")
+                        preempted.append(selected)
                         raise Trap(cause, 0)
-                    check(timing is not None and timing["cycle"] == boundary + 1,
-                          f"missing/delayed IRQ: boundary={boundary}, expected cause={cause:#x}, event={boundary + 1}")
-                    irq_boundaries.append({"boundary": boundary, "cause": cause, "pc": pc, "pending": pending})
+                    check(timing["cycle"] == selected + 1 and (not m2 or timing["ex_accept_cycle"] == 0),
+                          f"missing/delayed IRQ: selected={selected}, cause={cause:#x}, event={selected + 1}")
+                    irq_boundaries.append({"boundary": selected, "cause": cause, "pc": pc, "pending": pending})
                     raise Trap(cause, 0)
+                check(not m2 or timing is None or timing["ex_accept_cycle"] != 0,
+                      "IRQ with no independently eligible interrupt during Commit idle")
             if not cfg.contains(pc, 2):
                 raise Trap(1, pc)
             fetched = True
@@ -985,7 +1066,8 @@ def reference(cfg, image, fault=None, fault_addr=None, reset_after=None, event_l
                     rd_value = 1
                 else:
                     data_requested = True
-                    if bus("store" if is_sc else "load", address, pc, source if is_sc else 0):
+                    if bus("store" if is_sc else "load", address, pc, source if is_sc else 0,
+                           final=is_lr or is_sc):
                         raise Trap(5 if is_lr else 7, address)
                     old = read(address)
                     if is_lr:
@@ -1031,7 +1113,10 @@ def reference(cfg, image, fault=None, fault_addr=None, reset_after=None, event_l
                         ram[offset:offset + width] = registers[rs2].to_bytes(4, "little")[:width]
                     counts["successful_stores"] += 1
                     reservation.written(address, width)
-                    event.update(event_mem_wmask=lane_mask, event_mem_wdata=write_data)
+                    trace_data = write_data
+                    if pipeline_version == 2:
+                        trace_data &= ((1 << (8 * width)) - 1) << (8 * lane)
+                    event.update(event_mem_wmask=lane_mask, event_mem_wdata=trace_data)
                     tohost_store = in_ram and address & ~3 == cfg.test_tohost and read(cfg.test_tohost) != 0
                 else:
                     if in_ram:
@@ -1051,9 +1136,11 @@ def reference(cfg, image, fault=None, fault_addr=None, reset_after=None, event_l
                 event.update(event_rd_write=1, event_rd_addr=rd, event_rd_data=registers[rd])
             counts["retirements"] += 1
         except ResetEpoch:
+            partial = None
             restart_epoch()
             continue
         except Trap as trap:
+            check(partial is None, "unretired data at reset does not match the next decoded instruction")
             reservation.clear()
             is_irq = bool(trap.cause & 0x80000000)
             counts["interrupts" if is_irq else "exceptions"] += 1
@@ -1061,8 +1148,9 @@ def reference(cfg, image, fault=None, fault_addr=None, reset_after=None, event_l
                                 0x300: 0x1800 | ((bank.values[0x300] & 8) << 4)})
             next_pc = bank.values[0x305]
             event.update(event_kind=2 if is_irq else 1, event_trap_cause=trap.cause, event_trap_tval=trap.tval)
+        check(partial is None, "reset data prefix did not match any incomplete phase of the next instruction")
         if at_reset_point():
-            # Reset after the final response but before COMMIT/TRAP preserves successful RAM writes;
+            # M1 reset after the final response but before COMMIT/TRAP preserves successful RAM writes;
             # the instruction neither retires nor traps, and reset clears all other architectural state.
             kind = ("retirements", "exceptions", "interrupts")[event["event_kind"]]
             counts[kind] -= 1
@@ -1072,8 +1160,12 @@ def reference(cfg, image, fault=None, fault_addr=None, reset_after=None, event_l
         prepare_edge()
         if timing is not None:
             fetch_edge = timing["fetch_accept_cycle"]
-            check((boundary < fetch_edge < timing["cycle"]) if fetched else fetch_edge == 0,
-                  f"event {len(events)} fetch acceptance timing differs from independent boundary/PMA prediction")
+            first = epoch_start if m2 else boundary
+            last = timing["ex_accept_cycle"] if m2 else timing["cycle"]
+            check((first < fetch_edge < last) if fetched else fetch_edge == 0,
+                  f"event {len(events)} associated fetch timing differs from independent fetch/PMA prediction")
+            if m2:
+                check_m2_event_timing(event, timing)
             check(bool(timing["mem_accept_cycle"]) == data_requested,
                   f"event {len(events)} data request timing differs from independent decode/PMA prediction")
             check(bool(timing["mem_write_accept_cycle"]) == write_requested,
@@ -1177,15 +1269,49 @@ def compare_events(actual, expected):
                   f"event {index} pc={wanted['event_pc_before']:#010x} {key}: {observed[key]} != {value}")
 
 
-def read_trace(path, cycles, initial_start=2):
+def data_bus_counts(report):
+    """Physical data totals from the independent core MON owner counters."""
+    totals = {}
+    for key in BUS_COUNTERS:
+        fetch = report.get("fetch_" + key)
+        check(type(fetch) is int and 0 <= fetch <= report[key], f"missing/invalid fetch_{key}")
+        totals[key] = report[key] - fetch
+    outstanding = totals["accepted_requests"] - totals["completed_responses"] - totals["cancelled_requests"]
+    check(0 <= outstanding <= report["outstanding_requests"], "fetch/data outstanding conservation failed")
+    totals["outstanding_requests"] = outstanding
+    for group in (totals, {key: report["fetch_" + key] for key in BUS_COUNTERS} |
+                  {"outstanding_requests": report["outstanding_requests"] - outstanding}):
+        check(group["error_responses"] <= group["completed_responses"] and
+              0 <= group["faulted_requests"] - group["error_responses"] <=
+              group["cancelled_requests"] + group["outstanding_requests"], "fault/error response accounting failed")
+    return totals
+
+
+def compare_counts(report, expected):
+    observed = report | data_bus_counts(report) if report.get("pipeline_version") == 2 else report
+    for key, value in expected.items():
+        check(observed[key] == value, f"summary {'data ' if key in BUS_COUNTERS and observed is not report else ''}"
+              f"{key}: {observed[key]} != {value}")
+
+
+def check_tohost_retirement(cfg, events, report):
+    check(bool(events), "terminating simulation has no architectural events")
+    last = events[-1]
+    check(last["event_kind"] == 0 and last["event_mem_kind"] == 2 and last["event_mem_wmask"] == 15 and
+          last["event_mem_addr"] == cfg.test_tohost and last["event_mem_wdata"] == report["tohost_value"],
+          "simulator stopped before tohost store retired")
+
+
+def read_trace(path, cycles, initial_start=2, pipeline_version=1):
+    timing_keys = M2_TIMING_KEYS if pipeline_version == 2 else TIMING_KEYS
     events, timings = [], []
     last_cycle = 0
     for line_number, line in enumerate(path.read_text().splitlines(), 1):
         item = json.loads(line)
-        check(set(item) == EVENT_KEYS | TIMING_KEYS, f"trace field set at line {line_number}; all phase-5 native timing fields are required")
+        check(set(item) == EVENT_KEYS | timing_keys, f"trace field set at line {line_number} for pipeline v{pipeline_version}")
         for key, value in item.items():
             check(type(value) is int and value >= 0, f"nonnumeric/negative trace field {key}")
-            bits = 64 if key in TIMING_KEYS or key == "event_order" else 32
+            bits = 64 if key in timing_keys or key == "event_order" else 32
             check(value < 1 << bits, f"trace field overflow {key}")
         for key in ("valid", "insn_valid", "rd_write", "mem_valid", "csr_valid", "csr_read", "csr_write"):
             check(item["event_" + key] <= 1, f"invalid trace flag {key}")
@@ -1195,23 +1321,65 @@ def read_trace(path, cycles, initial_start=2):
         check(item["event_mem_rmask"] < 16 and item["event_mem_wmask"] < 16, "invalid memory masks")
         check(item["event_valid"] == 1 and item["event_kind"] in (0, 1, 2), "invalid event")
         check(last_cycle < item["cycle"] <= cycles, "trace cycles are not strictly increasing/in summary span")
-        timings.append({key: item[key] for key in TIMING_KEYS})
+        timing = {key: item[key] for key in timing_keys}
+        if pipeline_version == 2:
+            check_m2_event_timing(item, timing)
+        timings.append(timing)
         last_cycle = item["cycle"]
-        for key in TIMING_KEYS - {"epoch"}:
+        for key in timing_keys - {"epoch"}:
             item.pop(key)
         previous = events[-1] if events else None
         expected_order = previous["event_order"] + 1 if previous and previous["epoch"] == item["epoch"] else 0
         check(item["event_order"] == expected_order, "event_order is not contiguous within reset epoch")
+        if expected_order:
+            check(item["event_pc_before"] == previous["event_pc_after"], "architectural PC discontinuity in trace")
         events.append(item)
-    validate_timings(timings, initial_start)
+    validate_timings(timings, initial_start, pipeline_version)
     return events, timings
 
 
+def reset_cut(report, timings):
+    point = report["reset_point"]
+    check(type(point) is dict and report["resets"] == 1 and point["state"] in ROBUST_RESET_STATES,
+          "missing or invalid reset point summary")
+    for key in ("cycle", "events", "accepted", "completed", "epoch_start_cycle", *BUS_TIMING_KEYS):
+        check(type(point.get(key)) is int and point[key] >= 0, f"missing/invalid reset point {key}")
+    start, cycle = report["reset_cycles"], point["cycle"]
+    check(start < cycle <= report["cycles"] and point["epoch_start_cycle"] == start,
+          "reset point is outside epoch 0")
+    before = [t for t in timings if t["epoch"] == 0]
+    after = [t for t in timings if t["epoch"] == 1]
+    check(point["events"] == len(before) and (not before or before[-1]["cycle"] < cycle) and
+          (not after or after[0]["epoch_start_cycle"] == cycle + start - 1),
+          "reset point does not delimit the trace epochs")
+    check(point["accepted"] <= report["accepted_requests"] and point["completed"] <= report["completed_responses"] and
+          point["accepted"] - point["completed"] in (0, 1), "reset point bus counts are inconsistent")
+    if report["reset_at_cycle"] is not None:
+        check(cycle == report["reset_at_cycle"], "reset-at-cycle fired on the wrong edge")
+    else:
+        check(point["accepted"] == report["reset_after_request"] and point["accepted"] == point["completed"] + 1,
+              "reset-after-request did not interrupt the specified accepted request")
+    timing = {key: point[key] for key in BUS_TIMING_KEYS}
+    timing.update(cycle=cycle, epoch=0, epoch_start_cycle=start)
+    if report.get("pipeline_version") == 2:
+        totals = data_bus_counts(report)
+        for key, total in zip(RESET_DATA_KEYS, ("accepted_requests", "completed_responses", "error_responses")):
+            check(type(point.get(key)) is int and 0 <= point[key] <= totals[total], f"missing/invalid reset point {key}")
+        accepted, completed, errors = (point[key] for key in RESET_DATA_KEYS)
+        check(errors <= completed <= point["completed"] and accepted <= point["accepted"] and
+              0 <= accepted - completed <= point["accepted"] - point["completed"] and
+              accepted - completed == totals["cancelled_requests"], "reset data counts are inconsistent")
+    return {**point, "timing": timing}
+
+
 class Runner:
-    def __init__(self, sim, build_dir, cfg, timeout, random_seeds=()):
-        self.sim = sim
+    def __init__(self, build, build_dir, cfg, timeout, random_seeds=(), firmware_elf=None):
+        self.sim = build.sim
+        self.build = build
         self.cfg = cfg
         self.timeout = timeout
+        self.firmware_elf = firmware_elf or FIRMWARE_ELF
+        self.pipeline_version = build.pipeline_version
         self.random_seeds = tuple(random_seeds)
         self.run_dir = Path(tempfile.mkdtemp(prefix="rv32ia-", dir=build_dir))
         self.results = []
@@ -1230,17 +1398,16 @@ class Runner:
         result = {"name": name, "status": "fail", "command": command, "directory": str(directory)}
         self.results.append(result)
         start = time.monotonic()
+        invocation = None
         try:
-            completed = subprocess.run(command, capture_output=True, text=True, timeout=self.timeout, check=False)
+            invocation = provenance.Invocation(command, self.build)
+            completed = subprocess.run(command, env=invocation.env, capture_output=True, text=True,
+                                       timeout=self.timeout, check=False)
             (directory / "stdout.txt").write_text(completed.stdout)
             (directory / "stderr.txt").write_text(completed.stderr)
             result["returncode"] = completed.returncode
-            check(completed.returncode >= 0, f"simulator terminated by signal {-completed.returncode}")
-            check(summary.is_file(), "missing simulator summary (assertion/crash or CLI failure)")
-            report = json.loads(summary.read_text())
+            report = invocation.validate(completed.returncode)
             result["summary"] = report
-            check(report.get("schema_version") == 1, "unsupported summary schema")
-            check(report.get("exit_status") == completed.returncode, "summary/exit status mismatch")
             check(report.get("clock_hz") == self.cfg.clock_hz, "generated CLOCK_HZ differs from config")
             check(report.get("test_tohost") == self.cfg.test_tohost, "generated TEST_TOHOST differs from config")
             check(report.get("uart_div") == self.cfg.uart_div, "generated UART_DIV differs from config")
@@ -1256,7 +1423,16 @@ class Runner:
                   "stall cycles double counted")
             check(report["stallcycles"] <= report["cycles"], "impossible stall cycle total")
             check(type(report.get("reset_cycles")) is int and report["reset_cycles"] >= 2, "missing reset_cycles summary")
-            events, timings = read_trace(trace, report["cycles"], report["reset_cycles"])
+            version = self.pipeline_version  # Checked against the summary before consuming any trace.
+            events, timings = read_trace(trace, report["cycles"], report["reset_cycles"], version)
+            check(all(e["event_order"] != 0 or e["event_pc_before"] == self.cfg.reset_pc for e in events),
+                  "first event of each epoch must start at RESET_PC")
+            if version == 2:
+                data_bus_counts(report)
+                if report["resets"]:
+                    reset_cut(report, timings)
+                else:
+                    check(report["reset_point"] is None, "reset point appeared without a runtime reset")
             check(report["retirements"] == sum(e["event_kind"] == 0 for e in events), "retirement accounting")
             check(report["exceptions"] == sum(e["event_kind"] == 1 for e in events), "exception accounting")
             check(report["interrupts"] == sum(e["event_kind"] == 2 for e in events), "interrupt accounting")
@@ -1286,35 +1462,90 @@ class Runner:
             result["error"] = str(error)
         finally:
             result["elapsed_seconds"] = round(time.monotonic() - start, 6)
+            if invocation is not None:
+                result["invocation"] = invocation.evidence()
         return result, None, None
+
+    def calibrate_data_reset(self, name, image, options, case_options, target):
+        # Speculative fetch counts cannot be reconstructed from retirement JSONL. A
+        # no-reset full trace locates the data acceptance edge; a second no-reset run
+        # stopped on that edge measures its actual absolute physical request number.
+        base = "calibration_" + name
+        self.case(base, image, **case_options)
+        check(self.results[-1]["status"] == "pass", "no-reset architectural calibration failed")
+        kind, address = target
+        phase = "event_mem_wmask" if kind == "store" else "event_mem_rmask"
+        event, timing = next(((e, t) for e, t in zip(self.traces[base], self.timings[base])
+                              if e["event_kind"] == 0 and e["event_mem_addr"] == address and e[phase]), (None, None))
+        check(timing is not None, f"no calibrated {kind} at {address:#x}")
+        edge = ((timing["mem_write_accept_cycle"] if kind == "store" else 0) or timing["mem_accept_cycle"])
+        check(edge > 0, "calibrated data operation had no external acceptance")
+        sliced = options.copy()
+        sliced[sliced.index("--max-cycles") + 1] = str(edge)
+        result, report, events = self.invoke(base + "_prefix", image.elf, sliced)
+        try:
+            check(report is not None and report["outcome"] == "timeout" and result["returncode"] == 3 and
+                  report["cycles"] == edge and data_bus_counts(report)["outstanding_requests"] == 1,
+                  "calibration did not stop with the targeted data request outstanding")
+            check(events == self.traces[base][:event["event_order"]] and
+                  self.timings[base + "_prefix"] == self.timings[base][:event["event_order"]],
+                  "calibration prefix did not reproduce the no-reset run")
+            result["status"] = "pass"
+            return report["accepted_requests"], self.traces[base][:event["event_order"]], edge + 1
+        except (AssertionError, KeyError, ValueError) as error:
+            result["error"] = str(error)
+            raise
 
     def case(self, name, image, seed=1, req=0, rsp=0, fault=None, fault_addr=None, reset_after=None,
              expected_outcome="pass", trap=None, same_as=None, irq_start=None, irq_end=None,
              uart_expected=(), irq_causes=None, platform_tag=None, require_busy=False,
              require_backpressure=False, wait_address=None, synchronous_first=False, atomic_window=None,
-             cancelled_store=None):
+             cancelled_store=None, reset_target=None):
         options = ["--seed", str(seed), "--max-cycles", "100000", "--req-stall", str(req), "--rsp-stall", str(rsp)]
         if fault is not None:
             options += ["--fault", fault]
         if fault_addr is not None:
             options += ["--fault-addr", hex(fault_addr)]
-        if reset_after is not None:
-            options += ["--reset-after-request", str(reset_after)]
         if irq_start is not None:
             options += ["--irq-start", str(irq_start)]
         if irq_end is not None:
             options += ["--irq-end", str(irq_end)]
+        if cancelled_store is not None:
+            reset_target = ("store", cancelled_store)
+        calibration = None
+        if reset_after is not None:
+            if self.pipeline_version == 2 and reset_target is not None:
+                try:
+                    calibration = self.calibrate_data_reset(name, image, options, {
+                        "seed": seed, "req": req, "rsp": rsp, "fault": fault, "fault_addr": fault_addr,
+                        "irq_start": irq_start, "irq_end": irq_end, "uart_expected": uart_expected,
+                    }, reset_target)
+                    reset_after = calibration[0]
+                except (AssertionError, KeyError, ValueError) as error:
+                    self.results.append({"name": name, "status": "fail", "error": str(error)})
+                    return
+            options += ["--reset-after-request", str(reset_after)]
         result, report, events = self.invoke(name, image.elf, options)
         result["platform_tag"] = platform_tag
         if report is None:
             return
         try:
-            expected = reference(self.cfg, image, fault, fault_addr, reset_after, timings=self.timings[name],
-                                 irq_start=irq_start, irq_end=irq_end)
+            m2 = self.pipeline_version == 2
+            point = reset_cut(report, self.timings[name]) if m2 and reset_after is not None else None
+            expected = reference(self.cfg, image, fault, fault_addr, None if m2 else reset_after,
+                                 timings=self.timings[name], irq_start=irq_start, irq_end=irq_end,
+                                 reset_at=point, pipeline_version=self.pipeline_version)
             check(expected.outcome == expected_outcome, "fixture oracle outcome differs from named expectation")
-            if cancelled_store is not None:
+            if reset_target is not None:
                 cancelled = [(r["kind"], r["addr"]) for r in expected.requests if r["cancelled"]]
-                check(cancelled == [("store", cancelled_store)], "reset did not cancel the intended store")
+                check(cancelled == [reset_target], "reset did not cancel the intended data request")
+            if calibration is not None:
+                _, prefix, edge = calibration
+                check(point["cycle"] == edge and events[:point["events"]] == prefix,
+                      "reset did not reproduce the calibrated pre-reset path and request edge")
+            elif point is not None:
+                check(reset_after == 1 and point["data_accepted"] == 0 and report["fetch_cancelled_requests"] == 1,
+                      "reset did not cancel the first fetch")
             check(report["outcome"] == expected_outcome, f"unexpected simulator outcome {report['outcome']}")
             check(result["returncode"] == (0 if expected_outcome == "pass" else 1), "unexpected exit status")
             check(report["seed"] == seed and report["req_stall"] == req and report["rsp_stall"] == rsp,
@@ -1349,11 +1580,14 @@ class Runner:
             if wait_address is not None:
                 waits = [(index, t) for index, (e, t) in enumerate(zip(events, self.timings[name]))
                          if e["event_mem_valid"] and e["event_mem_addr"] == wait_address and
-                         t["fetch_accept_cycle"] < irq_start < t["mem_complete_cycle"]]
+                         t.get("ex_accept_cycle", t["fetch_accept_cycle"]) < irq_start < t["mem_complete_cycle"]]
                 check(bool(waits), "external IRQ did not actually fall within the specified memory instruction wait window")
                 index, timing = waits[0]
                 if wait_address != self.cfg.uart_tx_addr:
                     check(timing["mem_accept_cycle"] < irq_start, "RAM IRQ must occur during an accepted, pending request")
+                elif m2:
+                    check(timing["mem_present_cycle"] <= irq_start < timing["mem_accept_cycle"],
+                          "UART IRQ must occur while a presented external TX request is backpressured")
                 check(events[index + 1]["event_kind"] == 2 if not synchronous_first else
                       events[index]["event_kind"] == 1, "pending memory access/synchronous exception priority mismatch")
             if atomic_window is not None:
@@ -1361,12 +1595,8 @@ class Runner:
             if synchronous_first:
                 kinds = [e["event_kind"] for e in events if e["event_kind"]]
                 check(kinds[:2] == [1, 2], "synchronous access fault must precede the IRQ arriving during the wait")
-            for key, value in expected.counts.items():
-                check(report[key] == value, f"summary {key}: {report[key]} != {value}")
-            last = events[-1]
-            check(last["event_kind"] == 0 and last["event_mem_kind"] == 2 and last["event_mem_wmask"] == 15 and
-                  last["event_mem_addr"] == self.cfg.test_tohost and last["event_mem_wdata"] == report["tohost_value"],
-                  "simulator stopped before tohost store retired")
+            compare_counts(report, expected.counts)
+            check_tohost_retirement(self.cfg, events, report)
             if trap is not None:
                 fault_pc, cause, tval = trap
                 exceptions = [event for event in events if event["event_kind"] == 1]
@@ -1388,7 +1618,7 @@ class Runner:
 
     def robust_case(self, name, image, seed, req, rsp, reset_at_cycle=None, rand_init=None,
                     uart_expected=(), same_as=None, irq_start=None, irq_end=None, reset_cycles=2,
-                    bus_noise=False, tag=None):
+                    bus_noise=False, tag=None, fault=None, fault_addr=None, reset_effect=None):
         options = ["--seed", str(seed), "--max-cycles", "100000", "--req-stall", str(req), "--rsp-stall", str(rsp),
                    "--reset-cycles", str(reset_cycles), "--bus-noise", str(int(bus_noise))]
         if reset_at_cycle is not None:
@@ -1397,6 +1627,10 @@ class Runner:
             options += ["--rand-init", str(rand_init)]
         if irq_start is not None:
             options += ["--irq-start", str(irq_start), "--irq-end", str(irq_end)]
+        if fault is not None:
+            options += ["--fault", fault]
+        if fault_addr is not None:
+            options += ["--fault-addr", hex(fault_addr)]
         result, report, events = self.invoke(name, image.elf, options)
         result["robust_tag"] = tag
         if report is None:
@@ -1406,28 +1640,25 @@ class Runner:
                   report["reset_at_cycle"] == reset_at_cycle and report["rand_init"] == rand_init and
                   report["reset_cycles"] == reset_cycles and report["bus_noise"] == bus_noise and
                   report["irq_start"] == irq_start and report["irq_end"] == irq_end and
-                  report["reset_after_request"] is None and report["fault"] is None,
+                  report["reset_after_request"] is None and report["fault"] == fault and report["fault_addr"] == fault_addr,
                   "simulator changed requested robust options")
-            point = report["reset_point"]
             reset_at = None
             if reset_at_cycle is None:
-                check(point is None and report["resets"] == 0, "reset point appeared without a reset request")
+                check(report["reset_point"] is None and report["resets"] == 0, "reset point appeared without a reset request")
             else:
-                check(type(point) is dict and point["cycle"] == reset_at_cycle and report["resets"] == 1 and
-                      point["state"] in ROBUST_RESET_STATES, "missing or invalid reset point summary")
-                timing = {key: point[key] for key in BUS_TIMING_KEYS}
-                timing.update(cycle=point["cycle"], epoch=0, epoch_start_cycle=point["epoch_start_cycle"])
-                reset_at = {"events": point["events"], "accepted": point["accepted"],
-                            "completed": point["completed"], "timing": timing}
-                result["reset_state"] = point["state"]
-            expected = reference(self.cfg, image, reset_at=reset_at, timings=self.timings[name],
-                                 irq_start=irq_start, irq_end=irq_end, initial_epoch_start=reset_cycles)
+                reset_at = reset_cut(report, self.timings[name])
+                result["reset_state"] = reset_at["state"]
+                if reset_effect is not None:
+                    check(reset_at["state"] == reset_effect, "reset missed the intended bus/pipeline state")
+            expected = reference(self.cfg, image, fault, fault_addr, reset_at=reset_at, timings=self.timings[name],
+                                 irq_start=irq_start, irq_end=irq_end, initial_epoch_start=reset_cycles,
+                                 pipeline_version=self.pipeline_version)
             check(expected.outcome in ("pass", "fail"), "robust fixture oracle did not terminate")
             check(report["outcome"] == expected.outcome, f"unexpected simulator outcome {report['outcome']}")
             check(result["returncode"] == (0 if expected.outcome == "pass" else 1), "unexpected exit status")
             compare_events(events, expected.events)
-            for key, value in expected.counts.items():
-                check(report[key] == value, f"summary {key}: {report[key]} != {value}")
+            compare_counts(report, expected.counts)
+            check_tohost_retirement(self.cfg, events, report)
             # UART: accumulate successful writes across epochs; reset can abort only the last frame of epoch 0.
             # The decoder resets at sampling edge N and completes a frame at end, so N <= end means an abort.
             checks = expected.platform_checks
@@ -1466,7 +1697,8 @@ class Runner:
             return
         try:
             check(report["outcome"] == "pass", f"firmware outcome {report['outcome']}")
-            check(result["returncode"] == 0, "firmware exit status")
+            check(result["returncode"] == 0 and report["tohost_value"] == 1, "firmware exit status")
+            check_tohost_retirement(self.cfg, events, report)
             text = bytes(report["uart_decoded_bytes"]).decode(errors="replace")
             check(text.rstrip("\n") == uart_expected.rstrip("\n"),
                   "firmware UART transcript differs from expectation")
@@ -1663,8 +1895,11 @@ class Runner:
             check(report["cycles"] == 100 and report["tohost_value"] == 0 and report["exceptions"] == 0,
                   "watchdog changed architectural outcome")
             check(bool(events), "watchdog did not save completed trace events")
-            expected = reference(self.cfg, image, event_limit=len(events), prefix=True, timings=self.timings["watchdog"])
+            expected = reference(self.cfg, image, event_limit=len(events), prefix=True, timings=self.timings["watchdog"],
+                                 pipeline_version=self.pipeline_version)
             compare_events(events, expected.events)
+            if self.pipeline_version == 2:
+                compare_counts(report, expected.counts)  # The watchdog loop has no data requests, even after its last event.
             result["counter_checks"] = expected.counter_checks
             result["status"] = "pass"
         except (AssertionError, KeyError) as error:
@@ -2423,18 +2658,39 @@ def counter_reset_fixture(cfg):
     return fixture(cfg, code, extra_blocks=(handler,)), reset_request
 
 
-def csr_counters(runner, cfg):
-    # Zero-stall CSR commits are nine clocks apart; the second write must suppress the pre-edge carry.
+def mcycle_carry_fixture(cfg, low, read_at_write):
     code = Code(cfg.text)
     code.emit(csr_instruction("CSRRWI", 0, 0xB80, 7))
-    code.li(1, 0xFFFFFFF7)
-    code.emit(csr_instruction("CSRRW", 0, 0xB00, 1))
-    code.emit(csr_instruction("CSRRWI", 2, 0xB00, 0))
+    code.li(1, low)
+    first = code.emit(csr_instruction("CSRRW", 0, 0xB00, 1))
+    second = code.emit(csr_instruction("CSRRWI", 2, 0xB00, 0))
     code.emit(csr_instruction("CSRRS", 3, 0xB80))
-    code.expect(cfg, 2, MASK)
+    if read_at_write is not None:
+        code.expect(cfg, 2, read_at_write)
     code.expect(cfg, 3, 7)
     code.finish(cfg)
-    runner.case("csr_mcycle_low_write_at_carry", fixture(cfg, code))
+    return fixture(cfg, code), first, second
+
+
+def csr_counters(runner, cfg):
+    # Place the second write exactly on the edge that would otherwise carry.
+    name = "csr_mcycle_low_write_at_carry"
+    delta = 9  # Legacy zero-stall interval; kept for the static M1 fixture audit.
+    if getattr(runner, "pipeline_version", None) == 2:
+        image, first, second = mcycle_carry_fixture(cfg, 0, None)
+        calibration = "calibration_" + name
+        runner.case(calibration, image)
+        if runner.results[-1]["status"] == "pass":
+            edges = {e["event_pc_before"]: t["cycle"]
+                     for e, t in zip(runner.traces[calibration], runner.timings[calibration])}
+            delta = edges[second] - edges[first]
+        else:
+            runner.results.append({"name": name, "status": "fail", "error": "mcycle write-edge calibration failed"})
+            delta = None
+    if delta is not None:
+        check(1 < delta <= MASK, "invalid mcycle write-edge interval")
+        image, _, _ = mcycle_carry_fixture(cfg, MASK - delta + 1, MASK)
+        runner.case(name, image)
     for label, image in (("frozen", counter_frozen_fixture(cfg)), ("retirement", counter_retirement_fixture(cfg))):
         baseline = f"csr_counter_{label}_zero"
         runner.case(baseline, image)
@@ -2735,8 +2991,9 @@ def platform_waits(runner, cfg):
         return
     writes = [t for e, t in zip(runner.traces[calibration], runner.timings[calibration])
               if e["event_mem_addr"] == cfg.uart_tx_addr and e["event_mem_wmask"]]
-    start = writes[1]["fetch_accept_cycle"] + 1
-    check(start < writes[1]["mem_accept_cycle"], "UART calibration did not cover busy backpressure")
+    start = (writes[1]["mem_present_cycle"] if "mem_present_cycle" in writes[1]
+             else writes[1]["fetch_accept_cycle"] + 1)
+    check(0 < start < writes[1]["mem_accept_cycle"], "UART calibration did not cover busy backpressure")
     runner.case("platform_uart_irq_wait", image, uart_expected=payload, irq_start=start, irq_end=90000,
                 irq_causes=(0x8000000B,), platform_tag="uart_irq_wait", wait_address=cfg.uart_tx_addr,
                 require_backpressure=True)
@@ -3413,7 +3670,9 @@ def atomic_suite(runner, cfg):
         runner.case("atomic_live_counters_" + suffix, atomic_counter_fixture(cfg, True), seed=97, req=req, rsp=rsp)
     for amo in (False, True):
         image, nth = atomic_reset_fixture(cfg, amo)
-        atomic_pair(runner, "reset_amo_write" if amo else "reset_reservation", image, reset_after=nth)
+        target = ("store", cfg.data) if amo else ("load", cfg.data + 4)
+        atomic_pair(runner, "reset_amo_write" if amo else "reset_reservation", image, reset_after=nth,
+                    reset_target=target)
     atomic_interrupts(runner, cfg)
 
 
@@ -3460,6 +3719,10 @@ def robust_reset_cycles(cfg, events, timings, uart=False, first=3):
             if t[key]:
                 picks.add(t[key] + delta)
         picks.update((t["cycle"] - 1, t["cycle"] + 1))
+        if "ex_accept_cycle" in t:
+            for key in ("ex_accept_cycle", "mem_present_cycle", "mem_complete_cycle", "mem_write_complete_cycle"):
+                if t[key]:
+                    picks.update((t[key], t[key] + 1))
     if uart:
         # Reset mid-UART-frame: several bit periods after each successful TXDATA write completion edge.
         for e, t in zip(events, timings):
@@ -3514,6 +3777,22 @@ def robust_suite(runner, cfg):
                                rand_init=rand_seed, uart_expected=payload, same_as=base, tag=tag, **extra)
         runner.robust_case(f"robust_{label}_noise", image, seed, req, rsp, bus_noise=True,
                            uart_expected=payload, same_as=base, tag="noise", **extra)
+    if runner.pipeline_version == 2:
+        # A successful final data response retires immediately, so the legacy
+        # response-to-event state must now be covered by an actual data error.
+        for phase in ("amo_read", "amo_write"):
+            image, pc = atomic_fault_fixture(cfg, phase)
+            fault = "load" if phase == "amo_read" else "store"
+            base = f"robust_{phase}_fault_baseline"
+            options = {"seed": 61, "req": 7, "rsp": 19, "fault": fault, "fault_addr": cfg.data}
+            runner.case(base, image, expected_outcome="fail", trap=(pc, 7, cfg.data), **options)
+            name = f"robust_{phase}_reset_before_trap"
+            if runner.results[-1]["status"] != "pass":
+                runner.results.append({"name": name, "status": "fail", "error": "data error reset calibration failed"})
+                continue
+            trap_edge = next(t["cycle"] for e, t in zip(runner.traces[base], runner.timings[base])
+                             if e["event_kind"] == 1 and e["event_pc_before"] == pc)
+            runner.robust_case(name, image, reset_at_cycle=trap_edge, reset_effect="response_to_event", **options)
     runner.robust_case("robust_boot_baseline", boot, 42, 31, 31)
     for rand_seed in ROBUST_RAND_INIT_SEEDS:
         runner.robust_case(f"robust_boot_rand_init_{rand_seed}", boot, 42, 31, 31,
@@ -3778,6 +4057,40 @@ def compressed_suite(runner, cfg):
                         trap=(end - 2, cause, end if cause == 1 else 0))
 
 
+def pipeline_irq_suite(runner, cfg):
+    # A taken jump leaves Commit idle while fetching its target. Assert MEIP
+    # for one edge, on the cycle that otherwise accepts the target Store.
+    code = Code(cfg.text)
+    csr_set(code, 0x304, 0x800)
+    csr_set(code, 0x300, 8)
+    code.li(1, cfg.data)
+    code.li(2, 37)
+    jump = code.emit(jal(0, 16))
+    for _ in range(3):
+        code.emit(sw(2, 1, 4))  # Wrong-path writes must never reach the bus.
+    target = code.emit(sw(2, 1))
+    code.emit(lw(3, 1))
+    code.expect(cfg, 3, 37)
+    code.emit(lw(3, 1, 4))
+    code.expect(cfg, 3, 0)
+    code.finish(cfg)
+    handler = Code(cfg.mtvec_reset)
+    handler.emit(lw(3, 1))
+    handler.expect(cfg, 3, 0)  # IRQ won EX/CM acceptance; the Store has not executed.
+    handler.emit(0x30200073)
+    image = fixture(cfg, code, handler=handler)
+    name = "pipeline_irq_at_ex_accept"
+    calibration = "calibration_" + name
+    runner.case(calibration, image, irq_causes=())
+    if runner.results[-1]["status"] != "pass":
+        runner.results.append({"name": name, "status": "fail", "error": "idle IRQ calibration failed"})
+        return
+    edges = {e["event_pc_before"]: t for e, t in zip(runner.traces[calibration], runner.timings[calibration])}
+    start = edges[target]["ex_accept_cycle"]
+    check(edges[jump]["cycle"] + 1 < start, "calibration did not leave an idle interval before EX acceptance")
+    runner.case(name, image, irq_start=start, irq_end=start + 1, irq_causes=(0x8000000B,))
+
+
 def run_suite(runner, cfg):
     compressed_suite(runner, cfg)
     boot = boot_fixture(cfg)
@@ -3918,7 +4231,8 @@ def run_suite(runner, cfg):
     nth = next(index + 1 for index, request in enumerate(ordinary.requests)
                if request["kind"] == "store" and request["addr"] == cfg.data + 4)
     for req, rsp in ((0, 0), (11, 23)):
-        runner.case(f"reset_pending_store_req_{req}_rsp_{rsp}", image, seed=48, req=req, rsp=rsp, reset_after=nth)
+        runner.case(f"reset_pending_store_req_{req}_rsp_{rsp}", image, seed=48, req=req, rsp=rsp, reset_after=nth,
+                    cancelled_store=cfg.data + 4)
     code = Code(cfg.text)
     code.emit(jal(0, 0))
     runner.watchdog(fixture(cfg, code))
@@ -3939,6 +4253,8 @@ def run_suite(runner, cfg):
     platform_suite(runner, cfg)
     atomic_suite(runner, cfg)
     if not getattr(runner, "fixture_only", False):
+        if runner.pipeline_version == 2:
+            pipeline_irq_suite(runner, cfg)
         robust_suite(runner, cfg)
         firmware_suite(runner, cfg)
 
@@ -3950,21 +4266,22 @@ FIRMWARE_TRANSCRIPT = ("KV32 M1 firmware\nbss/stack ok\necall ok\natomic ok: 0x0
 
 def firmware_suite(runner, cfg):
     """Cross-compiled boot firmware (spec 10.4 Boot/software); needs `make firmware`."""
-    if not FIRMWARE_ELF.is_file():
+    path = runner.firmware_elf
+    if not path.is_file():
         runner.results.append({"name": "firmware_boot", "status": "fail",
-                               "error": f"{FIRMWARE_ELF} missing; run `make firmware` first"})
+                               "error": f"{path} missing; run `make firmware` or supply --firmware-elf"})
         return
     # MEIP window opens after the firmware's local checks; exact cycles are not
     # load-bearing because the firmware waits for the interrupt with MEIE set.
-    runner.firmware_case("firmware_boot", FIRMWARE_ELF, 100000, 4000000, FIRMWARE_TRANSCRIPT)
-    runner.firmware_case("firmware_boot_stalled", FIRMWARE_ELF, 100000, 4000000, FIRMWARE_TRANSCRIPT,
+    runner.firmware_case("firmware_boot", path, 100000, 4000000, FIRMWARE_TRANSCRIPT)
+    runner.firmware_case("firmware_boot_stalled", path, 100000, 4000000, FIRMWARE_TRANSCRIPT,
                          seed=7, req=13, rsp=29)
 
 
 def baseline_inventory(results):
     names = sorted(item["name"] for item in results
                    if not item["name"].startswith(("platform_", "cli_irq_", "required_", "atomic_", "robust_",
-                                                   "firmware_", "compressed_", "elf_entry_width_")))
+                                                   "firmware_", "compressed_", "elf_entry_width_", "calibration_", "pipeline_")))
     replacements = {"jal_halfword_target_link": "jal_misaligned_no_link",
                     "elf_compressed_with_tso_flag": "elf_compressed_flag"}
     legacy_names = sorted(replacements.get(name, name.replace("_halfword_target", "_pc_plus_2")) for name in names)
@@ -4154,9 +4471,77 @@ def atomic_model_selftest(cfg):
           "misa must advertise exactly RV32 I+A+C, without M")
 
 
+def m2_model_selftest(cfg):
+    model = PlatformModel(cfg, irq_start=13, irq_end=14)
+    bank = CSRBank(cfg, {})
+    bank.values.update({0x300: 0x1808, 0x304: 0x888})
+    check(eligible_irq(bank, model, 10, 12) is None and
+          eligible_irq(bank, model, 10, 13) == (13, 0x8000000B, 0x800) and
+          eligible_irq(bank, model, 14, 15) is None, "M2 idle IRQ scan lost an inclusive edge or latched a transient level")
+
+    image, nth = atomic_reset_fixture(cfg, True)
+    ordinary = reference(cfg, image)
+    pc = ordinary.requests[nth - 1]["pc"]
+    events = next(i for i, e in enumerate(ordinary.events) if e["event_pc_before"] == pc)
+    earlier = sum(r["kind"] != "fetch" for r in ordinary.requests[:nth - 2])
+    for label, accepted, completed, errors, state, fault in (
+        ("gap", 1, 1, 0, "amo_between_phases", None),
+        ("cancelled write", 2, 1, 0, "ram_outstanding", None),
+        ("failed write", 2, 2, 1, "response_to_event", "store"),
+    ):
+        point = {"events": events, "accepted": earlier + accepted, "completed": earlier + completed,
+                 "data_accepted": earlier + accepted, "data_completed": earlier + completed, "data_errors": errors,
+                 "timing": {"cycle": 100}, "state": state}
+        result = reference(cfg, image, fault=fault, fault_addr=cfg.data, reset_at=point, pipeline_version=2)
+        check(result.outcome == ("fail" if fault else "pass") and result.counts["resets"] == 1 and
+              result.counts["cancelled_requests"] == accepted - completed and
+              result.counts["error_responses"] == errors + int(fault == "store"),
+              f"M2 unretired AMO {label} did not preserve exact data counts and reset state")
+    bad_point = {**point, "data_errors": 0, "state": "decode_execute"}
+    try:
+        reference(cfg, image, reset_at=bad_point, pipeline_version=2)
+    except AssertionError as error:
+        check("no corresponding retirement" in str(error), "M2 rejected the wrong reset-prefix invariant")
+    else:
+        raise AssertionError("M2 accepted a successful final data response without retirement")
+
+
+def semantic_trace_selftest(cfg):
+    image, pc = single_fixture(cfg, load("LBU", 6, 5, 2), setup=lambda c: c.li(5, cfg.data),
+                               initial={cfg.data: 0x5a8034d2})
+    expected = reference(cfg, image, pipeline_version=2).events
+    compare_events(expected, expected)
+    i = next(i for i, event in enumerate(expected) if event["event_pc_before"] == pc)
+    check(expected[i]["event_mem_addr"] == cfg.data + 2 and expected[i]["event_mem_rdata"] == 0x800000
+          and expected[i]["event_rd_data"] == 0x80, "independent LBU literal result")
+
+    def reject(events, index, fields, reason):
+        observed = events[:]
+        observed[index] = dict(observed[index], **fields)
+        try:
+            compare_events(observed, events)
+        except AssertionError as exc:
+            check(reason in str(exc), f"wrong oracle rejection: {exc}")
+        else:
+            raise AssertionError(f"oracle accepted mutated {reason}")
+
+    reject(expected, i, {"event_mem_addr": cfg.data + 6}, "event_mem_addr")
+    reject(expected, i, {"event_mem_rdata": 0x810000}, "event_mem_rdata")
+    reject(expected, i, {"event_mem_rdata": 0x810000, "event_rd_data": 0x81}, "event_rd_data")
+    code = MixedCode(cfg.text)
+    pc = code.emit16(0x4002)
+    code.finish(cfg)
+    expected = reference(cfg, fixture(cfg, code), pipeline_version=2).events
+    i = next(i for i, event in enumerate(expected) if event["event_pc_before"] == pc)
+    check(expected[i]["event_trap_cause"] == 2, "reserved C.LWSP x0 must trap")
+    reject(expected, i, {"event_kind": 0, "event_pc_after": pc + 2, "event_trap_cause": 0}, "event_kind")
+
+
 def fixture_selftest(cfg):
+    semantic_trace_selftest(cfg)
     model_selftest(cfg)
     atomic_model_selftest(cfg)
+    m2_model_selftest(cfg)
     reset_points = reset_model_selftest(cfg)
     for seed in ROBUST_DEFAULT_RANDOM_SEEDS:
         for batch in range(2):
@@ -4190,16 +4575,20 @@ def fixture_selftest(cfg):
             "atomic_fixture_checks": sum(item["name"].startswith("atomic_") for item in audit.results),
             "atomic_required": list(REQUIRED_ATOMIC), "atomic_required_cases": sorted(REQUIRED_ATOMIC_CASES),
             "fault_entry_reservation_cases": sorted(REQUIRED_FAULT_RESERVATION_CASES),
-            "timing_metadata_required": sorted(TIMING_KEYS), "baseline_atomic_illegal_replacements": BASELINE_ATOMIC_ILLEGAL,
+            "timing_metadata_required": sorted(TIMING_KEYS), "m2_timing_metadata_required": sorted(M2_TIMING_KEYS),
+            "baseline_atomic_illegal_replacements": BASELINE_ATOMIC_ILLEGAL,
             "timing_deferred_count": len(audit.deferred), "timing_deferred": audit.deferred,
             "limitations": "In-memory encoding/layout/oracle and model unit checks only, not ISA compliance or RTL validation. "
                            "Live counters/platform cases, five platform calibrations and six atomic IRQ windows require real RTL timing."}
 
 
 def main():
-    parser = argparse.ArgumentParser(description="KV32 phase 5 RV32IA regression: preserves the 967-name baseline and prior coverage gates; independent atomic/CSR/platform oracle, no build or ISA-compliance claim")
+    parser = argparse.ArgumentParser(description="KV32 RV32IAC regression with an independent architectural oracle and M1/M2 timing checks; preserves the 967-name baseline")
     parser.add_argument("--sim", type=Path)
     parser.add_argument("--build-dir", type=Path)
+    parser.add_argument("--firmware-elf", type=Path, help="override the bench firmware ELF path")
+    parser.add_argument("--pipeline-version", type=int, choices=(1, 2),
+                        help="required for RTL: 2 for M2, or explicit 1 for the legacy M1 archive")
     parser.add_argument("--self-test", action="store_true", help="in-memory fixture and oracle self-tests only; no RTL execution or file writes")
     parser.add_argument("--compressed-vectors", type=Path, help="write exhaustive decompressor vectors under build/")
     parser.add_argument("--timeout", type=float, default=30.0, help="external process timeout in seconds per case")
@@ -4231,6 +4620,12 @@ def main():
         parser.error("--build-dir must be under the repository's build/ directory")
     if not (0 < args.timeout < float("inf")):
         parser.error("--timeout must be finite and positive")
+    if args.pipeline_version is None:
+        parser.error("RTL regression requires explicit --pipeline-version 2 (M2) or 1 (legacy M1)")
+    try:
+        build = provenance.load_build(sim, args.pipeline_version, build_dir=build_dir)
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+        parser.error(str(error))
     # Use configure.py's build-directory configuration so oracle constants match those compiled into the tested simulator.
     generated_config = build_dir / "generated" / "platform.json"
     if not generated_config.is_file():
@@ -4241,7 +4636,9 @@ def main():
         parser.error(f"{generated_config}: {error}")
     build_dir.mkdir(parents=True, exist_ok=True)
     extra_seeds = tuple(dict.fromkeys(seed for seed in args.random_seed if seed not in ROBUST_DEFAULT_RANDOM_SEEDS))
-    runner = Runner(sim, build_dir, cfg, args.timeout, extra_seeds)
+    firmware_elf = args.firmware_elf.expanduser().resolve() if args.firmware_elf is not None else None
+    runner = Runner(build, build_dir, cfg, args.timeout, extra_seeds, firmware_elf)
+    firmware_input = {"path": str(runner.firmware_elf), "sha256": provenance.sha256(runner.firmware_elf)} if runner.firmware_elf.is_file() else None
     fatal = None
     try:
         run_suite(runner, cfg)
@@ -4273,8 +4670,9 @@ def main():
     runner.results.append(baseline_inventory(runner.results))
     failed = sum(item["status"] != "pass" for item in runner.results)
     status = int(failed != 0 or fatal is not None)
+    m2 = runner.pipeline_version == 2
     results = {
-        "schema_version": 1, "suite": "kv32-rv32ia", "fixture_version": 5,
+        "schema_version": 1, "suite": "kv32-rv32ia", "fixture_version": 5, "pipeline_version": runner.pipeline_version,
         "generator": "Standard-library RV32IA/Zicsr encoder and independent instruction/reservation/counter/IRQ/MMIO oracle",
         "misa": 0x40000105, "baseline_atomic_illegal_replacements": BASELINE_ATOMIC_ILLEGAL,
         "atomic_coverage": atomic_coverage, "robust_coverage": robust_coverage,
@@ -4284,22 +4682,25 @@ def main():
             "errors": "LR/AMO read error has first pair only; AMO write error has both pairs; all architectural masks/data and rd effects are zero on faults",
             "trace": "Existing event fields only; mem_kind 3=LR, 4=SC, 5=AMO; LR rs2 fields unused/zero",
             "reservation": "None or aligned word; independently derived from successful LR, consuming SC, overlapping writes, traps, MRET and reset",
-            "bus": "Native request/response/error/cancellation/store counts remain exact; no reservation or internal RTL state injected",
-            "irq": "Boundary-only prediction; actual baseline MON cycles calibrate LR/SC boundary and AMO read/gap/write windows",
+            "bus": ("Exact physical data totals after subtracting independently monitored fetch counts; reset prefixes replay only legal data phases"
+                    if m2 else "Exact native request/response/error/cancellation/store totals"),
+            "irq": "Independent idle-edge prediction; baseline MON cycles calibrate LR/SC boundary and AMO read/gap/write windows",
             "read_fault_probe": "Persistent load-address faults are checked with upper-byte loads plus execution/fetch of a known RAM instruction and return word",
         },
-        "config": cfg.__dict__, "sim": str(sim), "sim_sha256": hashlib.sha256(sim.read_bytes()).hexdigest(),
+        "provenance_schema": 1, "build": build.evidence(), "firmware_input": firmware_input,
+        "config": cfg.__dict__, "sim": str(sim), "sim_sha256": build.sha256,
         "python": sys.version, "host": platform.platform(), "run_directory": str(runner.run_dir),
         "coverage": coverage, "csr_coverage": csr_coverage, "platform_coverage": platform_coverage,
         "platform_timing_checks": {
             "mtime": "reset post-edge=0; last-write post-edge anchor plus edge difference minus 1 gives pre-edge state; software writes override whole-counter increment only at the MON completion edge",
             "reads": "Predict MMIO data only from independent pre-edge state at request acceptance; sample mip at CSR COMMIT pre-edge; never input DUT read values/cause",
-            "interrupts": "Independently determine MEI>MSI>MTI at previous event+1/final reset edge+1; required IRQ event must occur at boundary+1 with no fetch/data timing",
-            "uart": "Start at successful TX completion C; data0 at C+DIV, stop at C+9DIV, clear busy at C+10DIV; acceptance/STATUS require E>busy_end",
+            "interrupts": ("MEI>MSI>MTI on every idle edge through EX/CM acceptance or the IRQ selection edge; Trap on the next edge"
+                           if m2 else "MEI>MSI>MTI at the first post-event/reset edge; Trap on the next edge"),
+            "uart": "Start at successful TX completion C; clear busy at C+10DIV; M2 backpressure requires MON presentation during busy",
             "waveform": "Require independent bench pin decoding decoded==tx==fixed expectation, with zero frame errors/aborts/pending frames; this runner does not read VCD",
         },
         "counter_timing_checks": {
-            "metadata_required": sorted(TIMING_KEYS), "initial_epoch_start_cycle": 2,
+            "metadata_required": sorted(M2_TIMING_KEYS if m2 else TIMING_KEYS), "initial_epoch_start_cycle": 2,
             "model": "64-bit counters reset to 0; previous event post-edge value plus cycle difference minus 1 gives COMMIT/TRAP pre-edge value; no RTL CSR return values are inputs",
             "edge_rules": "Old CY/IR determine this edge's automatic increment; explicit writes to either half override the whole counter's increment at this edge and preserve the other half's pre-edge value; exceptions do not retire",
             "read_rules": "CSR read/RMW reads COMMIT pre-edge state; compare all architectural fields exactly; live mcycle reads without timing fail immediately",
@@ -4327,6 +4728,7 @@ def main():
     report_path = runner.run_dir / "results.json"
     with report_path.open("x") as report:
         report.write(text)
+    provenance.seal_regression_results(report_path)
     print(json.dumps({"results": str(report_path), "run_directory": str(runner.run_dir),
                       "cases": [{"name": item["name"], "status": item["status"], "error": item.get("error")}
                                 for item in runner.results],

@@ -1,529 +1,705 @@
-"""Differential test: replay regression fixtures on the Sail reference model.
-
-For each selected case of a completed run_tests.py run, the same ELF is executed
-on Sail 0.16 (configured with arch-test/kv32-rv32ia/sail.json) and its
-instruction/register/memory/CSR/exception trace is compared, event by event,
-against the KV32 architectural trace. Events, not cycles, are compared
-(spec 10.2). Every excluded field is listed in EXCLUSIONS below and recorded
-in the report; nothing is silently masked.
-
-Selection: single-epoch runs without injected bus faults, runtime resets or
-external IRQ windows (Sail cannot reproduce those bench stimuli). UART/MMIO
-timing reads are handled by the documented exclusions, not by skipping cases.
-"""
+"""Strict architectural event comparison against the Sail 0.16 text trace."""
 import argparse
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
 import re
+import struct
 import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 
-from run_tests import decompress
+from kv32_provenance import load_regression_results, sha256
+from run_tests import CSR_ADDRESSES, CSRBank, alu_value, amo_value, csr_normalize, decompress, mnemonic
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_SAIL_CONFIG = ROOT / "arch-test" / "kv32-rv32ia" / "sail.json"
-# The shared sail.json models the 16 MiB ACT RAM; the diff derives a per-run
-# config with the regression RAM size so PMA faults outside it match.
-
-# Reviewed field exclusions (spec 10.2: document every excluded nondeterministic field).
+DEVIATIONS_PATH = Path(__file__).resolve().with_name("sail_diff_deviations.json")
+WORD = 0xFFFFFFFF
+COUNTERS = {0xB00, 0xB80, 0xB02, 0xB82}
 EXCLUSIONS = {
-    "mcycle/minstret (CSR 0xB00/0xB80/0xB02/0xB82) reads and GPR destinations of their reads":
-        "Sail ticks counters per instruction, KV32 per clock/retirement; no cycle-aware oracle. "
-        "Counter semantics are covered by the directed RTL regression.",
-    "mtime/mtimecmp reads and their GPR destinations":
-        "Sail CLINT time advances per instruction tick, KV32 mtime per clock; values differ by design. "
-        "GPR values read from timer MMIO are tracked as model-dependent; stores of such values and "
-        "branches on them are excluded/skipped like counter reads.",
-    "mip reads and their GPR destinations":
-        "Sail's CLINT raises MTIP from its own tick model; KV32 mip reflects live platform inputs.",
-    "cases enabling mie.MTIE":
-        "Sail mtimecmp resets to 0 (MTIP pending at time 0) and its CLINT ticks per instruction; "
-        "KV32 mtimecmp resets to all-ones and mtime ticks per clock. Such cases are skipped whole; "
-        "timer interrupt behavior is covered by the RTL regression and ACT InterruptsSm.",
-    "UART TXDATA/STATUS accesses":
-        "Sail has no UART model; STATUS reads return a constant. KV32 UART waveform and backpressure "
-        "are covered by the RTL regression and the ACT console check.",
-    "mstatus reset value (CSR 0x300 reads before the first write/trap)":
-        "Sail resets mstatus to 0, KV32 to 0x1800 (MPP=3, spec 7.1 deterministic reset choice). "
-        "Both legal; the KV32 value is checked by the RTL regression. After any write/trap the "
-        "values are compared normally.",
-    "mtvec reset value":
-        "Sail resets mtvec to 0; the diff ELF prepends a 4-instruction stub writing MTVEC_RESET "
-        "(spec 7.1). Stub retires are excluded; all trap targets afterwards are compared.",
+    "stimulus": "Runtime reset, injected bus faults and an external IRQ window have no Sail replay.",
+    "counter": "Sail and KV32 use different clocks and bootstrap retirement counts. KV32 explicit counter effects are checked against CSRBank using bench timing.",
+    "mip": "The models have different live interrupt wires and CLINT timing. Compare access intent and writeback wiring, not equality of the input levels.",
+    "mtime": "Sail CLINT and KV32 use different clocks. Only the two matched mtime words are value sources.",
+    "uart-status": "Sail has no UART timing model. At the matched status word, Sail reads zero and KV32 exposes the live ready bit. Address, width, reserved bits and load writeback are checked.",
+    "mtimecmp-reset": "Sail resets mtimecmp to zero, KV32 to all-ones. This is checked explicitly and ends on an aligned store to that half.",
+    "mstatus-mpp": "Sail resets MPP=0 and models lower privilege; KV32 fixes MPP=3. Compare other fields and check the DUT MPP independently. Non-M execution is not equivalent.",
+    "sail-csr-read-not-logged": "Sail logs no explicit read on CSR RMW, and can omit reads with rd=x0. Use the observed GPR destination, tracked CSR state, or the independent timed KV32 counter contract as indicated.",
+    "long-prefix": "For a matched illegal unsupported-length instruction KV32 retains only the zero-extended low halfword; compare its exact bits, PC, cause and tval.",
+    "termination": "Compare through the first nonzero full-word store to the configured tohost address. The strictly parsed Sail tail after that store is outside the guest comparison.",
 }
 
-COUNTER_CSRS = {0xB00, 0xB80, 0xB02, 0xB82}
-MIP_CSR = 0x344
-MSTATUS_CSR = 0x300
-
-
-def nondeterministic_csrs(sail_mstatus_written):
-    csrs = COUNTER_CSRS | {MIP_CSR}
-    if not sail_mstatus_written:
-        csrs = csrs | {MSTATUS_CSR}
-    return csrs
-
-
-DEVIATIONS_PATH = Path(__file__).resolve().parent / "sail_diff_deviations.json"
-
-
-def read_kv32_events(path):
-    return [json.loads(line) for line in Path(path).read_text().splitlines()]
-
-
-INSTR_RE = re.compile(r"^\[(\d+)\] \[M\]: (0x[0-9A-Fa-f]+) \(0x([0-9A-Fa-f]+)\)")
-GPR_RE = re.compile(r"^x(\d+) <- (0x[0-9A-Fa-f]+)$")
-CSR_RD_RE = re.compile(r"^CSR \S+ \(0x([0-9A-Fa-f]+)\) -> (0x[0-9A-Fa-f]+)$")
-CSR_WR_RE = re.compile(r"^CSR \S+ \(0x([0-9A-Fa-f]+)\) <- (0x[0-9A-Fa-f]+)$")
-MEM_RE = re.compile(r"^mem\[(R|W|RW|X),0x([0-9A-Fa-f]+)\] (->|<-) (0x[0-9A-Fa-f]+)$")
-EXC_RE = re.compile(r"^handling exc#(\S+) at priv M \| tval=(0x[0-9A-Fa-f]+)")
-INT_RE = re.compile(r"^handling int#(\S+) at priv M \| tval=(0x[0-9A-Fa-f]+)")
-
-EXC_CAUSES = {
+HEX = r"0x([0-9A-Fa-f]+)"
+INSTR_RE = re.compile(rf"\[(\d+)\] \[(M|S|U|VS|VU)\]: {HEX} \({HEX}\) \S.*")
+GPR_RE = re.compile(rf"x(\d+) <- {HEX}")
+CSR_RE = re.compile(rf"CSR \S+ \({HEX}\) (->|<-) {HEX}")
+MEM_RE = re.compile(rf"mem\[(RW|R|W|X),{HEX}\] (->|<-) {HEX}")
+TRAP_RE = re.compile(rf"handling (exc|int)#(\S+) at priv (M|S|U|VS|VU) \| tval={HEX} \| tval2={HEX} \| tinst={HEX}")
+TRAPPING_RE = re.compile(r"trapping from (M|S|U|VS|VU) to (M|S|U|VS|VU) to handle (\S+)")
+RETURN_RE = re.compile(r"ret-ing from (M|S|U|VS|VU) to (M|S|U|VS|VU)")
+CAUSES = {
     "misaligned-fetch": 0, "fetch-access-fault": 1, "illegal-instruction": 2,
-    "breakpoint": 3, "software-breakpoint": 3,
-    "misaligned-load": 4, "load-access-fault": 5,
-    "misaligned-store": 6, "misaligned-store/amo": 6,
-    "store-access-fault": 7, "store/amo-access-fault": 7,
-    "m-call": 11, "s-call": 9, "u-call": 8,
-    "fetch-page-fault": 12, "load-page-fault": 13, "store-page-fault": 15,
+    "breakpoint": 3, "software-breakpoint": 3, "misaligned-load": 4,
+    "load-access-fault": 5, "misaligned-store": 6, "misaligned-store/amo": 6,
+    "store-access-fault": 7, "store/amo-access-fault": 7, "u-call": 8,
+    "s-call": 9, "m-call": 11, "fetch-page-fault": 12, "load-page-fault": 13,
+    "store-page-fault": 15,
 }
-INT_CAUSES = {"machine-software-interrupt": 0x80000003, "machine-timer-interrupt": 0x80000007,
-              "machine-external-interrupt": 0x8000000B}
+INT_CAUSES = {"machine-software-interrupt": 0x80000003,
+              "machine-timer-interrupt": 0x80000007, "machine-external-interrupt": 0x8000000B}
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
 
 
 def parse_sail(path):
-    """Parse --trace-step blocks into events: instruction retires and trap entries."""
+    """Parse observed step blocks; a fetch fault takes a step without an instruction line."""
+    text = Path(path).read_text()
+    require(text.endswith("\n\n"), "Sail trace lacks final step delimiter (empty or truncated)")
     events = []
-    block = []
-    for line in Path(path).read_text().splitlines() + [""]:
-        if line.strip():
-            block.append(line)
-            continue
-        if not block:
-            continue
-        ev = {"gpr": {}, "csr_rd": {}, "csr_wr": {}, "mem": [], "traps": []}
-        instr = None
-        for l in block:
-            m = INSTR_RE.match(l)
-            if m:
-                instr = {"index": int(m[1]), "pc": int(m[2], 16), "insn": int(m[3], 16)}
-                continue
-            m = GPR_RE.match(l)
-            if m:
-                ev["gpr"][int(m[1])] = int(m[2], 16)
-                continue
-            m = CSR_RD_RE.match(l)
-            if m:
-                ev["csr_rd"][int(m[1], 16)] = int(m[2], 16)
-                continue
-            m = CSR_WR_RE.match(l)
-            if m:
-                ev["csr_wr"][int(m[1], 16)] = int(m[2], 16)
-                continue
-            m = MEM_RE.match(l)
-            if m and m[1] != "X":
-                ev["mem"].append({"kind": m[1], "addr": int(m[2], 16),
-                                  "write": m[3] == "<-", "data": int(m[4], 16)})
-                continue
-            m = EXC_RE.match(l)
-            if m:
-                ev["traps"].append({"cause": EXC_CAUSES.get(m[1]), "tval": int(m[2], 16), "name": m[1]})
-                continue
-            m = INT_RE.match(l)
-            if m:
-                ev["traps"].append({"cause": INT_CAUSES.get(m[1]), "tval": int(m[2], 16), "name": m[1]})
-        if instr is not None:
-            ev.update(instr)
-            ev["kind"] = "instr"
-        elif ev["traps"]:
-            ev["kind"] = "trap"
+    for block in text.split("\n\n")[:-1]:
+        ev = {"gpr": {}, "csr_rd": {}, "csr_wr": {}, "mem": [], "trap": None,
+              "insn": None, "transition": None, "pending": None}
+        fetch = []
+        trapping = None
+        for line in block.splitlines():
+            err = f"Sail step {len(events)}: malformed/duplicate record {line!r}"
+            if m := INSTR_RE.fullmatch(line):
+                require(ev["insn"] is None and int(m[1]) == len(events), err)
+                ev.update(index=int(m[1]), priv=m[2], pc=int(m[3], 16), insn=int(m[4], 16))
+                require(ev["pc"] <= WORD and ev["insn"] <= WORD, err)
+            elif m := GPR_RE.fullmatch(line):
+                reg, value = int(m[1]), int(m[2], 16)
+                require(ev["insn"] is not None and 0 < reg < 32 and reg not in ev["gpr"] and value <= WORD, err)
+                ev["gpr"][reg] = value
+            elif m := CSR_RE.fullmatch(line):
+                address, value = int(m[1], 16), int(m[3], 16)
+                require(address < 4096 and value <= WORD, err)
+                # The asynchronous mip notification precedes fetch. An explicit
+                # mip write, if any, belongs to the decoded instruction below.
+                if address == 0x344 and m[2] == "<-" and not fetch and ev["insn"] is None and not ev["trap"]:
+                    require(ev["pending"] is None and not value & ~0x888, err)
+                    ev["pending"] = value
+                else:
+                    records = ev["csr_rd" if m[2] == "->" else "csr_wr"]
+                    require((ev["insn"] is not None or ev["trap"]) and address not in records, err)
+                    records[address] = value
+            elif m := MEM_RE.fullmatch(line):
+                kind, address, write, digits = m[1], int(m[2], 16), m[3] == "<-", m[4]
+                # In Sail 0.16 the printed bitvector width is preserved, even for zero.
+                require(address <= WORD and len(digits) in (2, 4, 8), err)
+                if kind == "X":
+                    require(not write and len(digits) == 4 and ev["insn"] is None, err)
+                    fetch.append((address, int(digits, 16)))
+                else:
+                    require(ev["insn"] is not None and kind in (("W", "RW") if write else ("R", "RW")), err)
+                    ev["mem"].append((kind + ("-write" if write else ""), address, len(digits) // 2, int(digits, 16)))
+            elif m := TRAPPING_RE.fullmatch(line):
+                require(trapping is None, err)
+                trapping = m.groups()
+            elif m := TRAP_RE.fullmatch(line):
+                table = CAUSES if m[1] == "exc" else INT_CAUSES
+                require(ev["trap"] is None and m[2] in table and all(int(m[i], 16) <= WORD for i in (4, 5, 6)), err)
+                if m[1] == "exc":
+                    require(trapping is not None and (trapping[1], trapping[2]) == (m[3], m[2]), err)
+                else:
+                    require(trapping is None and ev["insn"] is None and not fetch and m[3] == "M", err)
+                origin = trapping[0] if trapping is not None else m[3]
+                ev["trap"] = {"cause": table[m[2]], "tval": int(m[4], 16), "name": m[2],
+                              "priv": origin, "target_priv": m[3]}
+            elif m := RETURN_RE.fullmatch(line):
+                require(ev["insn"] == 0x30200073 and ev["transition"] is None and ev["priv"] == m[1], err)
+                ev["transition"] = m.groups()
+            else:
+                raise ValueError(err)
+        require(trapping is None or ev["trap"] is not None, f"Sail step {len(events)}: incomplete trap")
+        if ev["insn"] is None:
+            require(ev["trap"] is not None and 0x341 in ev["csr_wr"] and 0x300 in ev["csr_wr"],
+                    f"Sail step {len(events)}: missing instruction or complete fetch trap")
+            ev.update(index=len(events), pc=ev["csr_wr"][0x341], priv=ev["trap"]["priv"])
+            require(len(fetch) <= 1 and (not fetch or fetch[0][0] == ev["pc"]), "invalid Sail fault fetch")
         else:
-            ev = None
-        if ev is not None:
-            # One block can hold several trap entries (e.g. handler fetch fault cascades).
-            events.append(ev)
-            for extra in ev["traps"][1:]:
-                events.append({"kind": "trap", "traps": [extra], "gpr": {}, "csr_rd": {},
-                               "csr_wr": {}, "mem": []})
-        block = []
+            require(ev["trap"] is None or ev["trap"]["priv"] == ev["priv"], "Sail trap privilege disagrees with instruction")
+            width = 2 if ev["insn"] & 3 != 3 else 4
+            pc = ev["pc"]
+            require(fetch == [(pc + i, (ev["insn"] >> (8 * i)) & 0xFFFF) for i in range(0, width, 2)],
+                    f"Sail step {len(events)}: fetched bytes disagree with instruction")
+        events.append(ev)
+    require(events, "empty Sail event stream")
     return events
 
 
-def is_mmio(addr, cfg):
-    return not (cfg["ram_base"] <= addr < cfg["ram_base"] + cfg["ram_bytes"])
+def sext(value, bits):
+    return (value ^ (1 << (bits - 1))) - (1 << (bits - 1))
 
 
-def is_nondet_mmio(addr, cfg):
-    """MMIO whose read value is model-dependent: timer registers and UART."""
-    if not is_mmio(addr, cfg):
-        return False
-    timer_lo = cfg["mtimecmp_addr"] & ~0xFFFF
-    return (timer_lo <= addr < timer_lo + 0x10000) or \
-        (cfg["uart_tx_addr"] & ~0xFFF) <= addr < (cfg["uart_tx_addr"] & ~0xFFF) + 0x1000
+def jal_target(pc, word):
+    imm = ((word >> 31) << 20) | (word & 0xFF000) | ((word >> 9) & 0x800) | ((word >> 20) & 0x7FE)
+    return (pc + sext(imm, 21)) & WORD
 
 
-def excluded_gpr_dests(kv_event):
-    """GPR writes whose value came from an excluded (nondeterministic) read."""
-    dests = set()
-    if kv_event.get("event_csr_valid") and kv_event["event_csr_addr"] in COUNTER_CSRS | {MIP_CSR}:
-        if kv_event.get("event_rd_write"):
-            dests.add(kv_event["event_rd_addr"])
-    return dests
-
-
-def dirty_sources(kv, sv, cfg, nd):
-    """Source registers (rs1/rs2 fields) this instruction consumes, per opcode class."""
-    insn = kv["event_insn"]
-    if insn & 3 != 3:
-        insn = decompress(insn)
-    op = insn & 0x7F
-    rs1, rs2 = (insn >> 15) & 31, (insn >> 20) & 31
-    if op == 0x33:
-        return {rs1, rs2}
+def branch_target(pc, raw, insn, regs):
+    op, fn = insn & 127, (insn >> 12) & 7
+    a, b = regs[(insn >> 15) & 31], regs[(insn >> 20) & 31]
+    if op == 0x67:
+        return (a + sext(insn >> 20, 12)) & (WORD - 1)
     if op == 0x63:
-        return {rs1, rs2}
-    if op == 0x23:
-        return {rs1, rs2}
-    if op == 0x2F:
-        return {rs1} if (insn >> 27) == 0x02 else {rs1, rs2}
-    if op in (0x13, 0x03, 0x67):
-        return {rs1}
-    if op == 0x73 and (insn >> 12) & 7 in (1, 2, 3):
-        return {rs1}
-    return set()
+        taken = {0: a == b, 1: a != b, 4: sext(a, 32) < sext(b, 32),
+                 5: sext(a, 32) >= sext(b, 32), 6: a < b, 7: a >= b}[fn]
+        imm = ((insn >> 31) << 12) | ((insn << 4) & 0x800) | ((insn >> 20) & 0x7E0) | ((insn >> 7) & 0x1E)
+        return (pc + (sext(imm, 13) if taken else (2 if raw & 3 != 3 else 4))) & WORD
+    raise ValueError("not a conditional or register-indirect transfer")
 
 
-def compare_case(kv_events, sail_events, cfg):
-    """Align KV32 events and Sail events; return list of mismatch strings.
+def mismatch(index, pc, field, expected, actual):
+    return {"event": index, "pc": pc, "field": field, "expected": expected, "actual": actual}
 
-    Reviewed nondeterminism handled here (each recorded in EXCLUSIONS):
-    - GPR values read from counters/mip are not compared directly; instead both
-      models' register files are tracked and later *uses* of those registers are
-      compared only when both sides hold the same tracked value.
-    - A branch whose source register is nondeterministic on either side may take
-      different paths; comparison resynchronizes at the next common PC.
-    """
-    problems = []
-    result_partial = False
-    si = 0
-    kv_retires = 0
-    kv_gpr = [0] * 32
-    sail_gpr = [0] * 32
-    kv_dirty = set()    # registers holding model-dependent values
-    sail_dirty = set()
-    mstatus_written = False
-    for ki, kv in enumerate(kv_events):
-        if si >= len(sail_events):
-            problems.append(f"event {ki}: Sail trace exhausted (KV32 pc={kv['event_pc_before']:#x})")
+
+def dut_terminal(ev, tohost):
+    return (ev["event_kind"] == 0 and ev["event_mem_valid"] == 1 and
+            ev["event_mem_kind"] == 2 and ev["event_mem_addr"] == tohost and
+            ev["event_mem_wmask"] == 15 and ev["event_mem_wdata"] != 0)
+
+
+def compare_case(kv_events, sail_events, cfg, *, bootstrap=None, sail_pending=0, tohost_value=1):
+    """Compare only positionally aligned events; never resynchronize after a difference."""
+    differences, excluded, notes = [], [], []
+    offset = int(bootstrap is not None)
+    result = {"mismatches": differences, "exclusions": excluded, "normalizations": notes,
+              "events_compared": offset, "retirements_compared": offset, "termination_matched": False}
+    if not kv_events or not sail_events:
+        differences.append(mismatch(offset, None, "trace.empty", "events on both sides", None))
+        return result
+    tohost = cfg["test_tohost"]
+    dut_regs, sail_regs = [0] * 32, [0] * 32
+    dirty, dirty_bytes, dirty_csrs = {}, {}, {}
+    dut_csr = CSRBank(SimpleNamespace(**cfg), dict.fromkeys(
+        ("timed_events", "mcycle_reads", "minstret_reads", "counter_writes"), 0))
+    if bootstrap is not None:
+        dut_csr.begin(bootstrap, 0)
+        dut_csr.finish(True)
+    sail_csr = dict(dut_csr.values)
+    sail_csr[0x300] = 0
+    sail_csr[0x344] = sail_pending
+    compare_base = cfg.get("mtimecmp_addr")
+    reset_cmp = {compare_base, compare_base + 4} if compare_base is not None else set()
+    first_control_divergence = False
+    for pos, kv in enumerate(kv_events):
+        index = offset + pos
+        pc, raw = kv["event_pc_before"], kv["event_insn"]
+        count_before = len(differences)
+
+        def eq(field, expected, actual):
+            if expected != actual:
+                differences.append(mismatch(index, pc, field, expected, actual))
+
+        def omit(field, origins):
+            excluded.append({"event": index, "pc": pc, "field": field, "sources": sorted(origins)})
+
+        if pos >= len(sail_events):
+            eq("trace.sail_exhausted", "aligned event", None)
             break
-        sv = sail_events[si]
-        # Both models enable interrupts through the same CSR writes, but Sail's
-        # CLINT tick model can raise MTIP where the KV32 bench does not. Those
-        # extra trap entries (and their handler execution) are nondeterministic
-        # platform behavior: consume them and resynchronize below.
-        if sv["traps"] and sv["traps"][0]["cause"] in INT_CAUSES.values():
-            while si < len(sail_events) and sail_events[si]["traps"] \
-                    and sail_events[si]["traps"][0]["cause"] in INT_CAUSES.values():
-                for r, v in sail_events[si]["gpr"].items():
-                    sail_gpr[r] = v
-                si += 1
-            if si >= len(sail_events):
-                problems.append(f"event {ki}: Sail trace exhausted after interrupt")
-                break
-            sv = sail_events[si]
-        # Resynchronize after nondeterministic control flow (branch on a dirty
-        # register, or a Sail-only interrupt): advance Sail until it reaches the
-        # KV32 PC again. GPR writes on the skipped path update the Sail shadow file.
-        if sv["kind"] == "instr" and (sv["pc"] != kv["event_pc_before"] or sv["insn"] != kv["event_insn"]):
-            if not (kv_dirty or sail_dirty):
-                problems.append(f"event {ki}: pc/insn {kv['event_pc_before']:#x}/{kv['event_insn']:#010x} "
-                                f"vs Sail {sv['pc']:#x}/{sv['insn']:#010x} (no nondeterminism in scope)")
-                break
-            skipped = 0
-            while si < len(sail_events) and skipped < 100000:
-                cur = sail_events[si]
-                if cur["kind"] == "instr" and cur["pc"] == kv["event_pc_before"] \
-                        and cur["insn"] == kv["event_insn"]:
-                    break
-                for r, v in cur["gpr"].items():
-                    sail_gpr[r] = v
-                si += 1
-                skipped += 1
-            if si >= len(sail_events):
-                # Sail never rejoins (e.g. spins in a handler the KV32 bench never
-                # enters). Remaining KV32 events cannot be compared; count as a
-                # documented partial comparison, not a mismatch.
-                result_partial = True
-                break
-            sv = sail_events[si]
-        if kv["event_kind"] == 0:
-            if sv["kind"] != "instr" or sv["traps"]:
-                problems.append(f"event {ki} pc={kv['event_pc_before']:#x}: Sail has trap "
-                                f"{sv['traps'][0]['name'] if sv['traps'] else '?'} where KV32 retires")
-                break
-            if kv["event_pc_before"] != sv["pc"] or kv["event_insn"] != sv["insn"]:
-                problems.append(f"event {ki}: pc/insn {kv['event_pc_before']:#x}/{kv['event_insn']:#010x} "
-                                f"vs Sail {sv['pc']:#x}/{sv['insn']:#010x}")
-                break
-            # GPR write-back: skip model-dependent values, but track both files.
-            kv_rd = {kv["event_rd_addr"]: kv["event_rd_data"]} if kv["event_rd_write"] else {}
-            sail_rd = {r: v for r, v in sv["gpr"].items() if r != 0}
-            nd = nondeterministic_csrs(mstatus_written)
-            # RAM contents can also diverge (a dirty value was stored earlier);
-            # loads from RAM are therefore candidates for dirty propagation when
-            # the loaded value differs between models.
-            srcs = dirty_sources(kv, sv, cfg, nd)
-            derived_dirty = bool(srcs & (kv_dirty | sail_dirty))
-            if kv["event_mem_rmask"] and not is_mmio(kv["event_mem_addr"], cfg) and kv.get("event_rd_write"):
-                sv_loads = [m for m in sv["mem"] if not m["write"] and not is_mmio(m["addr"], cfg)]
-                if sv_loads and sv_loads[0]["data"] != (kv["event_mem_rdata"] >> (8 * (kv["event_mem_addr"] & 3))):
-                    derived_dirty = True
-            skip = set()
-            if kv.get("event_rd_write"):
-                if (kv.get("event_csr_valid") and kv["event_csr_addr"] in nd) or derived_dirty:
-                    skip.add(kv["event_rd_addr"])
-                elif kv["event_mem_rmask"] and is_nondet_mmio(kv["event_mem_addr"], cfg):
-                    skip.add(kv["event_rd_addr"])
-            sail_skip = {r for r in sail_rd if any(a in nd for a in sv["csr_rd"])}
-            if derived_dirty:
-                sail_skip |= set(sail_rd)
-            if any(is_nondet_mmio(m["addr"], cfg) and not m["write"] for m in sv["mem"]):
-                sail_skip |= set(sail_rd)
-            if kv.get("event_csr_valid") and kv["event_csr_write"] and kv["event_csr_addr"] == MSTATUS_CSR:
-                mstatus_written = True
-            if MSTATUS_CSR in sv["csr_wr"]:
-                mstatus_written = True
-            for r, v in kv_rd.items():
-                kv_gpr[r] = v
-            for r, v in sail_rd.items():
-                sail_gpr[r] = v
-            kv_dirty = (kv_dirty - set(kv_rd)) | (skip & set(kv_rd))
-            sail_dirty = (sail_dirty - set(sail_rd)) | (sail_skip & set(sail_rd))
-            for r in set(kv_rd) | set(sail_rd):
-                if r in kv_dirty or r in sail_dirty:
-                    continue
-                if kv_rd.get(r, 0) != sail_rd.get(r, 0):
-                    problems.append(f"event {ki} pc={kv['event_pc_before']:#x} x{r}: "
-                                    f"KV32 {kv_rd.get(r, 0):#x} vs Sail {sail_rd.get(r, 0):#x}")
-            # RAM memory effects
-            kv_writes = kv["event_mem_wmask"] != 0
-            kv_reads = kv["event_mem_rmask"] != 0
-            if kv["event_mem_valid"] and not is_mmio(kv["event_mem_addr"], cfg):
-                sail_mem = [m for m in sv["mem"] if not is_mmio(m["addr"], cfg)]
-                sail_w = [m for m in sail_mem if m["write"]]
-                sail_r = [m for m in sail_mem if not m["write"]]
-                if kv_writes != bool(sail_w) or kv_reads != bool(sail_r):
-                    problems.append(f"event {ki} pc={kv['event_pc_before']:#x}: RAM access presence "
-                                    f"KV32 r={kv_reads} w={kv_writes} vs Sail r={bool(sail_r)} w={bool(sail_w)}")
-                elif kv_writes:
-                    lane = kv["event_mem_addr"] & 3
-                    width = bin(kv["event_mem_wmask"]).count("1")
-                    sm = sail_w[0]
-                    kv_bytes = [(kv["event_mem_wdata"] >> (8 * i)) & 0xFF
-                                for i in range(lane, lane + width)]
-                    sail_bytes = [(sm["data"] >> (8 * i)) & 0xFF for i in range(width)]
-                    store_dirty = bool({kv["event_rs2_addr"]} & (kv_dirty | sail_dirty))
-                    if sm["addr"] != kv["event_mem_addr"] or (kv_bytes != sail_bytes and not store_dirty):
-                        problems.append(f"event {ki} pc={kv['event_pc_before']:#x}: store "
-                                        f"{kv['event_mem_addr']:#x}:{kv_bytes} vs Sail {sm['addr']:#x}:{sail_bytes}")
-            si += 1
-            kv_retires += 1
+        sv = sail_events[pos]
+        eq("pc", sv["pc"], pc)
+        eq("privilege", "M", sv["priv"])
+        trap = sv["trap"]
+        skind = 0 if trap is None else 2 if trap["cause"] >> 31 else 1
+        eq("kind", skind, kv["event_kind"])
+        eq("insn.valid", int(sv["insn"] is not None), kv["event_insn_valid"])
+        expected_raw = sv["insn"] or 0
+        if sv["insn"] is not None and skind == 1 and trap["cause"] == 2 and expected_raw & 31 == 31:
+            notes.append({"event": index, "field": "insn", "source": "long-prefix", "sail_raw": expected_raw})
+            expected_raw &= 0xFFFF
+        eq("insn", expected_raw, raw)
+        if len(differences) != count_before:
+            break
+        if sv["pending"] is not None:
+            sail_csr[0x344] = sv["pending"]
+        sr, sw = sv["csr_rd"], sv["csr_wr"]
+        sail_next = sail_events[pos + 1]["pc"] if pos + 1 < len(sail_events) else None
+        if "cycle" in kv:
+            dut_csr.begin(kv, 0)
+        insn = decompress(raw) if raw & 3 != 3 else raw
+        op, fn = insn & 127, (insn >> 12) & 7
+        rd, rs1, rs2 = (insn >> 7) & 31, (insn >> 15) & 31, (insn >> 20) & 31
+        # Work from decoded source roles, not DUT's claimed register numbers.
+        dependent = set()
+        if op in (0x13, 0x33, 0x63, 0x67):
+            dependent |= dirty.get(rs1, set())
+        if op in (0x33, 0x63):
+            dependent |= dirty.get(rs2, set())
+        rd_sources = dependent if op in (0x13, 0x33) else set()
+        csr_op = skind == 0 and op == 0x73 and fn in (1, 2, 3, 5, 6, 7)
+        kv_read, kv_write = kv["event_mem_rmask"], kv["event_mem_wmask"]
+        expected_kind = 1 if op == 0x03 else 2 if op == 0x23 else 0
+        if op == 0x2F:
+            expected_kind = {2: 3, 3: 4}.get(insn >> 27, 5)
+        if skind != 0 and (trap["cause"] not in (4, 5, 6, 7) or not kv["event_insn_valid"]):
+            expected_kind = 0
+        eq("mem.valid", int(bool(expected_kind)), kv["event_mem_valid"])
+        eq("mem.kind", expected_kind, kv["event_mem_kind"])
+        if not expected_kind:
+            eq("mem.inactive_addr", 0, kv["event_mem_addr"])
+        eq("csr.valid", int(csr_op), kv["event_csr_valid"])
+        for key in ("read", "write"):
+            mask = kv_read if key == "read" else kv_write
+            lanes = sum(255 << (lane * 8) for lane in range(4) if mask & (1 << lane))
+            eq(f"mem.{key}.unused_lanes", 0, kv[f"event_mem_{key[0]}data"] & ~lanes)
+        kv_rd = {kv["event_rd_addr"]: kv["event_rd_data"]} if kv["event_rd_write"] else {}
+        if not kv_rd:
+            eq("rd.inactive_addr", 0, kv["event_rd_addr"])
+            eq("rd.inactive_data", 0, kv["event_rd_data"])
+        eq("rd.presence", bool(sv["gpr"]), bool(kv_rd))
+        eq("rd.address", sorted(sv["gpr"]), sorted(kv_rd))
+        for field in ("addr", "read", "write", "rdata", "wdata"):
+            if not csr_op or (field == "rdata" and not kv["event_csr_read"]) or (field == "wdata" and not kv["event_csr_write"]):
+                eq(f"csr.inactive_{field}", 0, kv[f"event_csr_{field}"])
+
+        if trap is not None:
+            eq("trap.cause", trap["cause"], kv["event_trap_cause"])
+            eq("trap.tval", trap["tval"], kv["event_trap_tval"])
+            eq("trap.gpr", {}, kv_rd)
+            eq("trap.mem", [[], 0, 0], [sv["mem"], kv_read, kv_write])
+            if expected_kind:
+                eq("trap.mem.address", trap["tval"], kv["event_mem_addr"])
+            eq("trap.csr.reads", {}, sr)
+            eq("trap.csr.writes", [0x300, 0x310, 0x341, 0x342, 0x343], sorted(sw))
+            dut_csr.values[0x300] = 0x1800 | ((dut_csr.values[0x300] & 8) << 4)
+            dut_csr.values.update({0x341: pc, 0x342: trap["cause"], 0x343: trap["tval"]})
+            for addr, field in ((0x341, "mepc"), (0x342, "mcause"), (0x343, "mtval")):
+                eq(f"trap.{field}", sw.get(addr), kv[f"event_{field}"])
+                dirty_csrs.pop(addr, None)
+            eq("trap.mstatus", None if 0x300 not in sw else sw[0x300] | 0x1800, kv["event_mstatus"])
+        elif csr_op:
+            addr = insn >> 20
+            rw = fn & 3 == 1
+            read, write = not rw or rd != 0, rw or rs1 != 0
+            eq("csr.addr", addr, kv["event_csr_addr"])
+            eq("csr.read_intent", int(read), kv["event_csr_read"])
+            eq("csr.write_intent", int(write), kv["event_csr_write"])
+            eq("csr.sail_write_addresses", [addr] if write else [], sorted(sw))
+            eq("csr.sail_read_addresses", [addr] if addr in sr and read else [], sorted(sr))
+            require(addr in CSR_ADDRESSES, f"Sail and DUT retired unimplemented KV32 CSR {addr:#x}")
+            require(not write or addr >> 10 != 3, f"Sail and DUT wrote read-only CSR {addr:#x}")
+            source = rs1 if fn & 4 else dut_regs[rs1]
+            source_sail = rs1 if fn & 4 else sail_regs[rs1]
+            source_origins = set() if fn & 4 else dirty.get(rs1, set())
+            old = kv["event_csr_rdata"]
+            old_sail = sr.get(addr, sv["gpr"].get(rd))
+            if read and old_sail is None:
+                if addr not in COUNTERS:
+                    old_sail = sail_csr.get(addr)
+                notes.append({"event": index, "field": "csr.rdata", "source": "sail-csr-read-not-logged",
+                              "fallback": "tracked Sail CSR" if old_sail is not None else "KV32 counter scoreboard"})
+            elif read and addr not in sr:
+                notes.append({"event": index, "field": "csr.rdata", "source": "sail-csr-read-not-logged",
+                              "fallback": "Sail GPR writeback"})
+            origins = dirty_csrs.get(addr, set())
+            if read:
+                if addr in COUNTERS:
+                    origins = {"counter"}
+                    if "cycle" in kv:
+                        eq("csr.rdata.kv32_contract", dut_csr.read(addr), old)
+                elif addr == 0x344:
+                    origins = {"mip"}
+                    eq("csr.rdata.mip_reserved_bits", 0, old & ~0x888)
+                    dut_csr.values[addr] = old
+                else:
+                    eq("csr.rdata.kv32_contract", dut_csr.read(addr), old)
+                if addr == 0x300 and old_sail is not None:
+                    eq("csr.rdata", old_sail & ~0x1800, old & ~0x1800)
+                    if old != old_sail:
+                        origins = origins | {"mstatus-mpp"}
+                elif not origins:
+                    eq("csr.rdata", old_sail, old)
+                if origins:
+                    omit("csr.rdata", origins)
+                    if old != old_sail:
+                        rd_sources = origins
+                if rd:
+                    eq("rd.csr_data", old, kv_rd.get(rd))
+                    eq("rd.sail_csr_data", old_sail, sv["gpr"].get(rd))
+            if write:
+                candidate = source if rw else old | source if fn & 3 == 2 else old & ~source
+                wd = kv["event_csr_wdata"]
+                expected_wd = dut_csr.write(addr, candidate)
+                eq("csr.wdata.kv32_contract", expected_wd, wd)
+                sd = sw.get(addr)
+                # An RMW on a counter with rd=x0 does not print Sail's old
+                # value. Even then check the operand-controlled bits on Sail.
+                if sd is not None and addr in COUNTERS:
+                    if rw or old_sail is not None:
+                        predicted = source_sail if rw else old_sail | source_sail if fn & 3 == 2 else old_sail & ~source_sail
+                        eq("csr.wdata.sail_contract", predicted, sd)
+                    else:
+                        eq("csr.wdata.sail_operand_bits", source_sail if fn & 3 == 2 else 0, sd & source_sail)
+                write_origins = source_origins | (origins if not rw else set())
+                if write_origins and addr not in COUNTERS | {0x300, 0x342, 0x344} and (rw or old_sail is not None):
+                    candidate_sail = source_sail if rw else old_sail | source_sail if fn & 3 == 2 else old_sail & ~source_sail
+                    eq("csr.wdata.sail_contract", csr_normalize(addr, candidate_sail), sd)
+                if addr == 0x300 and sd is not None and not write_origins - {"mstatus-mpp"}:
+                    eq("csr.wdata", sd & ~0x1800, wd & ~0x1800)
+                elif addr == 0x344:
+                    omit("csr.wdata", {"mip"})
+                elif not write_origins or (rw and addr in COUNTERS and not source_origins):
+                    eq("csr.wdata", sd, wd)
+                else:
+                    omit("csr.wdata", write_origins)
+                if write_origins and wd != sd:
+                    dirty_csrs[addr] = write_origins
+                else:
+                    dirty_csrs.pop(addr, None)
+        elif raw == 0x30200073:
+            eq("mret.transition", ["M", "M"], list(sv["transition"] or ()))
+            eq("mret.csr.writes", [0x300, 0x310], sorted(sw))
+            dut_csr.values[0x300] = 0x1880 | ((dut_csr.values[0x300] & 0x80) >> 4)
+            eq("mret.mstatus", None if 0x300 not in sw else sw[0x300] | 0x1800, kv["event_mstatus"])
         else:
-            if sv["kind"] == "instr" and kv["event_insn_valid"] and sv["pc"] == kv["event_pc_before"]:
-                pass
-            elif sv["kind"] == "instr":
-                problems.append(f"event {ki}: KV32 trap at {kv['event_pc_before']:#x} "
-                                f"but Sail retires instruction at {sv['pc']:#x}")
-                break
-            if not sv["traps"]:
-                problems.append(f"event {ki}: KV32 trap cause={kv['event_trap_cause']:#x} "
-                                f"but Sail block has no trap")
-                break
-            st = sv["traps"][0]
-            if MSTATUS_CSR in sv["csr_wr"]:
-                mstatus_written = True
-            if st["cause"] != kv["event_trap_cause"]:
-                problems.append(f"event {ki} pc={kv['event_pc_before']:#x}: trap cause "
-                                f"KV32 {kv['event_trap_cause']:#x} vs Sail {st['name']} ({st['cause']})")
-            if st["tval"] != kv["event_trap_tval"]:
-                problems.append(f"event {ki} pc={kv['event_pc_before']:#x}: trap tval "
-                                f"KV32 {kv['event_trap_tval']:#x} vs Sail {st['tval']:#x}")
-            si += 1
-        if problems:
+            eq("csr.unexpected_read", {}, sr)
+            eq("csr.unexpected_write", {}, sw)
+        sail_csr.update(sw)
+        if "cycle" in kv:
+            dut_csr.finish(skind == 0)
+
+        if skind == 0:
+            expected_directions = []
+            if expected_kind in (1, 3, 5):
+                expected_directions.append("RW" if expected_kind == 5 else "R")
+            if expected_kind in (2, 5) or (expected_kind == 4 and any(kind == "W-write" for kind, *_ in sv["mem"])):
+                expected_directions.append("RW-write" if expected_kind == 5 else "W-write")
+            eq("mem.sail_kind", expected_directions, [kind for kind, *_ in sv["mem"]])
+            eq("mem.read.presence", any(not kind.endswith("-write") for kind, *_ in sv["mem"]), bool(kv_read))
+            eq("mem.write.presence", any(kind.endswith("-write") for kind, *_ in sv["mem"]), bool(kv_write))
+            memory_width = (1 << (fn & 3)) if expected_kind in (1, 2) else 4
+            if expected_kind == 4:
+                eq("mem.sc.address", sail_regs[rs1], kv["event_mem_addr"])
+                if rd:
+                    eq("rd.sc_data", int(not kv_write), kv_rd.get(rd))
+                    eq("rd.sail_sc_data", int(not sv["mem"]), sv["gpr"].get(rd))
+            read_sources = set()
+            amo_old = None
+            for kind, address, width, sv_data in sv["mem"]:
+                write = kind.endswith("-write")
+                mode = "write" if write else "read"
+                mask = kv_write if write else kv_read
+                lane = address & 3
+                eq(f"mem.{mode}.address", address, kv["event_mem_addr"])
+                eq(f"mem.{mode}.width", memory_width, width)
+                eq(f"mem.{mode}.mask", ((1 << width) - 1) << lane, mask)
+                if expected_kind not in (1, 2, 3, 4, 5) or kv["event_mem_addr"] != address or not mask:
+                    continue
+                value = kv[f"event_mem_{mode[0]}data"] >> (lane * 8)
+                in_ram = cfg["ram_base"] <= address and address + width <= cfg["ram_base"] + cfg["ram_bytes"]
+                width_mask = (1 << (width * 8)) - 1
+                if write and expected_kind in (2, 4):
+                    eq("mem.write.kv32_operand", dut_regs[rs2] & width_mask, value)
+                    eq("mem.write.sail_operand", sail_regs[rs2] & width_mask, sv_data)
+                if expected_kind == 5 and not write:
+                    amo_old = (value, sv_data)
+                if write and expected_kind == 5 and amo_old is not None:
+                    eq("mem.write.kv32_amo", amo_value(mnemonic(insn), amo_old[0], dut_regs[rs2]), value)
+                    eq("mem.write.sail_amo", amo_value(mnemonic(insn), amo_old[1], sail_regs[rs2]), sv_data)
+                if not write and width == 4 and address == cfg.get("uart_status_addr") and not in_ram:
+                    eq("mem.read.uart_status_contract", [0, 0], [value & ~1, sv_data])
+                if not write and rd:
+                    signed = expected_kind == 1 and fn < 4
+                    extend = lambda data: (sext(data, width * 8) & WORD) if signed else data
+                    eq("rd.load_data", extend(value), kv_rd.get(rd))
+                    eq("rd.sail_load_data", extend(sv_data), sv["gpr"].get(rd))
+                for byte in range(width):
+                    loc = address + byte
+                    pair = ((value >> (8 * byte)) & 255, (sv_data >> (8 * byte)) & 255)
+                    prior = dirty_bytes.get(loc)
+                    byte_field = f"mem.{mode}.data[{byte}]"
+                    if not write and in_ram and prior:
+                        origins, old_pair = prior
+                        eq(byte_field + ".replay", list(old_pair), list(pair))
+                    elif not write and not in_ram and width == 4 and address in (cfg.get("mtime_addr"), cfg.get("mtime_addr", -8) + 4):
+                        origins = {"mtime"}
+                    elif not write and not in_ram and width == 4 and address == cfg.get("uart_status_addr"):
+                        origins = {"uart-status"}
+                    elif not write and not in_ram and width == 4 and address in reset_cmp:
+                        origins = {"mtimecmp-reset"}
+                        eq(byte_field + ".reset", [255, 0], list(pair))
+                    elif write and address != tohost:
+                        origins = dirty.get(rs2, set()) | (read_sources if expected_kind == 5 else set())
+                    else:
+                        origins = set()
+                    if origins and pair[0] != pair[1]:
+                        omit(byte_field, origins)
+                        if write and in_ram:
+                            dirty_bytes[loc] = (origins, pair)
+                        if not write:
+                            read_sources |= origins
+                    else:
+                        eq(byte_field, pair[1], pair[0])
+                        if write and in_ram:
+                            dirty_bytes.pop(loc, None)
+                if write:
+                    reset_cmp.discard(address)
+            if expected_kind in (1, 3, 5):
+                rd_sources = read_sources
+
+        if skind == 0 and rd_sources and op in (0x13, 0x33) and rd:
+            alu_op = mnemonic(insn)
+            def value(regs):
+                operand = regs[rs2] if op == 0x33 else sext(insn >> 20, 12)
+                return alu_value(alu_op, regs[rs1], operand)
+            eq("rd.dependent_kv32", value(dut_regs), kv_rd.get(rd))
+            eq("rd.dependent_sail", value(sail_regs), sv["gpr"].get(rd))
+        for reg in sorted(set(kv_rd) & set(sv["gpr"])):
+            a, b = kv_rd[reg], sv["gpr"][reg]
+            if rd_sources and a != b:
+                omit(f"rd.data.x{reg}", rd_sources)
+                dirty[reg] = rd_sources
+            else:
+                eq(f"rd.data.x{reg}", b, a)
+                dirty.pop(reg, None)
+        for addr, field in ((0x300, "mstatus"), (0x341, "mepc"), (0x342, "mcause"), (0x343, "mtval")):
+            eq(f"snapshot.{field}.kv32_contract", dut_csr.values[addr], kv[f"event_{field}"])
+
+        kv_end = dut_terminal(kv, tohost)
+        sail_end = next((data for kind, addr, width, data in sv["mem"]
+                         if kind == "W-write" and addr == tohost and width == 4 and data), None)
+        eq("termination.presence", sail_end is not None, kv_end)
+        if kv_end:
+            eq("termination.final_dut_event", True, pos == len(kv_events) - 1)
+            eq("termination.dut_value", tohost_value, kv["event_mem_wdata"])
+            eq("termination.sail_value", tohost_value, sail_end)
+            # The terminating store has no control effect even when Sail stops
+            # at HTIF and provides no following instruction to infer next PC.
+            eq("pc_after", (pc + (2 if raw & 3 != 3 else 4)) & WORD, kv["event_pc_after"])
+            result["termination_matched"] = len(differences) == count_before
+        elif sail_next is not None and sail_next != kv["event_pc_after"]:
+            if skind == 0 and dependent and op in (0x63, 0x67) and \
+                    branch_target(pc, raw, insn, dut_regs) == kv["event_pc_after"] and \
+                    branch_target(pc, raw, insn, sail_regs) == sail_next and not differences:
+                result["first_incomparable"] = {"event": index, "pc": pc, "field": "pc_after",
+                                                "kv32": kv["event_pc_after"], "sail": sail_next,
+                                                "sources": sorted(dependent)}
+                first_control_divergence = True
+            else:
+                eq("pc_after", sail_next, kv["event_pc_after"])
+        result["events_compared"] += 1
+        result["retirements_compared"] += int(skind == 0)
+        if result["termination_matched"] or first_control_divergence:
             break
-    return problems, kv_retires, result_partial
+        for reg, value in kv_rd.items():
+            dut_regs[reg] = value
+        for reg, value in sv["gpr"].items():
+            sail_regs[reg] = value
+    if not result["termination_matched"] and not first_control_divergence:
+        differences.append(mismatch(result["events_compared"], None, "termination.missing",
+                                    "shared nonzero tohost store", None))
+    return result
 
 
-def prepend_mtvec_stub(elf_path, out_path, cfg):
-    """Rewrite the reset word to jump to a stub that sets mtvec then jumps back.
-    The stub (5 words) is appended as a new PT_LOAD at RAM end; only x31 is used
-    (fixtures re-initialize it before use). Requires free e_phentsize space or an
-    extendable program header table; fixtures place phdrs right after the ELF header."""
-    import struct
-    data = bytearray(Path(elf_path).read_bytes())
-    phoff = struct.unpack_from("<I", data, 28)[0]
-    phnum = struct.unpack_from("<H", data, 44)[0]
-    phentsize = struct.unpack_from("<H", data, 42)[0]
-    base = cfg["ram_base"]
-    size = cfg["ram_bytes"]
-    stub = base + size - 32
+def encode_jal(dest, pc):
+    imm = dest - pc
+    require(imm % 2 == 0 and -(1 << 20) <= imm < (1 << 20), "ELF bootstrap JAL out of range")
+    return (((imm >> 20) & 1) << 31) | (((imm >> 1) & 1023) << 21) | \
+           (((imm >> 11) & 1) << 20) | (((imm >> 12) & 255) << 12) | 0x6F
 
-    def find_seg(addr):
-        for i in range(phnum):
-            p = phoff + i * phentsize
-            ptype, off, vaddr, paddr, filesz, memsz = struct.unpack_from("<6I", data, p)
-            if ptype == 1 and vaddr <= addr and addr + 4 <= vaddr + filesz:
-                return off + addr - vaddr
-        return None
 
-    def pwrite(addr, word):
-        pos = find_seg(addr)
-        if pos is None:
-            raise ValueError(f"address {addr:#x} not file-backed")
-        struct.pack_into("<I", data, pos, word)
-
-    original = struct.unpack_from("<I", data, find_seg(base))[0]
-    # append stub bytes at end of file
-    stub_off = len(data)
+def prepend_mtvec_stub(elf, output, cfg):
+    """Replace the fixture's GPR-free reset JAL with a checked Sail bootstrap."""
+    data = bytearray(elf.read_bytes())
+    require(data[:6] == b"\x7fELF\x01\x01", "bootstrap requires a little-endian RV32 ELF")
+    reset = cfg["reset_pc"]
+    require(struct.unpack_from("<I", data, 24)[0] == reset, "ELF entry does not match reset PC")
+    off = struct.unpack_from("<I", data, 28)[0]
+    size, count = struct.unpack_from("<HH", data, 42)
+    require(size >= 32 and off + count * size <= len(data), "invalid ELF PHDR table")
+    stub = cfg["ram_base"] + cfg["ram_bytes"] - 32
+    loads = [struct.unpack_from("<8I", data, off + i * size) for i in range(count)]
+    loads = [p for p in loads if p[0] == 1]
+    require(all(p[1] + p[4] <= len(data) and p[4] <= p[5] and
+                (p[2] + p[5] <= stub or p[2] >= stub + 20) for p in loads),
+            "invalid ELF segment or overlap with Sail bootstrap")
+    sites = [p[1] + reset - p[2] for p in loads if p[2] <= reset and reset + 4 <= p[2] + p[4]]
+    require(len(sites) == 1, "ELF reset instruction must be file-backed exactly once")
+    original = struct.unpack_from("<I", data, sites[0])[0]
+    require(original & 0xFFF == 0x6F, "ELF reset instruction is not a GPR-free JAL")
+    target = jal_target(reset, original)
     mtvec = cfg["mtvec_reset"]
-    # li x31, mtvec via lui+addi: hi = (v + 0x800) >> 12 (may be 21 bits; lui takes
-    # the low 20), lo = v - sign_extend32(hi20 << 12).
-    hi = ((mtvec + 0x800) >> 12) & 0xFFFFF
-    hi_val = hi << 12
-    lo = mtvec - hi_val
-    if lo > 2047:
-        lo -= 1 << 32
-    assert -2048 <= lo <= 2047, (hex(hi), lo)
-    words = [(hi << 12) | (31 << 7) | 0x37,
-             ((lo & 0xFFF) << 20) | (31 << 15) | (31 << 7) | 0x13,
-             (0x305 << 20) | (31 << 15) | (1 << 12) | 0x73]  # csrrw x0, mtvec, x31
+    hi = (mtvec + 0x800) & 0xFFFFF000
+    lo = (mtvec - hi) & 0xFFF
+    words = (hi | 0xFB7, (lo << 20) | 0xF8F93, 0x305F9073, 0x00000F93, encode_jal(target, stub + 16))
+    header = struct.pack("<8I", 1, len(data), stub, stub, 20, 20, 5, 4).ljust(size, b"\0")
+    table_end = off + count * size
+    data.extend(struct.pack("<5I", *words))
+    # Relocate headers rather than overwriting possibly occupied padding/sections.
+    new_table = len(data)
+    data.extend(data[off:table_end] + header)
+    struct.pack_into("<I", data, 28, new_table)
+    struct.pack_into("<H", data, 44, count + 1)
+    struct.pack_into("<I", data, sites[0], encode_jal(stub, reset))
+    output.write_bytes(data)
+    return original, target, [(reset, encode_jal(stub, reset)), *((stub + 4*i, word) for i, word in enumerate(words))]
 
-    def jal(dest, src):
-        off = dest - src
-        return ((((off >> 20) & 1) << 31) | (((off >> 1) & 0x3FF) << 21)
-                | (((off >> 11) & 1) << 20) | (((off >> 12) & 0xFF) << 12) | 0x6F)
 
-    # original reset word is a jal to cfg text; retarget it via stub: stub last word jumps
-    # to the original jal's destination. Decode original jal immediate.
-    imm = (((original >> 31) & 1) << 20) | (((original >> 12) & 0xFF) << 12) \
-        | (((original >> 20) & 1) << 11) | (((original >> 21) & 0x3FF) << 1)
-    if imm & (1 << 20):
-        imm -= 1 << 21
-    target = base + imm
-    words.append(jal(target, stub + 12))
-    data.extend(struct.pack("<4I", *words))
-    # add PT_LOAD for the stub: reuse space after existing phdrs if available, else move phdrs
-    new_phdr = struct.pack("<8I", 1, stub_off, stub, stub, 16, 16, 5, 4)
-    ph_end = phoff + phnum * phentsize
-    first_seg_off = min(struct.unpack_from("<I", data, phoff + i * phentsize + 4)[0]
-                        for i in range(phnum)
-                        if struct.unpack_from("<I", data, phoff + i * phentsize)[0] == 1)
-    if ph_end + phentsize <= first_seg_off:
-        data[ph_end:ph_end + phentsize] = new_phdr.ljust(phentsize, b"\0")
+def check_bootstrap(kv, sv, boot, cfg):
+    original, target, stub = boot
+    reset = cfg["reset_pc"]
+    require(len(kv) > 1 and len(sv) > len(stub), "trace truncated before bootstrap completes")
+    require((kv[0]["event_pc_before"], kv[0]["event_kind"], kv[0]["event_insn_valid"], kv[0]["event_insn"],
+             kv[0]["event_pc_after"]) == (reset, 0, 1, original, target) and
+            not any(kv[0]["event_" + field] for field in (
+                "rd_write", "rd_addr", "rd_data", "mem_valid", "mem_addr", "mem_kind", "mem_rmask", "mem_wmask",
+                "mem_rdata", "mem_wdata", "csr_valid", "csr_addr", "csr_read", "csr_write", "csr_rdata", "csr_wdata",
+                "trap_cause", "trap_tval", "mepc", "mcause", "mtval")) and kv[0]["event_mstatus"] == 0x1800,
+            "DUT reset JAL identity/effects mismatch")
+    mtvec = cfg["mtvec_reset"]
+    for i, ((pc, word), event) in enumerate(zip(stub, sv)):
+        gpr = {31: {1: stub[1][1] & 0xFFFFF000, 2: mtvec, 4: 0}[i]} if i in (1, 2, 4) else {}
+        require((event["pc"], event["insn"], event["priv"], event["trap"], event["gpr"],
+                 event["csr_wr"], event["csr_rd"], event["mem"]) ==
+                (pc, word, "M", None, gpr, {0x305: mtvec} if i == 3 else {}, {}, []),
+                f"Sail bootstrap step {i} mismatch")
+    require(sv[len(stub)]["pc"] == target == kv[1]["event_pc_before"], "bootstrap target/start mismatch")
+
+
+def read_kv32_events(path, summary, cfg):
+    text = path.read_text()
+    require(text.endswith("\n"), "DUT trace empty or lacks final JSONL delimiter")
+    counts = [0, 0, 0]
+    events = []
+    flags = ("valid", "insn_valid", "rd_write", "mem_valid", "csr_valid", "csr_read", "csr_write")
+    fields = {"kind": 2, "pc_before": WORD, "pc_after": WORD, "insn": WORD, "rd_addr": 31,
+              "rd_data": WORD, "mem_kind": 5, "mem_addr": WORD, "mem_rmask": 15, "mem_wmask": 15,
+              "mem_rdata": WORD, "mem_wdata": WORD, "csr_addr": 4095, "csr_rdata": WORD, "csr_wdata": WORD,
+              "trap_cause": WORD, "trap_tval": WORD, "mstatus": WORD, "mepc": WORD, "mcause": WORD, "mtval": WORD,
+              **dict.fromkeys(flags, 1)}
+    for index, line in enumerate(text.splitlines()):
+        event = json.loads(line)
+        for field, maximum in fields.items():
+            key = "event_" + field
+            require(type(event.get(key)) is int and 0 <= event[key] <= maximum, f"DUT event {index}: invalid {key}")
+        require(all(type(event.get(k)) is int for k in ("event_order", "epoch", "epoch_start_cycle", "cycle")) and
+                event["event_valid"] == 1 and event["event_order"] == index and event["epoch"] == 0,
+                f"DUT event {index}: invalid validity/order/epoch")
+        require(0 <= event["epoch_start_cycle"] < event["cycle"] <= summary["cycles"], f"DUT event {index}: invalid cycle")
+        if events:
+            require(event["cycle"] > events[-1]["cycle"] and event["epoch_start_cycle"] == events[0]["epoch_start_cycle"],
+                    f"DUT event {index}: nonmonotonic cycle or reset epoch")
+            require(event["event_pc_before"] == events[-1]["event_pc_after"], f"DUT event {index}: discontinuous PC chain")
+        events.append(event)
+        counts[event["event_kind"]] += 1
+    require(events, "no DUT events")
+    require(counts == [summary[key] for key in ("retirements", "exceptions", "interrupts")],
+            f"DUT summary/trace event counts disagree: observed {counts}")
+    require(events[0]["event_pc_before"] == cfg["reset_pc"], "DUT trace does not start at reset PC")
+    tohost = cfg["test_tohost"]
+    require(dut_terminal(events[-1], tohost) and events[-1]["event_mem_wdata"] == summary["tohost_value"] and
+            not any(dut_terminal(ev, tohost) for ev in events[:-1]), "DUT trace does not end at its unique matching tohost store")
+    return events
+
+
+def load_deviations(path):
+    data = json.loads(path.read_text())
+    require(data.get("schema_version") == 2, "unsupported Sail deviation schema")
+    deviations = {}
+    for entry in data["deviations"]:
+        require(set(entry) == {"name", "elf_sha256", "class", "reason", "spec", "signature", "derived"},
+                "invalid Sail deviation record")
+        require(entry["name"] not in deviations and re.fullmatch(r"[0-9a-f]{64}", entry["elf_sha256"]) and
+                all(isinstance(entry[key], str) and entry[key] for key in ("name", "class", "reason", "spec")) and
+                isinstance(entry["derived"], list), "invalid Sail deviation identity/scope")
+        for item in [entry["signature"], *entry["derived"]]:
+            require(set(item) == {"event", "pc", "field", "expected", "actual"} and
+                    type(item["event"]) is int and item["event"] >= 0 and
+                    type(item["pc"]) is int and 0 <= item["pc"] <= WORD and
+                    isinstance(item["field"], str) and item["field"] and item["expected"] != item["actual"] and
+                    not item["field"].startswith(("termination", "trace", "privilege", "pc", "insn", "kind")),
+                    "invalid Sail deviation mismatch")
+        deviations[entry["name"]] = entry
+    return deviations
+
+
+def classify(result, entry):
+    if entry is not None:
+        if result.get("error") or result.get("first_incomparable") or not result.get("termination_matched"):
+            result.update(status="fail", deviation_review="listed deviation did not complete comparison")
+        elif (result["name"] == entry["name"] and result["elf_sha256"] == entry["elf_sha256"] and
+              result["mismatches"] == [entry["signature"], *entry["derived"]]):
+            result.update(status="xfail", deviation_class=entry["class"], deviation_reason=entry["reason"])
+        else:
+            result.update(status="fail", deviation_review=("unexpected pass" if not result["mismatches"] else
+                                                             "ELF or structured signature changed"))
+    elif result.get("error") or result.get("mismatches"):
+        result["status"] = "fail"
+    elif result.get("first_incomparable") or result.get("exclusions"):
+        result["status"] = "partial"
     else:
-        # move the whole phdr table to end of file
-        table = bytes(data[phoff:ph_end]) + new_phdr.ljust(phentsize, b"\0")
-        new_phoff = len(data)
-        data.extend(table)
-        struct.pack_into("<I", data, 28, new_phoff)
-    struct.pack_into("<H", data, 44, phnum + 1)
-    pwrite(base, jal(stub, base))
-    Path(out_path).write_bytes(data)
-    return out_path
+        result["status"] = "pass" if result.get("termination_matched") else "fail"
+    return result
 
 
-def run_case(sail, config, case, run_dir, timeout, cfg):
+def run_case(sail, config, case, run_dir, timeout, cfg, deviation=None):
     name = case["name"]
     directory = Path(case["directory"])
-    result = {"name": name, "status": "fail"}
+    result = {"name": name, "status": "fail", "directory": str(directory)}
     start = time.monotonic()
     try:
         summary = json.loads((directory / "summary.json").read_text())
+        require(summary == case["summary"], "DUT summary differs from recorded summary")
+        require(summary["pipeline_version"] == 2 and summary["exit_status"] == case["returncode"],
+                "DUT pipeline version or process status mismatch")
         if summary["resets"] or summary["fault"] or summary["irq_start"] is not None:
-            result["status"] = "skipped"
-            result["reason"] = "runtime reset / injected fault / IRQ window not reproducible on Sail"
+            result.update(status="skip", reason=EXCLUSIONS["stimulus"])
             return result
-        # Programs that enable mie.MTIE depend on platform time: Sail's CLINT ticks
-        # per instruction and its default mtimecmp=0 raises MTIP immediately, while
-        # the KV32 bench mtimecmp resets to all-ones. Interrupt behavior is covered
-        # by the directed RTL regression and the ACT InterruptsSm suite instead.
-        kv_events = read_kv32_events(directory / "trace.jsonl")
-        # UART aperture faults: Sail has no UART model and its CLINT region covers
-        # these addresses; KV32 PMA faults on unlisted offsets. Covered by the RTL
-        # regression (platform_bad_mmio_*) and ACT; skipped here.
-        uart_lo, uart_hi = cfg["uart_tx_addr"] & ~0xFFF, (cfg["uart_tx_addr"] & ~0xFFF) + 0x1000
-        if any(e["event_kind"] == 1 and uart_lo <= e["event_trap_tval"] < uart_hi for e in kv_events):
-            result["status"] = "skipped"
-            result["reason"] = "UART aperture access fault: no UART in Sail (see EXCLUSIONS)"
-            return result
-        if any(e.get("event_csr_valid") and e["event_csr_write"] and e["event_csr_addr"] == 0x304
-               and e["event_csr_wdata"] & 0x80 for e in kv_events):
-            result["status"] = "skipped"
-            result["reason"] = "enables MTIE: Sail CLINT tick/reset model differs (see EXCLUSIONS)"
-            return result
-        # Branches on mstatus/mip reads diverge because the models' reset values /
-        # live inputs differ; the whole program then takes different paths.
-        nd_reads = set()
-        for e in kv_events:
-            if e.get("event_csr_valid") and e["event_csr_addr"] in (MSTATUS_CSR, MIP_CSR) \
-                    and e.get("event_rd_write"):
-                nd_reads.add(e["event_rd_addr"])
-            elif e.get("event_rd_write"):
-                nd_reads.discard(e["event_rd_addr"])
-            insn = e["event_insn"]
-            if insn & 3 != 3:
-                insn = decompress(insn)
-            if nd_reads and (insn & 0x7F) == 0x63 and \
-                    (((insn >> 15) & 31) in nd_reads or ((insn >> 20) & 31) in nd_reads):
-                result["status"] = "skipped"
-                result["reason"] = "branches on mstatus/mip read: reset/live-input difference (see EXCLUSIONS)"
-                return result
-        limit = summary["retirements"] + summary["exceptions"] + summary["interrupts"]
-        limit = limit * 4 + 64  # headroom for Sail-only timer interrupts and handler paths
-        log = run_dir / (name + ".sail.log")
-        # Sail resets mtvec to 0; KV32 resets it to MTVEC_RESET (spec 7.1 deterministic
-        # reset choice, checked by the RTL regression). Prepend a 3-instruction stub
-        # writing mtvec so both models enter traps at the same vector; the stub's own
-        # retires are dropped from the Sail event stream before comparison.
+        value = summary["tohost_value"]
+        expected_outcome = ("pass", 0) if value == 1 else ("fail", 1)
+        require(type(value) is int and 0 < value <= WORD and
+                (summary["outcome"], summary["exit_status"]) == expected_outcome,
+                "DUT terminal outcome/process/tohost mismatch")
+        require(summary["test_tohost"] == cfg["test_tohost"], "DUT tohost address disagrees with config")
+        trace = directory / "trace.jsonl"
         elf = directory / "program.elf"
-        stub = 5 if cfg["mtvec_reset"] != 0 else 0
-        if stub:
-            elf = prepend_mtvec_stub(elf, run_dir / (name + ".elf"), cfg)
-        command = [str(sail), "--config", str(config), str(elf),
-                   "--trace-instr", "--trace-reg", "--trace-mem", "--trace-csr",
-                   "--trace-exception", "--trace-interrupt", "--trace-step",
-                   "--trace-output", str(log), "--inst-limit", str(limit + stub),
-                   "--disable-trap-loop-detection"]
+        result["elf_sha256"] = sha256(elf)
+        kv_events = read_kv32_events(trace, summary, cfg)
+        boot = None
+        if cfg["mtvec_reset"]:
+            original_elf = elf
+            elf = run_dir / (name + ".elf")
+            boot = prepend_mtvec_stub(original_elf, elf, cfg)
+        log = run_dir / (name + ".sail.log")
+        stub_steps = len(boot[2]) if boot else 0
+        command = [str(sail), "--config", str(config), str(elf), "--trace-instr", "--trace-reg", "--trace-mem",
+                   "--trace-csr", "--trace-exception", "--trace-interrupt", "--trace-step", "--trace-output", str(log),
+                   "--inst-limit", str(len(kv_events) * 4 + 64 + stub_steps), "--disable-trap-loop-detection"]
+        result.update(command=command, sail_elf_sha256=sha256(elf), sail_trace=str(log))
         completed = subprocess.run(command, capture_output=True, text=True, timeout=timeout, check=False)
-        if not log.is_file():
-            result["error"] = "Sail produced no trace: " + completed.stderr.strip()[-300:]
-            return result
-        sail_events = parse_sail(log)[stub:]
-        # KV32 event 0 is the reset jump itself; drop it so both streams start at
-        # the fixture text. Its GPR-free retire carries no other architectural effect.
-        if kv_events and kv_events[0]["event_pc_before"] == cfg["reset_pc"] and kv_events[0]["event_kind"] == 0:
-            kv_events = kv_events[1:]
-        problems, compared, partial = compare_case(kv_events, sail_events, cfg)
-        result["events_compared"] = compared
-        if partial:
-            result["partial"] = "Sail did not rejoin after nondeterministic control flow; " \
-                                "compared events up to divergence only"
-        if problems:
-            result["mismatches"] = problems
+        result["sail_returncode"] = completed.returncode
+        (run_dir / (name + ".sail.console")).write_text(completed.stdout + completed.stderr)
+        require(completed.returncode == 0, f"Sail process exit {completed.returncode}: {completed.stderr.strip()[-300:]}")
+        sail_events = parse_sail(log)
+        if boot:
+            check_bootstrap(kv_events, sail_events, boot, cfg)
         else:
-            result["status"] = "pass"
+            require(sail_events[0]["pc"] == cfg["reset_pc"], "Sail trace does not start at reset PC")
+        pending = next((ev["pending"] for ev in reversed(sail_events[:stub_steps]) if ev["pending"] is not None), 0)
+        result.update(dut_events=len(kv_events), sail_events=len(sail_events), sail_bootstrap_steps=stub_steps,
+                      sail_trace_sha256=sha256(log))
+        result.update(compare_case(kv_events[int(bool(boot)):], sail_events[stub_steps:], cfg,
+                                   bootstrap=kv_events[0] if boot else None, sail_pending=pending,
+                                   tohost_value=summary["tohost_value"]))
+        if result["termination_matched"]:
+            result["sail_tail_events"] = len(sail_events) - stub_steps - result["events_compared"] + int(bool(boot))
     except subprocess.TimeoutExpired:
         result["error"] = f"Sail timeout after {timeout}s"
-    except (OSError, ValueError, KeyError) as error:
+    except (OSError, ValueError, KeyError, TypeError, struct.error, RuntimeError) as error:
         result["error"] = str(error)
     finally:
         result["elapsed_seconds"] = round(time.monotonic() - start, 3)
-    return result
+    return classify(result, deviation)
 
 
 def main():
@@ -540,69 +716,69 @@ def main():
     build_dir = args.build_dir.resolve()
     if build_dir != ROOT / "build" and ROOT / "build" not in build_dir.parents:
         parser.error("--build-dir must be under the repository's build/ directory")
-    report = json.loads(args.results.read_text())
-    cfg = report["config"]
-    cases = [c for c in report["cases"]
-             if c.get("status") == "pass" and "directory" in c and args.filter in c["name"]
-             and not c["name"].startswith(("elf_", "cli_", "watchdog"))]
-    if args.limit:
-        cases = cases[:args.limit]
-    if not cases:
-        parser.error("no comparable cases in results.json")
-    build_dir.mkdir(parents=True, exist_ok=True)
-    run_dir = Path(tempfile.mkdtemp(prefix="sail-diff-", dir=build_dir))
-    # Derive a Sail config with the regression RAM size (shared sail.json is the ACT map).
-    sail_cfg = json.loads(args.config.read_text())
-    for r in sail_cfg["memory"]["regions"]:
-        if int(r["base"]["value"], 16) == cfg["ram_base"]:
-            r["size"]["value"] = hex(cfg["ram_bytes"])
-    config_path = run_dir / "sail.json"
-    config_path.write_text(json.dumps(sail_cfg, indent=2) + "\n")
-    with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
-        results = list(pool.map(lambda c: run_case(args.sail.resolve(), config_path, c,
-                                                   run_dir, args.timeout, cfg), cases))
-    passed = sum(r["status"] == "pass" for r in results)
-    skipped = sum(r["status"] == "skipped" for r in results)
-    deviations = {}
-    for entry in json.loads(DEVIATIONS_PATH.read_text())["deviations"]:
-        for case_name in entry["cases"]:
-            deviations[case_name] = entry
-    for r in results:
-        entry = deviations.get(r["name"])
-        if entry is None:
-            continue
-        if r["status"] == "pass":
-            r["status"] = "fail"
-            r["error"] = "listed known deviation now passes; remove it from sail_diff_deviations.json"
-        elif r["status"] == "fail":
-            joined = "; ".join(r.get("mismatches", [r.get("error", "")]))
-            if entry["signature"] in joined:
-                r["status"] = "known-deviation"
-                r["deviation_class"] = entry["class"]
-                r["deviation_reason"] = entry["reason"]
-    failed = [r for r in results if r["status"] == "fail"]
-    known = [r for r in results if r["status"] == "known-deviation"]
-    out = {
-        "schema_version": 1, "suite": "kv32-sail-diff",
-        "source_results": str(args.results.resolve()),
-        "sail": str(args.sail.resolve()), "sail_config": str(args.config.resolve()),
-        "exclusions": EXCLUSIONS,
-        "total": len(results), "passed": passed, "skipped": skipped, "failed": len(failed),
-        "known_deviations": [{"name": r["name"], "class": r["deviation_class"]} for r in known],
-        "partial_comparisons": sum(1 for r in results if r.get("partial")),
-        "events_compared": sum(r.get("events_compared", 0) for r in results),
-        "cases": results,
-    }
+    if args.limit < 0 or args.jobs < 1 or args.timeout <= 0:
+        parser.error("invalid --limit, --jobs or --timeout")
+    try:
+        report = load_regression_results(args.results, build_dir=build_dir)
+        cfg = report["config"]
+        deviations = load_deviations(DEVIATIONS_PATH)
+        cases, unselected, names = [], [], set()
+        for case in report["cases"]:
+            name = case["name"]
+            require(re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", name) and name not in names,
+                    f"invalid or duplicate DUT case name: {name!r}")
+            names.add(name)
+            if args.filter not in name:
+                reason = "filter"
+            elif case["status"] != "pass" or "directory" not in case or name.startswith(("elf_", "cli_", "watchdog")):
+                reason = "not a completed architectural fixture"
+            elif (name.startswith("calibration_") and name.endswith("_prefix") and case["returncode"] == 3 and
+                  case["summary"]["outcome"] == "timeout" and case["summary"]["tohost_value"] == 0):
+                reason = "intentional request calibration prefix; not expected to reach tohost"
+            elif args.limit and len(cases) >= args.limit:
+                reason = "limit"
+            else:
+                cases.append(case)
+                continue
+            unselected.append({"name": name, "reason": reason})
+        require(cases, "no comparable cases in results.json")
+        sail_cfg = json.loads(args.config.read_text())
+        require(sail_cfg["base"]["xlen"] == 32, "Sail config must be RV32")
+        regions = [region for region in sail_cfg["memory"]["regions"]
+                   if int(region["base"]["value"], 16) == cfg["ram_base"]]
+        require(len(regions) == 1, "Sail config RAM base does not match DUT config")
+        regions[0]["size"]["value"] = hex(cfg["ram_bytes"])
+        sail = args.sail.resolve()
+        sail_hash = sha256(sail)
+        version = subprocess.run([str(sail), "--version"], check=True, text=True, capture_output=True, timeout=args.timeout)
+        require(version.stdout.strip() == "0.16", "Sail text parser requires Sail 0.16")
+        build_dir.mkdir(parents=True, exist_ok=True)
+        run_dir = Path(tempfile.mkdtemp(prefix="sail-diff-", dir=build_dir))
+        config_path = run_dir / "sail.json"
+        config_path.write_text(json.dumps(sail_cfg, indent=2) + "\n")
+        with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+            results = list(pool.map(lambda c: run_case(sail, config_path, c, run_dir, args.timeout, cfg,
+                                                       deviations.get(c["name"])), cases))
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+        parser.error(str(error))
+    count = Counter(r["status"] for r in results)
+    counts = {key: count[key] for key in ("pass", "partial", "skip", "xfail", "fail", "blocked")}
+    incomplete = sum("first_incomparable" in r for r in results)
+    exit_status = int(bool(count["fail"] or count["blocked"] or incomplete or not (count["pass"] or count["xfail"])))
+    out = {"schema_version": 2, "suite": "kv32-sail-diff", "exit_status": exit_status,
+           "source_results": str(args.results.resolve()), "source_results_sha256": sha256(args.results),
+           "sail": str(sail), "sail_version": version.stdout.strip(), "sail_sha256": sail_hash,
+           "sail_config": str(config_path), "sail_config_sha256": sha256(config_path),
+           "exclusions": EXCLUSIONS, "total": len(results), "counts": counts,
+           "incomplete_control_flow_cases": incomplete, "unselected": unselected, "events_compared": sum(r.get("events_compared", 0) for r in results),
+           "retirements_compared": sum(r.get("retirements_compared", 0) for r in results), "cases": results}
     path = run_dir / "results.json"
     path.write_text(json.dumps(out, indent=2) + "\n")
-    for r in failed[:20]:
-        print(f"FAIL {r['name']}: " + "; ".join(r.get("mismatches", [r.get("error", "")]))[:300])
-    for r in known:
-        print(f"KNOWN DEVIATION {r['name']} [{r['deviation_class']}]")
-    print(json.dumps({"results": str(path), "total": len(results), "passed": passed,
-                      "skipped": skipped, "failed": len(failed), "known_deviations": len(known),
-                      "events_compared": out["events_compared"]}))
-    return int(bool(failed))
+    for r in [r for r in results if r["status"] in ("fail", "blocked")][:20]:
+        print(f"{r['status'].upper()} {r['name']}: " + str(r.get("error") or r.get("deviation_review") or r.get("mismatches", [None])[0]))
+    print(json.dumps({"results": str(path), "total": len(results), **counts,
+                      "events_compared": out["events_compared"], "retirements_compared": out["retirements_compared"]}))
+    return exit_status
 
 
 if __name__ == "__main__":

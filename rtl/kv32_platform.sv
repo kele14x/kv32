@@ -30,24 +30,42 @@ module kv32_platform #(
   logic req_valid, req_ready, rsp_valid, rsp_ready;
   mem_req_t req;
   mem_rsp_t rsp;
-  pma_req_t pma;
-  logic pma_valid, pma_allow;
+  pma_req_t if_pma, data_pma;
+  logic if_pma_valid, data_pma_valid, if_pma_allow, data_pma_allow;
   logic irq_msip, irq_mtip;
   logic mmio_req_valid, mmio_req_ready, mmio_rsp_valid, mmio_rsp_ready;
   mem_rsp_t mmio_rsp;
-  logic pending_q, pending_ram_q, route_ram;
-  logic [32:0] ram_end;
+  typedef enum logic [1:0] {TARGET_IDLE, TARGET_ERROR, TARGET_RAM, TARGET_MMIO} target_t;
+  target_t target, pending_q;
+  pma_req_t bus_pma;
+  logic bus_pma_allow, bus_legal;
+  logic [3:0] byte_enables;
+  localparam logic [32:0] RAM_END = {1'b0, RAM_BASE} + {1'b0, RAM_BYTES};
 
-  assign ram_end = {1'b0, RAM_BASE} + {1'b0, RAM_BYTES};
-  assign route_ram = (req.addr >= RAM_BASE) && ({1'b0, req.addr} < ram_end);
-  assign req_ready = !rst && !pending_q && (route_ram ? ram_req_ready : mmio_req_ready);
-  assign ram_req_valid = !rst && !pending_q && req_valid && route_ram;
+  // Recheck the actual bus request, not the earlier IFU/LSU PMA queries.
+  // The wire protocol does not encode LR/SC/AMO: those semantic permission
+  // checks belong to LSU preflight. The fabric sees read, write or fetch.
+  assign bus_pma = '{addr: req.addr, size: req.size,
+                    kind: req.instr ? PMA_FETCH : (req.write ? PMA_STORE : PMA_LOAD)};
+  kv32_pma fabric_pma (.valid(req_valid), .query(bus_pma), .allow(bus_pma_allow));
+  assign byte_enables = ((4'h1 << (1 << req.size)) - 4'h1) << req.addr[1:0];
+  assign bus_legal = bus_pma_allow && !(req.instr && req.write)
+                  && (req.wstrb == (req.write ? byte_enables : 4'h0));
+  assign target = !bus_legal ? TARGET_ERROR :
+                  ((req.addr >= RAM_BASE && {1'b0, req.addr} < RAM_END) ? TARGET_RAM : TARGET_MMIO);
+
+  assign req_ready = !rst && pending_q == TARGET_IDLE &&
+                     (target == TARGET_RAM ? ram_req_ready :
+                      target == TARGET_MMIO ? mmio_req_ready : 1'b1);
+  assign ram_req_valid = !rst && pending_q == TARGET_IDLE && req_valid && target == TARGET_RAM;
   assign ram_req = req;
-  assign mmio_req_valid = !rst && !pending_q && req_valid && !route_ram;
-  assign rsp_valid = !rst && pending_q && (pending_ram_q ? ram_rsp_valid : mmio_rsp_valid);
-  assign rsp = pending_q ? (pending_ram_q ? ram_rsp : mmio_rsp) : mem_rsp_t'('0);
-  assign ram_rsp_ready = !rst && pending_q && pending_ram_q && rsp_ready;
-  assign mmio_rsp_ready = !rst && pending_q && !pending_ram_q && rsp_ready;
+  assign mmio_req_valid = !rst && pending_q == TARGET_IDLE && req_valid && target == TARGET_MMIO;
+  assign rsp_valid = !rst && (pending_q == TARGET_RAM ? ram_rsp_valid :
+                     pending_q == TARGET_MMIO ? mmio_rsp_valid : pending_q == TARGET_ERROR);
+  assign rsp = pending_q == TARGET_RAM ? ram_rsp : pending_q == TARGET_MMIO ? mmio_rsp :
+               '{rdata: '0, error: pending_q == TARGET_ERROR};
+  assign ram_rsp_ready = !rst && pending_q == TARGET_RAM && rsp_ready;
+  assign mmio_rsp_ready = !rst && pending_q == TARGET_MMIO && rsp_ready;
 
   assign mon_req_valid = req_valid;
   assign mon_req_ready = req_ready;
@@ -59,9 +77,11 @@ module kv32_platform #(
   kv32_core #(.TRACE_EN(TRACE_EN)) core (
     .clk, .rst, .irq_msip, .irq_mtip, .irq_meip,
     .req_valid, .req_ready, .req, .rsp_valid, .rsp_ready, .rsp,
-    .pma_valid, .pma, .pma_allow, .event_valid, .trace
+    .if_pma_valid, .if_pma, .if_pma_allow, .data_pma_valid, .data_pma, .data_pma_allow,
+    .event_valid, .trace
   );
-  kv32_pma pma_check (.valid(pma_valid), .query(pma), .allow(pma_allow));
+  kv32_pma fetch_pma (.valid(if_pma_valid), .query(if_pma), .allow(if_pma_allow));
+  kv32_pma data_pma_check (.valid(data_pma_valid), .query(data_pma), .allow(data_pma_allow));
   kv32_mmio mmio (
     .clk, .rst, .req_valid(mmio_req_valid), .req_ready(mmio_req_ready), .req,
     .rsp_valid(mmio_rsp_valid), .rsp_ready(mmio_rsp_ready), .rsp(mmio_rsp),
@@ -71,15 +91,11 @@ module kv32_platform #(
   // Latch the route when a request is accepted; do not select the response source from later request payloads.
   always_ff @(posedge clk) begin
     if (rst) begin
-      pending_q <= 1'b0;
-      pending_ram_q <= 1'b0;
-    end else begin
-      if (req_valid && req_ready) begin
-        pending_q <= 1'b1;
-        pending_ram_q <= route_ram;
-      end else if (rsp_valid && rsp_ready) begin
-        pending_q <= 1'b0;
-      end
+      pending_q <= TARGET_IDLE;
+    end else if (req_valid && req_ready) begin
+      pending_q <= target;
+    end else if (rsp_valid && rsp_ready) begin
+      pending_q <= TARGET_IDLE;
     end
   end
 
@@ -90,11 +106,11 @@ module kv32_platform #(
         else $fatal(1, "A single request must not be sent to two targets");
       assert (!(ram_rsp_ready && mmio_rsp_ready))
         else $fatal(1, "A single response handshake must not consume responses from both targets");
-      assert (!req_valid || !pending_q)
+      assert (!req_valid || pending_q == TARGET_IDLE)
         else $fatal(1, "A new request must not start before the previous transaction completes");
-      assert (!ram_rsp_valid || (pending_q && pending_ram_q))
+      assert (!ram_rsp_valid || pending_q == TARGET_RAM)
         else $fatal(1, "RAM returned a response without a matching request");
-      assert (!mmio_rsp_valid || (pending_q && !pending_ram_q))
+      assert (!mmio_rsp_valid || pending_q == TARGET_MMIO)
         else $fatal(1, "MMIO returned a response without a matching request");
     end
   end

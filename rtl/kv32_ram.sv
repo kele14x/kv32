@@ -16,8 +16,9 @@
 // M20K byte-enable mode.
 
 module kv32_ram #(
-  parameter int unsigned WORDS = 32768,
-  parameter INIT_FILE = ""
+  parameter int unsigned WORDS = kv32_pkg::RAM_BYTES / 4,
+  parameter INIT_FILE = "",
+  parameter logic [31:0] BASE = kv32_pkg::RAM_BASE
 ) (
   input  logic clk,
   input  logic rst,
@@ -28,17 +29,22 @@ module kv32_ram #(
   input  logic rsp_ready,
   output kv32_pkg::mem_rsp_t rsp
 );
-  import kv32_pkg::*;
+  localparam int unsigned ADDR_W = (WORDS > 1) ? $clog2(WORDS) : 1;
+  localparam logic [34:0] LIMIT = {3'b0, BASE} + (35'(WORDS) << 2);
 
-  // req.instr does not affect RAM access; the core selects the requested halfword lane.
-  logic unused_instr;
-  assign unused_instr = req.instr;
-
-  localparam int unsigned ADDR_W = $clog2(WORDS);
+  if (WORDS == 0 || BASE[1:0] != 0 || LIMIT > 35'h1_0000_0000) begin : bad_configuration
+    // An active unresolved instance makes an invalid configuration fail synthesis as well.
+    kv32_ram_requires_aligned_nonempty_32bit_window invalid_configuration();
+  end
 
   (* ramstyle = "M20K" *) logic [31:0] mem [0:WORDS-1];
-  logic pending_q;
-  logic [31:0] rdata_q;
+  logic pending_q, write_q, error_q;
+  logic req_fire, rsp_fire, commit_write, access_legal;
+  logic [34:0] address_end;
+  logic [3:0] lane_mask;
+  logic [ADDR_W-1:0] word_addr, write_addr_q;
+  logic [31:0] rdata_q, wdata_q;
+  logic [3:0] wstrb_q;
 
   initial begin
     if (INIT_FILE != "") $readmemh(INIT_FILE, mem);
@@ -46,24 +52,29 @@ module kv32_ram #(
 
   assign req_ready = !rst && !pending_q;
   assign rsp_valid = !rst && pending_q;
-  // Writes present zero read data (spec 4.1); the mux is outside the M20K.
-  assign rsp = '{rdata: write_q ? 32'b0 : rdata_q, error: 1'b0};
+  assign req_fire = req_valid && req_ready;
+  assign rsp_fire = rsp_valid && rsp_ready;
+  // Writes and rejected requests return zero; the mux is outside the memory.
+  assign rsp.rdata = write_q || error_q ? 32'b0 : rdata_q;
+  assign rsp.error = error_q;
+  assign address_end = {3'b0, req.addr} + (35'd1 << req.size);
+  assign lane_mask = ((4'h1 << (1 << req.size)) - 4'h1) << req.addr[1:0];
+  assign access_legal = req.addr >= BASE && address_end <= LIMIT && req.size <= 2'd2
+                     && (req.size == 2'd0 || (req.size == 2'd1 && !req.addr[0])
+                         || (req.size == 2'd2 && req.addr[1:0] == 2'b00))
+                     && (!req.instr || (!req.write && req.size == 2'd1))
+                     && req.wstrb == (req.write ? lane_mask : 4'h0);
+  assign word_addr = ADDR_W'((req.addr - BASE) >> 2);
+  assign commit_write = rsp_fire && write_q && !error_q;
 
-  logic write_q;
-  logic [ADDR_W-1:0] word_addr;
-  assign word_addr = req.addr[ADDR_W+1:2];
-
-  // Byte-enable writes + registered read: inferable as simple dual-port M20K.
-  // A read returns the complete word; the core extracts lanes (spec 4.3).
+  // Separate synchronous read and byte-enabled write ports; neither the array
+  // nor the read register has a reset. A read snapshots the complete word.
   always_ff @(posedge clk) begin
-    if (req_valid && req_ready) begin
-      if (req.write) begin
-        if (req.wstrb[0]) mem[word_addr][7:0]   <= req.wdata[7:0];
-        if (req.wstrb[1]) mem[word_addr][15:8]  <= req.wdata[15:8];
-        if (req.wstrb[2]) mem[word_addr][23:16] <= req.wdata[23:16];
-        if (req.wstrb[3]) mem[word_addr][31:24] <= req.wdata[31:24];
+    if (req_fire && access_legal && !req.write) rdata_q <= mem[word_addr];
+    if (commit_write) begin
+      for (int lane = 0; lane < 4; lane++) begin
+        if (wstrb_q[lane]) mem[write_addr_q][8*lane +: 8] <= wdata_q[8*lane +: 8];
       end
-      rdata_q <= mem[word_addr];
     end
   end
 
@@ -71,30 +82,25 @@ module kv32_ram #(
     if (rst) begin
       pending_q <= 1'b0;
       write_q <= 1'b0;
-    end else if (req_valid && req_ready) begin
+      error_q <= 1'b0;
+    end else if (req_fire) begin
       pending_q <= 1'b1;
       write_q <= req.write;
-    end else if (rsp_valid && rsp_ready) begin
+      error_q <= !access_legal;
+      if (req.write && access_legal) begin
+        write_addr_q <= word_addr;
+        wdata_q <= req.wdata;
+        wstrb_q <= req.wstrb;
+      end
+    end else if (rsp_fire) begin
       pending_q <= 1'b0;
     end
   end
 
 `ifndef SYNTHESIS
-  logic [1:0] lane;
-  logic [3:0] lane_mask;
-  assign lane = req.addr[1:0];
-  assign lane_mask = ((4'h1 << (1 << req.size)) - 4'h1) << lane;
   always_ff @(posedge clk) begin
-    if (!rst) begin
-      assert (!req_valid || (req.size <= 2'd2
-              && ((req.size == 2'd0) || ((req.size == 2'd1) && !req.addr[0])
-                  || ((req.size == 2'd2) && (req.addr[1:0] == 2'b00)))))
-        else $fatal(1, "kv32_ram: misaligned request");
-      assert (!req_valid || req.wstrb == (req.write ? lane_mask : 4'h0))
-        else $fatal(1, "kv32_ram: wstrb does not match size/lane");
-      assert (!(req_valid && req_ready && rsp_valid && rsp_ready))
-        else $fatal(1, "kv32_ram: same-edge request/response");
-    end
+    assert (!(req_fire && rsp_fire))
+      else $fatal(1, "kv32_ram: same-edge request/response");
   end
 `endif
 endmodule

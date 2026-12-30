@@ -1,9 +1,24 @@
 {
-  "_comment": "Known ACT deviations (spec 10.5: record unsupported/out-of-scope cases, never silently drop failures). Each entry must name the exact ELF and give a reviewed reason. The runner reports these as known-deviation and still records the full failure output; any other failure, or a listed test unexpectedly passing, fails the run.",
+  "_comment": "Known ACT deviations (spec 10.5). Pin the full ELF SHA-256, terminal status, and single reviewed failure record.",
   "deviations": [
     {
       "test": "Sm_mcause-00.elf",
-      "reason": "mcause is WLRL. KV32 spec 7.1 canonicalizes software writes of illegal exception/interrupt codes (exception->0, interrupt->3); Sail 0.16 keeps every written value. Both behaviors are permitted for WLRL fields; ACT4/Sail has no configuration knob for this implementation choice. Verified with a minimal program on both models: write 8 -> KV32 reads 0, Sail reads 8. All legal-code bins in the same test pass.",
+      "elf_sha256": "553cc9a16a1dde17bfeb7ecd8eec28b72f3209a73303277f4309a110f1dcbff6",
+      "returncode": 1,
+      "tohost_value": 3,
+      "failure_record": {
+        "file": "Sm_mcause-00.S",
+        "case": "9",
+        "group": "Sm_mcause_cg",
+        "coverpoint": "cp_mcause_write_exception",
+        "bin": "b_8",
+        "instruction": "0x34231073",
+        "address": "0x80001104",
+        "register": "x6",
+        "actual": "0x00000000",
+        "expected": "0x00000008"
+      },
+      "reason": "For this reviewed ACT4 bin, writing mcause exception code 8 reads 0 on KV32 and 8 on Sail 0.16. The field is WLRL; this exception does not cover other codes, bins, or builds of this ELF.",
       "reviewed": "2026-12-08",
       "spec": "KV32-M1-Design-Spec.md 7.1"
     }

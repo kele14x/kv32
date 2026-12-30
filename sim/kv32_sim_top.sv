@@ -1,5 +1,7 @@
 // Flat simulation interface: C++ drives RAM; MMIO and UART run in RTL.
-module kv32_sim_top (
+module kv32_sim_top #(
+  parameter bit CHECK_TRACE_OFF = 1'b0
+) (
   input logic clk, rst, irq_meip,
   output logic uart_tx,
   output logic req_valid,
@@ -41,7 +43,17 @@ module kv32_sim_top (
   output logic event_csr_read, event_csr_write,
   output logic [31:0] event_csr_rdata, event_csr_wdata,
   output logic [31:0] event_trap_cause, event_trap_tval,
-  output logic [31:0] event_mstatus, event_mepc, event_mcause, event_mtval
+  output logic [31:0] event_mstatus, event_mepc, event_mcause, event_mtval,
+  output logic pipe_redirect, pipe_flush,
+  output logic [31:0] pipe_redirect_pc,
+  output logic pipe_if_req, pipe_if_pma_fault, pipe_if_response, pipe_data_response,
+  output logic [31:0] pipe_if_req_addr, pipe_if_pma_addr,
+  output logic pipe_if_ex, pipe_ex_cm, pipe_memory, pipe_retire, pipe_trap,
+  output logic [31:0] pipe_if_pc, pipe_if_raw, pipe_if_word, pipe_if_tval,
+  output logic pipe_if_insn_valid,
+  output logic [3:0] pipe_if_cause,
+  output logic [31:0] pipe_ex_pc, pipe_ex_raw,
+  output logic pipe_ex_insn_valid
 );
   import kv32_pkg::*;
   mem_req_t req, mon_req;
@@ -64,6 +76,56 @@ module kv32_sim_top (
     .mon_rsp_valid, .mon_rsp_ready, .mon_rsp,
     .event_valid, .trace
   );
+
+  assign pipe_redirect = platform.core.redirect_valid;
+  assign pipe_redirect_pc = platform.core.redirect_pc;
+  assign pipe_flush = platform.core.cm_redirect;
+  assign pipe_if_req = platform.core.ifu_req_valid && platform.core.ifu_req_ready;
+  assign pipe_if_req_addr = platform.core.ifu_req.addr;
+  assign pipe_if_pma_fault = platform.if_pma_valid && !platform.if_pma_allow && !platform.core.ifu_rsp_ready;
+  assign pipe_if_pma_addr = platform.if_pma.addr;
+  assign pipe_if_response = platform.core.ifu_rsp_valid && platform.core.ifu_rsp_ready;
+  assign pipe_data_response = platform.core.lsu_rsp_valid && platform.core.lsu_rsp_ready;
+  assign pipe_if_ex = platform.core.if_ex_valid && platform.core.if_ex_ready;
+  assign pipe_ex_cm = platform.core.ex_cm_valid && platform.core.ex_cm_ready;
+  assign pipe_memory = platform.core.ex_cm.op == CM_OP_LSU && !platform.core.ex_cm.exception.valid;
+  assign pipe_retire = platform.core.commit_stage.retire;
+  assign pipe_trap = platform.core.commit_stage.trap_entry;
+  assign {pipe_if_pc, pipe_if_raw, pipe_if_word, pipe_if_tval, pipe_if_insn_valid, pipe_if_cause} =
+    {platform.core.if_ex.pc, platform.core.if_ex.raw_inst, platform.core.if_ex.inst,
+     platform.core.if_ex.exception.tval, platform.core.if_ex.inst_valid, platform.core.if_ex.exception.cause};
+  assign {pipe_ex_pc, pipe_ex_raw, pipe_ex_insn_valid} =
+    {platform.core.ex_cm.pc, platform.core.ex_cm.raw_inst, platform.core.ex_cm.inst_valid};
+
+  if (CHECK_TRACE_OFF) begin : gen_trace_off
+    logic alt_req_valid, alt_rsp_ready, alt_uart, alt_event;
+    logic alt_mon_req_valid, alt_mon_req_ready, alt_mon_rsp_valid, alt_mon_rsp_ready;
+    mem_req_t alt_req, alt_mon_req;
+    mem_rsp_t alt_mon_rsp;
+    trace_t alt_trace;
+    kv32_platform #(.TRACE_EN(1'b0)) untraced (
+      .clk, .rst, .irq_meip, .uart_tx(alt_uart),
+      .ram_req_valid(alt_req_valid), .ram_req_ready(req_ready), .ram_req(alt_req),
+      .ram_rsp_valid(rsp_valid), .ram_rsp_ready(alt_rsp_ready), .ram_rsp(rsp),
+      .mon_req_valid(alt_mon_req_valid), .mon_req_ready(alt_mon_req_ready), .mon_req(alt_mon_req),
+      .mon_rsp_valid(alt_mon_rsp_valid), .mon_rsp_ready(alt_mon_rsp_ready), .mon_rsp(alt_mon_rsp),
+      .event_valid(alt_event), .trace(alt_trace)
+    );
+    always_ff @(posedge clk) if (!rst) begin
+      assert (alt_trace == trace_t'('0));
+      assert ({alt_req_valid, alt_rsp_ready, alt_uart, alt_event, alt_mon_req_valid,
+               alt_mon_req_ready, alt_mon_rsp_valid, alt_mon_rsp_ready} ==
+              {req_valid, rsp_ready, uart_tx, event_valid, mon_req_valid,
+               mon_req_ready, mon_rsp_valid, mon_rsp_ready});
+      assert (!req_valid || alt_req == req);
+      assert (!mon_req_valid || alt_mon_req == mon_req);
+      assert (!mon_rsp_valid || alt_mon_rsp == mon_rsp);
+      assert (untraced.core.rd_write == platform.core.rd_write);
+      assert (!platform.core.rd_write ||
+              {untraced.core.rd_addr, untraced.core.rd_data} == {platform.core.rd_addr, platform.core.rd_data});
+      assert (!event_valid || untraced.core.commit_stage.arch_pc_q == trace.pc_after);
+    end
+  end
 
   assign event_kind = trace.kind;
   assign event_order = trace.order;

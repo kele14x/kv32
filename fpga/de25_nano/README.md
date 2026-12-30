@@ -1,81 +1,50 @@
-# KV32 on Terasic DE25-Nano (Gate F preparation)
+# KV32 M2 on Terasic DE25-Nano (Gate H preparation)
 
-Target: Terasic DE25-Nano, Altera Agilex 5 SoC FPGA **A5EB013BB23B**,
-Quartus Prime **Pro 25.1+** (Agilex 5 requires Pro; macOS is not supported
-by Quartus — build on Linux/Windows).
+**Gate H is blocked. The generated project is not approved for programming.**
+The QSF retains inherited, unverified location and I/O-standard assignments;
+UART_TX is a placeholder. Do not use them as wiring instructions. Confirm the
+board revision, target device, official schematic/reference QSF and bank supplies
+before correcting or approving assignments. Quartus Fitter/I/O checks, TimeQuest
+50 MHz setup/hold, and authorized hardware tests are still required.
 
-## Files
+The proposed target is the Agilex 5 **A5EB013BB23B** with Quartus Prime Pro on
+Linux/Windows. Preparation and generic simulation/synthesis may run without
+Quartus. Neither validates I/O electrical compatibility or physical timing.
 
-| File | Purpose |
-|---|---|
-| `kv32_de25_top.sv` | Board top: reset synchronizer (KEY[0]), platform (TRACE_EN=0), synthesizable RAM, status LEDs |
-| `kv32_de25.qsf` | Device, source list, pin assignments (Terasic user manual rev B) |
-| `kv32_de25.sdc` | 50 MHz clock, false paths on async keys / slow outputs |
-| `build.py` | Generates config header (UART_DIV=434 ≈ 115200 baud @ 50 MHz) + `firmware.hex`, then runs Quartus |
-| `../../build/fpga/de25_nano/` | Prepared project, generated inputs, firmware and Quartus outputs |
+## Prepared project
 
-Board I/O:
-- `CLOCK1_50` PIN_V16 (50 MHz)
-- `KEY[0]` PIN_C8 = reset (active-low, synchronized, ≥4 clocks)
-- `LEDR[0]` heartbeat, `LEDR[1]` firmware PASS, `LEDR[2]` firmware FAIL (active-low)
-- `UART_TX` → GPIO header pin **PIN_AF12 (placeholder — verify against the
-  board schematic / your wiring before first programming and edit the .qsf)**.
-  Connect a 3.3 V USB-UART adapter; firmware output is 115200 8N1.
+- The board supports only `0x80000000`–`0x8001ffff` (128 KiB), with reset at
+  `0x80000000`, trap entry at `0x80000100`, and `tohost` at `0x80001000`.
+  These constraints do not restrict ordinary simulators or ACT.
+- Board-only timing is 50 MHz (20 ns SDC) with UART divisor 434. The platform
+  and local RAM reset together. RTL relies on configuration initializing the
+  synchronizer and release registers to zero and on a valid clock after
+  configuration. A sampled KEY[0] press restarts the release hold.
+- Logical outputs: LEDR[0] heartbeat, LEDR[1] PASS, LEDR[2] FAIL, active low.
+  Only a successful aligned full-word `tohost` write changes status: 1 is
+  PASS, other nonzero values are FAIL, and 0 clears status. Reset clears LEDs
+  but retains completed RAM writes. This board variant skips external IRQ.
+- Preparation verifies ELF headers, segments, reset/trap entry bytes and linker
+  RAM/stack symbols. It generates the QSF, SDC, RTL config, a complete 32,768-word
+  `firmware.hex`, and `provenance.json` with Gate H status and source/input hashes.
 
-The external interrupt input is tied low on-board. `make fpga-prep` builds
-the **board firmware variant** (`KV32_NO_EXT_IRQ`): step 6 prints
-"ext irq skipped (no board source)" instead of waiting. The bench regression
-always builds the full variant with the MEIP window.
+## Reproduce preparation and digital checks
 
-## Build
+Use an already available GNU cross toolchain with `make fpga-prep`, setting
+`CROSS_COMPILE` if needed. The existing `kv32-toolchains:local` container can
+also run `make fpga-prep` with the repo mounted read/write under `/work/kv32`.
+From the repository root with native Verilator and the existing slang image:
 
-On this machine (prep only):
-```
-make docker-toolchains
-make docker-fpga-prep   # GNU firmware + generated config + firmware.hex
-make syn-check          # host sv2v + separate Yosys Docker image
-```
-
-Docker preparation uses the image's GNU cross toolchain. Native `make fpga-prep`
-needs GNU GCC/binutils on PATH (`CROSS_COMPILE` selects the prefix).
-Preparation writes only to the git-ignored `build/fpga/de25_nano/` directory;
-board firmware is separate from the bench firmware used by `make test`.
-On a Quartus machine, copy the repo including `build/fpga/de25_nano/`:
-```
-cd build/fpga/de25_nano
-quartus_sh --flow compile kv32_de25
-quartus_pgm -c "DE25-Nano [USB-1]" -m jtag -o "p;output_files/kv32_de25.sof"
+```bash
+make fpga-prep FPGA_OUT="$PWD/build/de25-review"
+python3 -B tests/run_platform_review.py --self-test
+python3 -B tests/run_platform_review.py --board-dir "$PWD/build/de25-review" \
+  --out "$PWD/build/de25-review-evidence" --synth
 ```
 
-Expected board behavior after programming: heartbeat on LEDR[0]; firmware
-runs from M20K-initialized RAM; UART prints the demo transcript ending in
-"ext irq skipped (no board source)" + PASS; LEDR[1] lights on PASS.
-
-## Generic synthesis evidence (yosys 0.69 via sv2v, 2026-12-09)
-
-`make syn-check` (no latch inference, `check -assert` clean):
-
-| Config | Cells (generic) | Flip-flops |
-|---|---:|---:|
-| kv32_platform TRACE_EN=1 | 16,023 | 2,803 |
-| kv32_platform TRACE_EN=0 | 15,494 | 2,100 |
-
-TRACE_EN=0 removes ~700 FFs of trace payload (verified pruning).
-
-DE25 top (`kv32_de25_top`, TRACE_EN=0, 128 KiB RAM): with `memory -nomap`
-the RAM stays a 1 Mbit memory with byte-enable write ports + registered
-read (M20K-inferable; ~64 M20K blocks at 512×32). Remaining design: ~108
-FFs outside memories in the hierarchical stat plus core GPR file (2×32×32
-read ports → kept as registers; see spec-review note on GPR reset cost).
-
-These are generic-library numbers for sanity only; authoritative resource
-and timing reports must come from Quartus on the target device.
-
-## Limitations / remaining for Gate F
-
-- Quartus compile, place & route, timing closure at 50 MHz: **not run**
-  (no Quartus on this machine). Pin for UART_TX is a placeholder.
-- Board bring-up, firmware demo on hardware, resource/timing reports:
-  pending hardware access.
-- GPR file is fully reset (spec choice) → register implementation, not
-  M20K; ~1024 FFs. Acceptable on Agilex 5; revisit only if resources demand.
+The review script verifies the prepared source table and digests, simulates
+real firmware with and without randomized init, exercises fault injection and
+response backpressure, and can check the board top in generic Yosys synthesis.
+An inferred byte-enabled RAM with the correct initialization does not establish
+Quartus M20K mapping, resources, pin/bank compatibility, post-configuration POR,
+or physical bring-up. These remain separate Gate H evidence items.
