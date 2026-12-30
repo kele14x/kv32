@@ -2,7 +2,7 @@
 
 This summarizes the current [Dockerfile](Dockerfile), [Makefile](Makefile),
 [firmware build](firmware/Makefile), and pinned upstream test dependencies.
-Firmware compilation and Verilator simulation run inside Docker.
+The default implementation is [KV32 M2](KV32-M2-Design-Spec.md). Native builds and Docker builds are supported. `make test` and `make docker-test` run the in-repository regression, **not** the complete architectural sign-off. For the four Gate G tracks (M1/M2, Sail, riscv-tests and ACT4), use the [current execution brief](KV32-M2-Gate-G-Closure-Task.md). FPGA sign-off is separate.
 
 ## Requirements by workflow
 
@@ -15,7 +15,7 @@ Firmware compilation and Verilator simulation run inside Docker.
 | `make docker-riscv-tests` | Docker host prerequisites below | GNU cross-GCC/binutils, G++, Verilator, Python |
 | `make docker-arch-test` | Docker host prerequisites below | GNU cross-GCC/binutils, G++, Verilator, Sail, ACT4 Python/Ruby dependencies |
 | `make docker-test-elfs` | Docker host prerequisites below | GNU cross-GCC/binutils, Sail, ACT4 Python/Ruby dependencies |
-| `make syn-check` | Python 3, GNU Make, host `sv2v`, Docker and a separately prepared Yosys image | Yosys from `local/eda-tools:arm64`, not the toolchain image |
+| `make syn-check` | Python 3, GNU Make, Docker and either host `sv2v` (default) or host Yosys (`SYN_BACKEND=slang`) | Separate EDA image, not the toolchain image |
 | `make docker-fpga-prep` / FPGA compilation | Docker host prerequisites; Quartus Prime Pro 25.1+ on the compilation/programming machine | GNU cross-GCC/binutils and Python for preparation |
 
 ## Docker environment
@@ -92,7 +92,7 @@ Run from the repository root:
 
 ```sh
 make docker-toolchains          # initializes submodules and builds the image
-make docker-test                # full regression with GNU-built firmware
+make docker-test                # in-repository regression, not Gate G
 make docker-firmware            # GNU firmware build and image audit
 make docker-fpga-prep           # board firmware and FPGA input generation
 make docker-test-elfs           # builds both upstream suites' ELFs
@@ -113,17 +113,13 @@ by itself imply a passing architectural regression. See [ACT4 documentation](arc
 
 ## Build outputs
 
-Docker regression outputs use `build/docker/`; bench firmware is written to
-`build/firmware/bench/`, and FPGA preparation writes to `build/fpga/de25_nano/`.
-Resolved simulator/compiler versions are recorded in `build/docker/tool_versions.json`.
+Docker defaults to `build/docker/`, with `firmware/bench/` and `fpga/de25_nano/` beneath that directory. Native preparation defaults to `build/firmware/bench/` and `build/fpga/de25_nano/`. Override `DOCKER_BUILD_DIR`, `BUILD_DIR`, `FIRMWARE_OUT` and `FPGA_OUT` as appropriate, keeping all outputs under `build/` and different configurations separate. Consult each run's `tool_versions.json` and simulator build manifest.
+
+For direct native Sail replay, use `make sail-diff BUILD_DIR="$B" RESULTS_JSON="$RESULTS_JSON"` with the exact result from `make test` in the same build directory and execution environment. `make deps-init` initializes Git dependencies only; it does not install the native Sail 0.16 executable. See [architecture tests](arch-test/README.md).
 
 ## Optional synthesis and FPGA tools
 
-- `make syn-check` requires **host sv2v** and a separate Docker image providing
-  `/opt/eda/yosys/bin/yosys`. The default is `local/eda-tools:arm64`; override with
-  `DOCKER_IMAGE`. The repository does not define that image's base or build recipe,
-  and it is not built by `make docker-toolchains`. Existing synthesis evidence
-  used **Yosys 0.69**.
+- `make syn-check` defaults to host `sv2v` and Yosys in a separate Docker image (`DOCKER_IMAGE`, default `local/eda-tools:arm64`). `SYN_BACKEND=slang` uses `read_slang` in that image and host Yosys. Neither backend establishes target-device timing. `make docker-toolchains` does not build the EDA image.
 - `make docker-fpga-prep` uses the image's Python, Make and GNU cross toolchain.
 - Full DE25-Nano compilation/programming requires **Quartus Prime Pro 25.1+**
   (`quartus_sh`, `quartus_pgm`) on a supported Linux/Windows machine. Quartus does

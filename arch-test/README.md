@@ -1,8 +1,6 @@
 # KV32 ACT4 architectural tests
 
-Runs the official RISC-V Architectural Certification Tests (ACT4) against the
-KV32 Verilator simulator. Expected results come from the Sail reference model,
-so this is evidence independent of the in-repository Python oracle.
+ACT4 runs Sail-generated self-checking ELFs on the M2 Verilator simulator. It is distinct from direct Sail trace comparison. [Gate G](../KV32-M2-Gate-G-Closure-Task.md) also requires a deterministic M1/M2 comparison and upstream ISA runs both with and without stalls. Neither `make test` nor successful ELF generation signs off Gate G.
 
 ## Pinned external dependencies
 
@@ -28,9 +26,10 @@ Environment notes (macOS):
 
 ## Files
 
-- `kv32-rv32ia.yaml` — UDB description of the DUT (extensions and parameters,
-  each tied to a KV32-M1-Design-Spec.md section).
-- `sail.json` — Sail configuration matching the same implementation choices.
+Configuration files live under `kv32-rv32ia/`.
+
+- `kv32-rv32ia.yaml` — UDB description of the DUT and inherited M1 ISA choices.
+- `sail.json` — reference configuration. Check privilege modes, CSR rules, reservations and MMIO against the [M2 contract](../KV32-M2-Design-Spec.md); equivalence is not assumed.
 - `rvmodel_macros.h` — termination (tohost word), UART console, CLINT addresses,
   and MEIP set/clear through a testbench control word.
 - `link.ld` — 16 MiB RAM at 0x8000_0000; the top 256 bytes are reserved for the
@@ -51,7 +50,7 @@ make docker-toolchains       # initialize submodules and build kv32-toolchains:l
 make docker-test             # full in-repository regression with GNU-built firmware
 make docker-firmware        # compile and audit bare-metal firmware
 make docker-test-elfs        # compile riscv-tests and all applicable ACT4 tests
-make docker-riscv-tests      # compile and run the upstream RV32I/A machine tests
+make docker-riscv-tests      # compile and run the selected RV32I/A/C and machine tests
 make docker-arch-test        # compile and run ACT4 on the Verilator simulator
 ```
 
@@ -71,47 +70,21 @@ No native cross compiler, Ruby, uv, or Sail installation is required for these t
 
 Outputs persist in the git-ignored `build/docker/` directory by default.
 Override with `DOCKER_BUILD_DIR="$PWD/build/custom-docker"`; the container sees
-it as `/work/kv32/build/docker`.
+it as `/work/kv32/build/custom-docker`.
 ISA ELFs and their manifest are under `riscv-tests/`; ACT4 ELFs are under
-`act/act-work/kv32-rv32ia/elfs/`. Containers run as the invoking user's UID/GID.
+`act/act-work/generate-*/kv32-rv32ia/elfs/`. Use the exact directory printed by the current run. Containers run as the invoking user's UID/GID.
 `EXTENSIONS=I` narrows ACT4 builds; `RISCV_TESTS_ARGS="--filter rv32ua"` narrows
 ISA execution. `TOOLCHAIN_IMAGE` selects a different image tag and
 `DOCKER_BUILD_ARGS` passes optional image build flags. Build the image again
 after changing the pinned ACT4 submodule.
 
-The image contains ACT4's virtual environment so a macOS `.venv` in the mounted
-submodule is never used. ACT4 generation can write generated tests in its
-submodule; configuration and results stay in `build/docker/`.
-UDB's binary dependencies are installed in the image under `/opt/udb-cache`,
-so runtime containers do not need to download them.
-
-On this workstation's current network, GitHub's release host resolves to an
-unreachable address. The verified build used a container-only DNS override:
-
-```sh
-make docker-toolchains DOCKER_BUILD_ARGS='--add-host=release-assets.githubusercontent.com:185.199.108.133'
-```
-
-This does not change host DNS settings or disable TLS verification. Omit the
-override on networks with working DNS; verify the address before reusing it.
-
-GNU compiles and runs all 65 selected ISA tests (plus five documented skips),
-including `rv32uc` and `rv32mi-p-ma_fetch`. KV32 implements integer RV32C and its
-ELF loader accepts `EF_RISCV_RVC`; unsupported float/RVE/TSO flags remain rejected.
-No upstream source or ELF flags are modified to bypass validation.
-
-ACT4 uses compressed instructions in its trap harness. The KV32 UDB and Sail
-configurations enable C/Zca, so these instructions and ELF flags are supported.
-`make docker-arch-test EXTENSIONS=Zca` passes all 26 compressed architectural tests
-with the GNU image and Sail-generated expectations. The earlier 96-pass ACT4
-result below was obtained with Clang, not this GNU image;
-current execution claims must use the per-run JSON results.
+The image includes the ACT4 environment and UDB cache. The Makefile verifies the pinned ACT checkout and runs generation in a fresh source archive under `ACT_WORKDIR`, not in the submodule itself. Use a fresh output directory per run. The ELF loader accepts `EF_RISCV_RVC`; do not patch upstream sources or flags to bypass validation. Filtered or ELF-only runs are not full-suite results.
 
 ## Running natively
 
-```
-make arch-test-elfs   # generate self-checking ELFs (Sail computes expected results)
-make arch-test        # build the ACT-configuration simulator and run all ELFs
+```sh
+make arch-test        # generate ELFs, build the ACT-specific simulator and run the suite
+# Alternative for generation only: make arch-test-elfs
 ```
 
 Install a host-native GCC 15+ toolchain providing `riscv32-unknown-elf-gcc` and
@@ -121,46 +94,21 @@ Firmware and riscv-tests use GNU GCC/binutils as well. Use `make docker-firmware
 and `make docker-test` to avoid installing a cross compiler on the host.
 The unmodified upstream riscv-tests flow uses GNU tools.
 
-Optional: `EXTENSIONS=I`, `DEPS_DIR=...`, `BUILD_DIR=...`.
-A test passes only when the tohost store reports pass AND the pin-decoded UART
-console contains the ACT `TEST PASSED` line.
+`make arch-test` already generates its own fresh ELFs; running `arch-test-elfs` first is unnecessary. Optional: `EXTENSIONS=I`, `DEPS_DIR=...`, `BUILD_DIR=...`. An ACT pass requires successful process exit, a matching M2 summary with `tohost=1` and the expected pin-decoded UART success record. An older `Sm_mcause-00.elf` deviation is not permission to exempt new ELFs by name. Review the actual failure signature, test identity and `mcause` contract.
 
 ## Sail differential test (`make sail-diff`)
 
-`tests/run_sail_diff.py` replays the regression fixtures of the latest
-`make test` in the same BUILD_DIR on Sail 0.16 and compares architectural
-events (pc/insn, GPR write-back, RAM effects, trap cause/tval) — events, not
-cycles (spec 10.2). The Sail config is derived from `kv32-rv32ia/sail.json`
-with the regression RAM size; deny regions model the KV32 PMA so unmapped
-accesses fault identically. A small mtvec-init stub is prepended to each ELF
-because Sail resets mtvec to 0 (KV32: MTVEC_RESET, spec 7.1).
+This is a separate native replay of an explicit, successful M2 regression. Use the same checkout, execution environment and `BUILD_DIR` for both steps. The default native `SAIL_DIR` is `deps/sail-0.16`; `make deps-init` does not install it.
 
-Every excluded field and skipped case class is listed in the script's
-EXCLUSIONS and in each results.json: counters/mtime/mip (tick-model
-differences), mstatus reset value, UART (no Sail model), MTIE-enabled and
-mstatus/mip-branching programs, runtime resets/faults/IRQ windows.
-`tests/sail_diff_deviations.json` records reviewed spec-permitted divergences
-(mcause WLRL canonicalization; LR/SC reservation clearing on trap/MRET,
-spec 9.2). A listed case must fail only with its stated signature; any other
-failure — or a listed case passing — fails the run.
+```bash
+mkdir -p build
+B=$(mktemp -d "$PWD/build/sail-XXXXXXXX")
+make test BUILD_DIR="$B" FIRMWARE_OUT="$B/firmware"
+# Set RESULTS_JSON to the exact results.json printed by this run.
+make sail-diff BUILD_DIR="$B" RESULTS_JSON="${RESULTS_JSON:?set the current results path}"
+```
 
-Result (2026-12-09, regression run of 1883 cases): 1813 comparable cases,
-**1154 pass, 639 documented skips, 20 known deviations, 0 unexpected
-failures; 117,746 events compared.**
-
-## Results (2026-12-08)
-
-97 selected tests: I 39, Sm 27, InterruptsSm 8, Exceptions 6, Zaamo 9,
-Zalrsc 2, Zicsr 6.
-
-**96 pass, 1 known deviation, 0 unexpected failures.**
-
-Known deviation: `Sm_mcause-00.elf` — `mcause` is a WLRL field. KV32 spec 7.1
-canonicalizes software writes of illegal codes (exception→0, interrupt→3);
-Sail 0.16 preserves every written value and ACT4 has no knob for this choice.
-Both behaviors are legal; verified with a minimal program on both models.
-The full failure output is retained in each results.json. Any other failure —
-or this test starting to pass — fails the run.
+Keep the simulator, build manifest, report seal, per-case ELF, summary and Trace together. Do not select a report by modification time or transplant it between builds. Compare events rather than cycles; record skipped inputs, partial coverage and any termination divergence separately. A startup stub that changes guest-visible RAM is not proof of an identical initial image. Check the [Gate G requirements](../KV32-M2-Gate-G-Closure-Task.md) before interpreting the run. Historical M1 counts are not M2 acceptance criteria.
 
 ## Upstream riscv-tests (`make riscv-tests`)
 
@@ -185,8 +133,8 @@ subdirectory. To isolate toolchains, use e.g. `BUILD_DIR="$PWD/build/gcc"`.
 `make riscv-tests-elfs` only compiles; `RISCV_TESTS_ARGS="--filter rv32ua"`
 limits execution to matching test names.
 
-The runner builds physical (`-p-`) RV32I, RV32A and applicable machine tests
-with the unmodified upstream `env/p` and linker script, using RV32IA+Zicsr,
+The runner builds physical (`-p-`) RV32I, RV32A, RV32C and applicable machine tests
+with the unmodified upstream `env/p` and linker script, using RV32IA+Zicsr (RV32IAC+Zicsr for `rv32uc`),
 ILP32 and no linker relaxation (`gp` holds the upstream test number).
 It obtains each ELF's `tohost` address from GNU nm. Pass requires simulator
 exit 0, a passing summary, and a retired `tohost=1` store; no UART output is
@@ -200,8 +148,6 @@ execute in KV32's machine-only mode; upstream feature checks skip U/S-dependent
 branches. `scall` uses the environment's ECALL interception and does not execute
 its local handler's `mepc` checks.
 
-Verified on 2026-12-11: **64 pass, 5 documented skips, 0 failures**, both
-without stalls and with seed 7 / request stalls 3 / response stalls 5.
-The existing `make test` regression also passed all 1,885 cases.
+Use each run's manifest and `results.json` to establish coverage. Zero-wait and stalled runs must identify the same simulator and test inputs when used as a pair. The `rv32uc` group uses `rv32iac_zicsr`.
 
 Runner unit tests: `python3 -m unittest discover -s tests -p 'test_riscv_tests.py'`.

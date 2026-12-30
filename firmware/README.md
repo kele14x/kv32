@@ -1,13 +1,13 @@
-# KV32 M1 bare-metal boot firmware
+# KV32 bare-metal boot firmware
 
-Spec 3.3 (boot layout / software ABI) and the 10.4 "Boot/software" test row.
+The default [M2 core](../KV32-M2-Design-Spec.md) inherits the boot ABI from [M1 §3.3](../KV32-M1-Design-Spec.md). The current `link.ld` places a 16-byte-aligned 8 KiB stack above BSS, not at the RAM limit required by that ABI. This is a tracked discrepancy, not evidence of a stack overflow. See the [Gate G task](../KV32-M2-Gate-G-Closure-Task.md).
 Cross-compiled with GNU GCC (`-march=rv32iac_zicsr -mabi=ilp32`), linked with GNU ld.
 
 ## Build and run
 
 ```sh
 make docker-toolchains
-make docker-firmware   # builds build/firmware/bench/kv32-firmware.elf + image audit
+make docker-firmware   # defaults to build/docker/firmware/bench/kv32-firmware.elf + audit
 make docker-test       # regression includes firmware_boot / firmware_boot_stalled
 ```
 
