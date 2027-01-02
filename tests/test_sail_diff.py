@@ -454,6 +454,31 @@ class RunnerCLITests(unittest.TestCase):
         self.assertEqual(1, report["counts"]["pass"])
         self.assertTrue(report["cases"][0]["termination_matched"])
 
+    def test_elf_entry_width_selected_while_malformed_excluded(self):
+        self.fixture("elf_entry_width_16")
+        directory = self.results_dir / "elf_bad_magic"
+        directory.mkdir()
+        elf = directory / "program.elf"
+        elf.write_bytes(b"not an elf")
+        trace, summary_path = directory / "trace.jsonl", directory / "summary.json"
+        command = [str(self.sim), "--elf", str(elf), "--summary", str(summary_path), "--trace", str(trace)]
+        invocation = provenance.Invocation(command, self.build)
+        summary = dict(invocation.params, pipeline_version=2, schema_version=1, run_id=invocation.run_id,
+                       build_id=self.build.manifest["build_id"], exit_status=2, clock_hz=CFG["clock_hz"],
+                       uart_div=CFG["uart_div"], resets=0, outcome="error", tohost_value=0,
+                       retirements=0, exceptions=0, interrupts=0, cycles=0)
+        trace.write_text("")
+        summary_path.write_text(json.dumps(summary))
+        invocation.validate(2)
+        self.cases.append({"name": "elf_bad_magic", "directory": str(directory), "status": "pass", "summary": summary,
+                           "returncode": 2, "command": command, "invocation": invocation.evidence()})
+        code, report = self.cli()
+        self.assertEqual(0, code, report)
+        self.assertEqual(["elf_entry_width_16"], [row["name"] for row in report["cases"]])
+        self.assertEqual(1, report["counts"]["pass"])
+        self.assertEqual([{"name": "elf_bad_magic", "reason": "not a completed architectural fixture"}],
+                         report["unselected"])
+
     def test_real_cli_negative_matrix(self):
         expected = {"bad_address": "mem.read.address", "sail_no_terminal": "trace.sail_exhausted",
                     "sail_non_m": "privilege", "bad_count": "summary/trace event counts disagree",

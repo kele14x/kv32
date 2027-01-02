@@ -253,7 +253,23 @@ arch-test-elfs arch-test:
 		git -C "$(ARCH_TEST_DIR)" archive --output="$$run/source.tar" "$(ACT_REVISION)"; \
 		tar -xf "$$run/source.tar" -C "$$src"; \
 		$(PYTHON) "$(ROOT)/tests/run_arch_tests.py" --build-dir "$(ACT_BUILD_DIR)" --act-dir "$$src" --write-act-archive-manifest "$$run/source-manifest.json"; \
-		(cd "$$src" && PATH="$(ACT_PATH)" $(ACT_GENERATE)); \
+		src_real=$$(cd "$$src" && pwd -P); cfg_real=$$(cd "$(ACT_CONFIG)" && pwd -P); \
+		real_gcc=$$(PATH="$(ACT_PATH)" command -v "$(CROSS_COMPILE)gcc"); \
+		mkdir "$$run/repro-bin" "$$run/repro-tmp"; \
+		repro_tmp=$$(cd "$$run/repro-tmp" && pwd -P); \
+		printf '%s\n' '#!/bin/sh' \
+			'compile=0' \
+			'for arg in "$$@"; do case "$$arg" in -o|-o*) compile=1 ;; esac; done' \
+			'if [ "$$compile" = 1 ]; then' \
+			"  tmp=\$$(mktemp -d \"$$repro_tmp/gcc-XXXXXXXX\") || exit 1" \
+			'  trap "rm -rf \"$$tmp\"" EXIT INT TERM' \
+			"  \"$$real_gcc\" -fdebug-prefix-map=\"$$src_real=/kv32-act-src\" -Wa,--debug-prefix-map=\"$$src_real=/kv32-act-src\" -fdebug-prefix-map=\"$$cfg_real=/kv32-act-cfg\" -Wa,--debug-prefix-map=\"$$cfg_real=/kv32-act-cfg\" -fdebug-prefix-map=\"\$$tmp=/kv32-act-tmp\" -Wa,--debug-prefix-map=\"\$$tmp=/kv32-act-tmp\" -dumpdir \"\$$tmp/\" -save-temps \"\$$@\"" \
+			'  rc=$$?; rm -rf "$$tmp"; exit "$$rc"' \
+			'fi' \
+			"exec \"$$real_gcc\" \"\$$@\"" \
+			> "$$run/repro-bin/$(CROSS_COMPILE)gcc"; \
+		chmod +x "$$run/repro-bin/$(CROSS_COMPILE)gcc"; \
+		(cd "$$src" && PATH="$$run/repro-bin:$(ACT_PATH)" $(ACT_GENERATE)); \
 		printf 'ACT ELF directory: %s/kv32-rv32ia/elfs\n' "$$work"; \
 		if test "$@" = arch-test; then \
 			$(MAKE) build PLATFORM_CONFIG="$(ACT_CONFIG)/platform.json" BUILD_DIR="$(ACT_BUILD_DIR)"; \

@@ -24,6 +24,12 @@ from run_m1_m2_diff import EXCLUDED_OPTIONS, EXCLUSIONS, SAFE_OPTIONS, load_json
 ROOT = Path(__file__).resolve().parents[1]
 M1 = provenance.M1_REVISION
 DEFAULT_CONFIG = ROOT / "config/platform.json"
+M2_CALIBRATED_M1_SKIPS = {
+    "csr_mcycle_low_write_at_carry": (
+        "fixture embeds M2-calibrated mcycle carry delta in guest self-check; "
+        "M1 cycle timing intentionally fails tohost"
+    ),
+}
 TRACKS = ("unit", "lint", "regression", "m1-m2", "sail", "upstream-zero", "upstream-stalled", "act4")
 COUNTS = ("pass", "partial", "skip", "xfail", "fail", "blocked")
 ERRORS = (OSError, ValueError, KeyError, TypeError, AssertionError, subprocess.SubprocessError)
@@ -117,7 +123,11 @@ class FixtureReplay(regression.Runner):
         allowed = SAFE_OPTIONS | set().union(*EXCLUDED_OPTIONS.values())
         require(not flags - allowed, f"{name}: unknown replay options {sorted(flags - allowed)}")
         skips = {k: EXCLUSIONS[k] for k, fields in EXCLUDED_OPTIONS.items() if fields & flags}
+        manifest_skip = M2_CALIBRATED_M1_SKIPS.get(name)
         item = {"name": name, "elf": path, "args": options, "expect_tohost": expected}
+        if manifest_skip:
+            skips["manifest"] = manifest_skip
+            item["skip_reason"] = manifest_skip
         self.cases.append(item)
         self.decisions[name] = {"selection": "declared-skip" if skips else "compare",
                                 "reason": skips or "completed fixture; dynamic samples are classified by the comparator",
@@ -393,10 +403,15 @@ def run_tracks(ledger, args):
     compiler_missing = executable_missing((args.cross_compile + tool for tool in ("gcc", "objdump", "nm", "readelf")),
                                           ledger.env)
     reference_missing = executable_missing((sail,), ledger.env)
-    for label, cmd in (("make", [args.make, "--version"]), ("verilator", [args.verilator, "--version"]),
-                       ("cxx", [args.cxx, "--version"]), ("gcc", [args.cross_compile + "gcc", "--version"]),
-                       ("sail", [sail, "--version"]), ("act", ["act", "--version"]), ("ruby", ["ruby", "--version"])):
-        ledger.command("version-" + label, cmd, missing=executable_missing(cmd[:1], ledger.env))
+    for label, cmd, needed in (("make", [args.make, "--version"], args.make),
+                               ("verilator", [args.verilator, "--version"], args.verilator),
+                               ("cxx", [args.cxx, "--version"], args.cxx),
+                               ("gcc", [args.cross_compile + "gcc", "--version"], args.cross_compile + "gcc"),
+                               ("sail", [sail, "--version"], sail),
+                               ("act", [sys.executable, "-c",
+                                        "import importlib.metadata as m; print('act', m.version('act'))"], "act"),
+                               ("ruby", ["ruby", "--version"], "ruby")):
+        ledger.command("version-" + label, cmd, missing=executable_missing([needed], ledger.env))
     run_unit(ledger, make)
     ledger.command("lint", [*make_native, "lint"], missing=sim_missing)
     ledger.track("lint", ("lint",))
@@ -716,6 +731,25 @@ class Controls(unittest.TestCase):
                 replay.timings[name] = None
                 replay.with_oracle(name, regression.fixture(cfg, code))
                 self.assertEqual(replay.cases[-1]["expect_tohost"], expected)
+
+    def test_m2_calibrated_carry_fixture_marked_declared_skip(self):
+        cfg = regression.Config.load(DEFAULT_CONFIG)
+        replay = FixtureReplay.__new__(FixtureReplay)
+        replay.cfg = cfg
+        replay.timings, replay.original, replay.decisions, replay.cases = {}, {}, {}, []
+        for name, expect_skip in (("csr_mcycle_low_write_at_carry", True), ("ordinary_fixture", False)):
+            with self.subTest(name=name):
+                replay.results = [{"name": name, "status": "pass"}]
+                replay.original[name] = {"command": [None] * 7,
+                                         "invocation": {"elf": {"path": "program.elf"}}}
+                replay.selection(name, 1, "test")
+                if expect_skip:
+                    self.assertEqual(replay.decisions[name]["selection"], "declared-skip")
+                    self.assertEqual(replay.cases[-1]["skip_reason"], M2_CALIBRATED_M1_SKIPS[name])
+                    self.assertIn("manifest", replay.decisions[name]["reason"])
+                else:
+                    self.assertEqual(replay.decisions[name]["selection"], "compare")
+                    self.assertNotIn("skip_reason", replay.cases[-1])
 
     def test_no_old_or_ambiguous_result_paths(self):
         with tempfile.TemporaryDirectory() as tmp:

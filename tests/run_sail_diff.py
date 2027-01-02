@@ -1057,7 +1057,8 @@ def main():
             names.add(name)
             if args.filter not in name:
                 reason = "filter"
-            elif case["status"] != "pass" or "directory" not in case or name.startswith(("elf_", "cli_", "watchdog")):
+            elif (case["status"] != "pass" or "directory" not in case or name.startswith(("cli_", "watchdog")) or
+                  (name.startswith("elf_") and case.get("returncode") not in (0, 1))):
                 reason = "not a completed architectural fixture"
             elif (name.startswith("calibration_") and name.endswith("_prefix") and case["returncode"] == 3 and
                   case["summary"]["outcome"] == "timeout" and case["summary"]["tohost_value"] == 0):
