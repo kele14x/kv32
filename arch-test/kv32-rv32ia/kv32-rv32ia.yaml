@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # UDB architecture configuration for KV32 M1. Every value follows
-# KV32-M1-Design-Spec.md (section numbers in comments) and the RTL in rtl/.
+# docs/kv32-m1-design-spec.md (section numbers in comments) and the RTL in rtl/.
 ---
 $schema: config_schema.json#
 kind: architecture configuration

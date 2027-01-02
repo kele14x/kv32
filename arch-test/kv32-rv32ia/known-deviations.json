@@ -20,7 +20,7 @@
       },
       "reason": "For this reviewed ACT4 bin, writing mcause exception code 8 reads 0 on KV32 and 8 on Sail 0.16. The field is WLRL; this exception does not cover other codes, bins, or builds of this ELF.",
       "reviewed": "2027-01-02",
-      "spec": "KV32-M1-Design-Spec.md 7.1"
+      "spec": "docs/kv32-m1-design-spec.md 7.1"
     }
   ]
 }

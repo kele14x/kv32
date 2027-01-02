@@ -1,6 +1,6 @@
 # KV32 bare-metal boot firmware
 
-The default [M2 core](../KV32-M2-Design-Spec.md) inherits the boot ABI from [M1 §3.3](../KV32-M1-Design-Spec.md): reset initializes `sp` to the 16-byte-aligned RAM limit (`0x80020000` on the default platform).
+The default [M2 core](../docs/kv32-m2-design-spec.md) inherits the boot ABI from [M1 §3.3](../docs/kv32-m1-design-spec.md): reset initializes `sp` to the 16-byte-aligned RAM limit (`0x80020000` on the default platform).
 Cross-compiled with GNU GCC (`-march=rv32iac_zicsr -mabi=ilp32`), linked with GNU ld.
 
 ## Build and run

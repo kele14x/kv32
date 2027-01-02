@@ -1,8 +1,8 @@
 # KV32 tools and environment requirements
 
-This summarizes the current [Dockerfile](Dockerfile), [Makefile](Makefile),
-[firmware build](firmware/Makefile), and pinned upstream test dependencies.
-The default implementation is [KV32 M2](KV32-M2-Design-Spec.md). Native builds and Docker builds are supported. `make test` and `make docker-test` run the in-repository regression, **not** the complete architectural sign-off. For the four Gate G tracks (M1/M2, Sail, riscv-tests and ACT4), use the [current execution brief](KV32-M2-Gate-G-Closure-Task.md). FPGA sign-off is separate.
+This summarizes the current [Dockerfile](../Dockerfile), [Makefile](../Makefile),
+[firmware build](../firmware/Makefile), and pinned upstream test dependencies.
+The default implementation is [KV32 M2](kv32-m2-design-spec.md). Native builds and Docker builds are supported. `make test` and `make docker-test` run the in-repository regression, **not** the complete architectural sign-off. For the four Gate G tracks (M1/M2, Sail, riscv-tests and ACT4), use the [current execution brief](kv32-m2-gate-g-closure-task.md). FPGA sign-off is separate.
 
 ## Requirements by workflow
 
@@ -109,13 +109,13 @@ and `RISCV_TESTS_ARGS`.
 KV32 implements integer RV32C and accepts the `EF_RISCV_RVC` ELF flag. The
 upstream ISA regression includes `rv32uc` and mixed-width fetch tests; unsupported
 float/RVE/TSO ELF flags remain rejected. Successful ACT4 ELF compilation does not
-by itself imply a passing architectural regression. See [ACT4 documentation](arch-test/README.md).
+by itself imply a passing architectural regression. See [ACT4 documentation](../arch-test/README.md).
 
 ## Build outputs
 
 Docker defaults to `build/docker/`, with `firmware/bench/` and `fpga/de25_nano/` beneath that directory. Native preparation defaults to `build/firmware/bench/` and `build/fpga/de25_nano/`. Override `DOCKER_BUILD_DIR`, `BUILD_DIR`, `FIRMWARE_OUT` and `FPGA_OUT` as appropriate, keeping all outputs under `build/` and different configurations separate. Consult each run's `tool_versions.json` and simulator build manifest.
 
-For direct native Sail replay, use `make sail-diff BUILD_DIR="$B" RESULTS_JSON="$RESULTS_JSON"` with the exact result from `make test` in the same build directory and execution environment. `make deps-init` initializes Git dependencies only; it does not install the native Sail 0.16 executable. See [architecture tests](arch-test/README.md).
+For direct native Sail replay, use `make sail-diff BUILD_DIR="$B" RESULTS_JSON="$RESULTS_JSON"` with the exact result from `make test` in the same build directory and execution environment. `make deps-init` initializes Git dependencies only; it does not install the native Sail 0.16 executable. See [architecture tests](../arch-test/README.md).
 
 ## Optional synthesis and FPGA tools
 
@@ -123,4 +123,4 @@ For direct native Sail replay, use `make sail-diff BUILD_DIR="$B" RESULTS_JSON="
 - `make docker-fpga-prep` uses the image's Python, Make and GNU cross toolchain.
 - Full DE25-Nano compilation/programming requires **Quartus Prime Pro 25.1+**
   (`quartus_sh`, `quartus_pgm`) on a supported Linux/Windows machine. Quartus does
-  not support macOS. See [FPGA documentation](fpga/de25_nano/README.md).
+  not support macOS. See [FPGA documentation](../fpga/de25_nano/README.md).

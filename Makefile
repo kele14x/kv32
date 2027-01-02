@@ -86,7 +86,7 @@ help:
 		'ACT_JOBS'               '$(ACT_JOBS)' \
 		'EXTENSIONS'             'Limit ACT4 extensions, for example EXTENSIONS=I' \
 		'RISCV_TESTS_ARGS'       'Pass runner options, for example --filter rv32ua'
-	@printf '\n%s\n\n' 'Build outputs stay under build/. See TOOLS.md for requirements.'
+	@printf '\n%s\n\n' 'Build outputs stay under build/. See docs/tools.md for requirements.'
 
 viewer-config:
 	$(PYTHON) "$(ROOT)/tools/configure.py" --viewer --config "$(PLATFORM_CONFIG)"

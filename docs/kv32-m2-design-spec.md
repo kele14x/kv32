@@ -1,10 +1,10 @@
 # KV32 — Milestone 2 Design Specification
 
-**状态：M2 实现契约。** D01–D08 已确定，D09 延后。默认 RTL 已在 `87887b3` 落地，但设计决定不等于验收通过。架构差分尚未闭合，FPGA 物理验证另行跟踪。当前开发入口：[Gate G 收尾任务书](KV32-M2-Gate-G-Closure-Task.md)。
+**状态：M2 实现契约。** D01–D08 已确定，D09 延后。默认 RTL 已在 `87887b3` 落地，但设计决定不等于验收通过。架构差分尚未闭合，FPGA 物理验证另行跟踪。当前开发入口：[Gate G 收尾任务书](kv32-m2-gate-g-closure-task.md)。
 
 M2 的目标是把 M1 的单指令、多周期全局 FSM 改为能重叠取指、执行和提交的顺序流水线。首先保证指令执行结果、访存副作用和精确 Trap 正确，再评估吞吐量。当前没有确定 IPC 或 Fmax 目标。
 
-本文以 [KV32-M1-Design-Spec.md](KV32-M1-Design-Spec.md) 为对照。下文的“M1 §”均指该文件。本文不修改 M1 契约。
+本文以 [kv32-m1-design-spec.md](kv32-m1-design-spec.md) 为对照。下文的“M1 §”均指该文件。本文不修改 M1 契约。
 
 | 标记 | 含义 |
 |---|---|
@@ -189,7 +189,7 @@ typedef struct packed {
 | 条件 | 动作 |
 |---|---|
 | `half_valid_q=1` | 拼为 `{h, half_data_q}`，作为完整 32 位指令入队，清除拼接标志；不按高半字重新判断长度 |
-| 首半字 `h[1:0] != 2'b11` | 复用 [kv32_compressed](rtl/kv32_compressed.sv) 组合解压；合法时送扩展结果，非法时入队异常 2 |
+| 首半字 `h[1:0] != 2'b11` | 复用 [kv32_compressed](../rtl/kv32_compressed.sv) 组合解压；合法时送扩展结果，非法时入队异常 2 |
 | 首半字低两位为 `11` 且 `h[4:2] != 3'b111` | 保存低半字，不入队，下一次读取高半字；允许跨 32 位字边界 |
 | 首半字 `h[4:0] == 5'b11111` | 不支持的长指令，入队异常 2，不再请求下一半字 |
 
@@ -391,13 +391,13 @@ LSU 内置独立的组合 AMO ALU，不占用 EXU。按 M1 §9.1 实现 SWAP、A
 
 #### 4.3.7 本地 RAM 写入与复位边界（D07，已确定，方案 B）
 
-M2 本地 FPGA RAM 沿用 M1 §4.2 规则 7 的完成语义，与 [仿真 RAM 模型](sim/main.cpp#L798) 和 [MMIO 写入](rtl/kv32_mmio.sv#L129) 对齐。以下 `req_fire`、`rsp_fire` 均指 RAM 端握手，不是 LSU 向 Arbiter 交付请求的时刻。
+M2 本地 FPGA RAM 沿用 M1 §4.2 规则 7 的完成语义，与 [仿真 RAM 模型](../sim/main.cpp#L798) 和 [MMIO 写入](../rtl/kv32_mmio.sv#L129) 对齐。以下 `req_fire`、`rsp_fire` 均指 RAM 端握手，不是 LSU 向 Arbiter 交付请求的时刻。
 
 - 写请求在 `req_fire` 沿只锁存写标志、地址、写数据和字节使能，此时不得修改 RAM 阵列。响应受阻时保留待写信息，不得提前或重复写入。
 - 仅当 `!rst && pending_write && rsp_valid && rsp_ready && !rsp_error` 时，在该上升沿按锁存的字节使能写入一次。Store、匹配的 SC 和 AMO 的最终写入与成功退休同沿，不额外插入写入周期。错误响应不修改任何字节。
 - 请求已接受但尚未成功响应时若发生共同复位，清除 Pending 并保留旧内存值。即使该沿原本可完成响应，也以复位优先。复位前已成功响应的写入保留，不清空、不回滚。
 
-**实现与验证边界**：[FPGA RAM](rtl/kv32_ram.sv) 的写使能来自成功响应握手；[RAM bench](sim/kv32_ram_tb.sv) 覆盖字节使能和共同复位取消。DE25-Nano 仅接受默认 128 KiB 布局；本地 RAM 以基址相对索引并检查全跨度，板级 `tohost` 灯只在合格整字写的成功响应沿更新。Fabric 独立验证总线上可见的读、写、取指属性；总线不携带 LR/SC/AMO 类型，这些操作特有的权限仍由 LSU/PMA 前置检查保证。外部桥接器需另行满足共同复位契约，不假设任意外设都支持回滚。通用综合与 RTL 仿真不验证 Agilex 5 的 M20K 映射、配置后上电行为、I/O、电气及时序；实机签核仍需独立证据。
+**实现与验证边界**：[FPGA RAM](../rtl/kv32_ram.sv) 的写使能来自成功响应握手；[RAM bench](../sim/kv32_ram_tb.sv) 覆盖字节使能和共同复位取消。DE25-Nano 仅接受默认 128 KiB 布局；本地 RAM 以基址相对索引并检查全跨度，板级 `tohost` 灯只在合格整字写的成功响应沿更新。Fabric 独立验证总线上可见的读、写、取指属性；总线不携带 LR/SC/AMO 类型，这些操作特有的权限仍由 LSU/PMA 前置检查保证。外部桥接器需另行满足共同复位契约，不假设任意外设都支持回滚。通用综合与 RTL 仿真不验证 Agilex 5 的 M20K 映射、配置后上电行为、I/O、电气及时序；实机签核仍需独立证据。
 
 ## 5. EXU、Commit 与精确状态
 
@@ -612,7 +612,7 @@ MRET 退休沿用 `mepc` 更新 `arch_pc_q` 和取指目标，`MIE ← 旧 MPIE`
 
 #### 5.4.4 架构事件输出（D08，已确定）
 
-沿用 M1 §10.1 的 `event_valid` 和 [trace_t](rtl/kv32_pkg.sv#L97)，不改变字段和事件语义，不增加 `ready`。Commit 内部的 Trace Builder 使用实际退休、写回、LSU 结果及 Trap 控制信号组装事件，不独立重做一次指令执行。Trace 不得反压 CPU。
+沿用 M1 §10.1 的 `event_valid` 和 [trace_t](../rtl/kv32_pkg.sv#L97)，不改变字段和事件语义，不增加 `ready`。Commit 内部的 Trace Builder 使用实际退休、写回、LSU 结果及 Trap 控制信号组装事件，不独立重做一次指令执行。Trace 不得反压 CPU。
 
 - **事件时点**：`retire`、`exception_entry`、`interrupt_entry` 互斥，分别产生 `RETIRE`、`EXCEPTION`、`INTERRUPT`。在架构事件生效的上升沿锁存 Trace，沿后信号稳定时采样 `event_valid` 和对应 Payload；无事件的沿后 `event_valid=0`。不增加执行周期。若退休后首个 `CM_IDLE` 选中中断，沿后依次观察到 `RETIRE`、无事件、`INTERRUPT`。
 - **序号与开关**：独立 64 位 `order` 在每次复位后从 0 开始，每个事件记录递增前的值并递增一次，不受 `mcountinhibit` 或显式计数器写入影响。`TRACE_EN=0` 时对外 Payload 置零，保留 `event_valid` 和仿真断言；逐字段差分使用 `TRACE_EN=1`。
@@ -680,7 +680,7 @@ MRET 退休沿用 `mepc` 更新 `arch_pc_q` 和取指目标，`MIE ← 旧 MPIE`
 
 ### 8.2 从 M1 迁移监视器
 
-M1 的单指令假设仅用于固定参考提交 `6634fdb`。当前 [M2 仿真监视器](sim/main.cpp) 应符合以下规则：
+M1 的单指令假设仅用于固定参考提交 `6634fdb`。当前 [M2 仿真监视器](../sim/main.cpp) 应符合以下规则：
 
 - **取指与指令身份**：M2 允许提前取指；仿真侧按接受顺序跟踪半字、拼接、级间交付和冲刷，不用 PC 作为唯一身份。同一地址可重复取指，已冲刷的取指无需产生事件。
 - **错误与在途请求**：允许无副作用的 IFU 请求跨越事件边界；过期取指错误必须被丢弃，有效取指异常只有到达 Commit 并被正式处理才产生事件。未完成的 LSU 操作或 AMO 序列仍禁止进入中断。

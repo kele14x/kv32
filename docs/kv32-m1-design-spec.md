@@ -1,6 +1,6 @@
 # KV32 — Milestone 1 Design Specification
 
-**Scope: historical M1 contract** (reference commit `6634fdbc1f3da8d1bea8595feb1ade5247608c80`). The default implementation is now [M2](KV32-M2-Design-Spec.md). M2 inherits the architectural and platform rules it does not explicitly supersede. The single-instruction FSM, monitor assumptions and gate labels below describe M1, not M2 sign-off.
+**Scope: historical M1 contract** (reference commit `6634fdbc1f3da8d1bea8595feb1ade5247608c80`). The default implementation is now [M2](kv32-m2-design-spec.md). M2 inherits the architectural and platform rules it does not explicitly supersede. The single-instruction FSM, monitor assumptions and gate labels below describe M1, not M2 sign-off.
 
 This document makes the previously agreed recommendations concrete. It specifies a single-hart, multicycle, machine-mode RV32IAC core and its minimal simulation platform. It is a design contract, not evidence of implemented or verified hardware.
 

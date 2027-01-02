@@ -48,7 +48,7 @@
 
 ### 1.4 全量重跑要求
 
-本轮改动已更新 `Makefile`、`arch-test/kv32-rv32ia/known-deviations.json` 及验证脚本，提交后 HEAD 将前移。按 `KV32-M2-Gate-G-Closure-Task.md` 要求，**最终 Gate G 签核前须在新空目录重跑一次完整 `make docker-gate-g`**。
+本轮改动已更新 `Makefile`、`arch-test/kv32-rv32ia/known-deviations.json` 及验证脚本，提交后 HEAD 将前移。按 `docs/kv32-m2-gate-g-closure-task.md` 要求，**最终 Gate G 签核前须在新空目录重跑一次完整 `make docker-gate-g`**。
 
 ---
 
@@ -64,7 +64,7 @@
 
 ## 3. 延后规划（D09）
 
-- **取指带宽与 IPC 优化**（P2，见 `KV32-M2-Design-Spec.md` §6–7）：当前为 16 位半字取指 + 2 项指令 FIFO + Commit 分拍，理论取指 IPC 上限为 `0.25–0.50`。32 位对齐取指、Fetch Word Buffer、更深 FIFO 等优化均延后至 Gate G/H 闭合后启动。
+- **取指带宽与 IPC 优化**（P2，见 `docs/kv32-m2-design-spec.md` §6–7）：当前为 16 位半字取指 + 2 项指令 FIFO + Commit 分拍，理论取指 IPC 上限为 `0.25–0.50`。32 位对齐取指、Fetch Word Buffer、更深 FIFO 等优化均延后至 Gate G/H 闭合后启动。
 
 ---
 

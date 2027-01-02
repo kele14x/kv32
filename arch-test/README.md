@@ -1,6 +1,6 @@
 # KV32 ACT4 architectural tests
 
-ACT4 runs Sail-generated self-checking ELFs on the M2 Verilator simulator. It is distinct from direct Sail trace comparison. [Gate G](../KV32-M2-Gate-G-Closure-Task.md) also requires a deterministic M1/M2 comparison and upstream ISA runs both with and without stalls. Neither `make test` nor successful ELF generation signs off Gate G.
+ACT4 runs Sail-generated self-checking ELFs on the M2 Verilator simulator. It is distinct from direct Sail trace comparison. [Gate G](../docs/kv32-m2-gate-g-closure-task.md) also requires a deterministic M1/M2 comparison and upstream ISA runs both with and without stalls. Neither `make test` nor successful ELF generation signs off Gate G.
 
 ## Pinned external dependencies
 
@@ -29,7 +29,7 @@ Environment notes (macOS):
 Configuration files live under `kv32-rv32ia/`.
 
 - `kv32-rv32ia.yaml` — UDB description of the DUT and inherited M1 ISA choices.
-- `sail.json` — reference configuration. Check privilege modes, CSR rules, reservations and MMIO against the [M2 contract](../KV32-M2-Design-Spec.md); equivalence is not assumed.
+- `sail.json` — reference configuration. Check privilege modes, CSR rules, reservations and MMIO against the [M2 contract](../docs/kv32-m2-design-spec.md); equivalence is not assumed.
 - `rvmodel_macros.h` — termination (tohost word), UART console, CLINT addresses,
   and MEIP set/clear through a testbench control word.
 - `link.ld` — 16 MiB RAM at 0x8000_0000; the top 256 bytes are reserved for the
@@ -108,7 +108,7 @@ make test BUILD_DIR="$B" FIRMWARE_OUT="$B/firmware"
 make sail-diff BUILD_DIR="$B" RESULTS_JSON="${RESULTS_JSON:?set the current results path}"
 ```
 
-Keep the simulator, build manifest, report seal, per-case ELF, summary and Trace together. Do not select a report by modification time or transplant it between builds. Compare events rather than cycles; record skipped inputs, partial coverage and any termination divergence separately. A startup stub that changes guest-visible RAM is not proof of an identical initial image. Check the [Gate G requirements](../KV32-M2-Gate-G-Closure-Task.md) before interpreting the run. Historical M1 counts are not M2 acceptance criteria.
+Keep the simulator, build manifest, report seal, per-case ELF, summary and Trace together. Do not select a report by modification time or transplant it between builds. Compare events rather than cycles; record skipped inputs, partial coverage and any termination divergence separately. A startup stub that changes guest-visible RAM is not proof of an identical initial image. Check the [Gate G requirements](../docs/kv32-m2-gate-g-closure-task.md) before interpreting the run. Historical M1 counts are not M2 acceptance criteria.
 
 ## Upstream riscv-tests (`make riscv-tests`)
 
